@@ -2,8 +2,8 @@
 
 Every scenario runs inside a transaction of a single session database. DDL is transactional in
 PostgreSQL, so the tables a scenario creates vanish when its transaction rolls back: the next
-scenario starts on an empty database without paying for a fresh one. That is what keeps ~400
-promotion checks plus the in-scope suite in the seconds range.
+scenario starts on an empty database without paying for a fresh one. That is what keeps 220
+planned promotion checks plus the in-scope suite in the seconds range.
 
 The report is printed once by :func:`pytest_terminal_summary`, and only when TCK scenarios ran.
 """
@@ -29,9 +29,11 @@ class _Cluster(Protocol):
 class TckReport:
     """Outcomes of the scenarios that ran, and the manifest's category counts.
 
-    The first summary line keeps its documented shape, but its numerator only ever counts
-    scenarios that actually ran: a filtered or early-stopped run says so on the next line
-    instead of letting ``N / N`` look like a full pass.
+    The first summary line keeps its documented shape, and its out-of-scope number counts every
+    category except ``in`` and ``planned``: planned scenarios do run and must not pass, so they get
+    their own ``planned: N (must not pass)`` line. The numerator of the first line only ever counts
+    scenarios that actually ran: a filtered or early-stopped run says so on the lines below instead
+    of letting ``N / N`` look like a full pass.
     """
 
     def __init__(self, categories: dict[Category, int], in_total: int, planned_total: int) -> None:
@@ -55,14 +57,19 @@ class TckReport:
 
     def summary_lines(self) -> list[str]:
         total = sum(self.categories.values())
-        out_of_scope = total - self.in_total
+        out_of_scope = total - self.in_total - self.planned_total
         lines = [
             f"in-scope passing: {self.in_passed} / {self.in_total}, "
-            f"out-of-scope: {out_of_scope} (by category)"
+            f"out-of-scope: {out_of_scope} (by category)",
+            f"planned: {self.planned_total} (must not pass)",
         ]
         lines.extend(self._not_run("in-scope", self.in_executed, self.in_total))
         lines.extend(self._not_run("planned", self.planned_executed, self.planned_total))
-        lines.extend(f"{category.value}: {count}" for category, count in self.categories.items())
+        lines.extend(
+            f"{category.value}: {count}"
+            for category, count in self.categories.items()
+            if category is not Category.PLANNED
+        )
         return lines
 
     @staticmethod
@@ -105,7 +112,7 @@ def tck_report(request: pytest.FixtureRequest) -> TckReport:
 def pytest_terminal_summary(
     terminalreporter: pytest.TerminalReporter, config: pytest.Config
 ) -> None:
-    """Print the one-line TCK summary and the per-category counts, once per run."""
+    """Print the TCK summary lines and the per-category counts, once per run."""
     report = config.stash.get(_REPORT, None)
     if report is None or report.recorded == 0:
         return

@@ -44,12 +44,18 @@ values as `{expr}` and takes no `params` dict.
 - Your database stays relational: no graph extension, no data migration, no runtime dependencies.
 - Property values are always bound parameters; a label/type selector only chooses among identifiers from your
   declared schema.
-- Correctness is checked against the in-scope subset of the official
-  [openCypher TCK](https://github.com/opencypher/openCypher/tree/main/tck) (vendored in
-  `vendor/opencypher-tck/`) on a real PostgreSQL: 12 of 3,897 scenarios today;
-  `tests/tck/scope.toml` classifies every one and `docs/design.md#tck` records why.
 
 Start with the [tutorial](docs/tutorial.md); every name is in the [API reference](docs/api.md).
+
+## Correctness
+
+Correctness is checked on a real PostgreSQL against the official
+[openCypher TCK](https://github.com/opencypher/openCypher/tree/main/tck), vendored in
+`vendor/opencypher-tck/`: 220 features, 3,897 scenario instances (1,615 declarations; outlines expand to 3,897).
+12 are in scope today, 220 are planned (they run, and must keep failing until promoted), and the other
+3,665 are out of scope; `tests/tck/scope.toml` classifies every instance and
+[the design](docs/design.md#tck) records why. `make tck` prints
+`in-scope passing: N / N, out-of-scope: M (by category)` and, below it, `planned: 220 (must not pass)`.
 
 ## License
 

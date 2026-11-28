@@ -660,6 +660,7 @@ def _report(in_total: int = 2, planned_total: int = 3) -> TckReport:
     categories = dict.fromkeys(Category, 0)
     categories[Category.IN] = in_total
     categories[Category.PLANNED] = planned_total
+    categories[Category.PROJECTION] = 5
     return TckReport(categories=categories, in_total=in_total, planned_total=planned_total)
 
 
@@ -672,22 +673,33 @@ def test_report_first_line_is_exact_when_everything_ran() -> None:
 
     lines = report.summary_lines()
 
-    assert lines[0] == "in-scope passing: 2 / 2, out-of-scope: 3 (by category)"
+    assert lines[0] == "in-scope passing: 2 / 2, out-of-scope: 5 (by category)"
+    assert lines[1] == "planned: 3 (must not pass)"
     assert not any(line.endswith("(filtered or stopped early)") for line in lines)
-    assert lines[1:] == [
-        f"{category.value}: {count}" for category, count in report.categories.items()
+    assert lines[2:] == [
+        "in: 2",
+        "write-query: 0",
+        "projection: 5",
+        "aggregation: 0",
+        "ordering-paging: 0",
+        "unsupported-clause: 0",
+        "unsupported-expression: 0",
+        "schemaless-only: 0",
+        "runtime-error: 0",
+        "setup-unsupported: 0",
     ]
 
 
 def test_report_says_how_many_items_a_filtered_run_left_out() -> None:
-    report = _report(in_total=172, planned_total=223)
+    report = _report(in_total=12, planned_total=220)
     report.record(Category.IN, True)
 
     lines = report.summary_lines()
 
-    assert lines[0] == "in-scope passing: 1 / 172, out-of-scope: 223 (by category)"
-    assert lines[1] == "in-scope not run: 171 / 172 (filtered or stopped early)"
-    assert lines[2] == "planned not run: 223 / 223 (filtered or stopped early)"
+    assert lines[0] == "in-scope passing: 1 / 12, out-of-scope: 5 (by category)"
+    assert lines[1] == "planned: 220 (must not pass)"
+    assert lines[2] == "in-scope not run: 11 / 12 (filtered or stopped early)"
+    assert lines[3] == "planned not run: 220 / 220 (filtered or stopped early)"
 
 
 # ---------------------------------------------------------------- error expectation units

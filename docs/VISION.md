@@ -44,19 +44,23 @@ a permission system ("which documents can this user reach?"), a recommendation q
 
 ## Correctness bar: the openCypher TCK
 
-`vendor/opencypher-tck/` is the official openCypher Technology Compatibility Kit (1617 scenarios).
-It is our regression suite. Because the TCK assumes a schemaless graph and full result
-projections, while we compile against a static relational schema and return primary keys, a
-**TCK adapter** is required (design owned by the architect, issue-tracked):
+`vendor/opencypher-tck/` holds the official openCypher Technology Compatibility Kit and is our
+regression suite: 220 features, 3,897 scenario instances (1,615 declarations; outlines expand to 3,897).
+Because the TCK assumes a schemaless graph and full result projections, while we compile against a
+static relational schema and return primary keys, a **TCK adapter** is required (design owned by the
+architect, issue-tracked):
 
 - For each scenario, the adapter derives a static schema + PostgreSQL fixture data from the
   scenario's setup (`having executed: CREATE ...`), compiles the scenario query, runs it, and
   compares the returned node identities with the expected result.
-- `tests/tck/scope.toml` accounts for **every** scenario: either `in-scope` (must pass) or
-  `out-of-scope` with a named reason category (e.g. `write-clause`, `projection`, `aggregation`,
-  `schemaless-only`). Silent skips and `xfail` on in-scope scenarios are forbidden.
-- The in-scope pass count is a ratchet: it may only go up. Moving a scenario out of scope needs a
-  reason a reviewer accepts.
+- `tests/tck/scope.toml` accounts for **every** scenario: `in` (must pass), `planned` (runs and
+  must not pass until promoted), or `out-of-scope` with a named reason category (e.g. `write-query`,
+  `projection`, `aggregation`, `schemaless-only`). Silent skips and `xfail` on in-scope scenarios
+  are forbidden.
+- The in-scope pass count is a ratchet: it may only go up. It has moved down once, as a reviewed
+  correction (172 → 12, see
+  [compile-error expectations](design.md#compile-error-expectations)), never silently; moving a
+  scenario out of scope needs a reason a reviewer accepts.
 
 ## Releases
 

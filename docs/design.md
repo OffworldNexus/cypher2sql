@@ -175,8 +175,10 @@ Python namespace per document, one pytest item per block in order.
 <a id="tck"></a>
 ## TCK
 
-The TCK assumes a schemaless graph and full projections; we return keys over a static schema. The adapter
-(`tests/tck/`) derives per scenario the schema a developer would declare and compares node identities.
+The TCK assumes a schemaless graph and full projections; we return keys over a static schema. The corpus is
+220 features, 3,897 scenario instances (1,615 declarations; outlines expand to 3,897);
+`tests/tck/scope.toml` answers for every instance. The adapter (`tests/tck/`) derives per scenario the schema
+a developer would declare and compares node identities.
 
 1. **Read** features with a purpose-built Gherkin reader; key = `features/` path + title (` #<row>` for outlines).
 2. **Build the graph** from setup `having executed:` `CREATE` (and named graphs) into nodes `(id, labels, props)` and
@@ -200,7 +202,7 @@ The TCK assumes a schemaless graph and full projections; we return keys over a s
 
 ```toml
 [ratchet]
-in_scope_floor = 1   # must equal the number of "in" entries; lowering it needs review
+in_scope_floor = 12   # must equal the number of "in" entries; lowering it needs review
 ["clauses/match/Match1.feature"]
 "[1] Match non-existent nodes returns empty" = "in"
 "[2] Matching all nodes" = "schemaless-only"
@@ -209,7 +211,7 @@ in_scope_floor = 1   # must equal the number of "in" entries; lowering it needs 
 | Category | Meaning | Ever in scope? |
 |---|---|---|
 | `in` | runs in `make check` and `make tck`, must pass | — |
-| `planned` | needs a feature promised for 0.1.0; runs, and **fails if it passes** (promote it) | yes; none left at release |
+| `planned` | needs a feature promised for 0.1.0; runs, and **fails if it passes** (promote it); reported on its own line, never as out-of-scope | yes; none left at release |
 | `write-query` | the query mutates (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`) | no |
 | `projection` | returns anything but one node variable (properties, relationships, paths, several columns) | no |
 | `aggregation` | depends on aggregates (`count`, `collect`, …) | not in 0.1.0 |
@@ -221,8 +223,10 @@ in_scope_floor = 1   # must equal the number of "in" entries; lowering it needs 
 | `setup-unsupported` | setup is not plain `CREATE` | no |
 
 **Ratchet:** `tests/tck/test_scope.py` fails on a missing scenario, stale key, unknown category, or
-`in_scope_floor` ≠ the `in` count, so a coverage decrease is a visible, reviewed diff; `make tck` prints
-`in-scope passing: N / N, out-of-scope: M (by category)`.
+`in_scope_floor` ≠ the `in` count, so a coverage decrease is a visible, reviewed diff; `make tck`
+prints `in-scope passing: N / N, out-of-scope: M (by category)` on its first line, then
+`planned: P (must not pass)` and one `category: count` line per category other than `planned`,
+which runs and so is not out of scope.
 
 ### Compile-error expectations
 
