@@ -1,0 +1,199 @@
+"""The parser's AST: frozen, slotted nodes that each carry a source span.
+
+Only the clauses and expressions this compiler understands are represented; anything else is
+reported by the parser as unsupported. Names keep the span of their own token so semantic errors
+can point at the exact label, property or variable that is wrong, not at the whole clause.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+
+from ._errors import Span
+
+
+@dataclass(frozen=True, slots=True)
+class Name:
+    """A name from the query text and where it was written."""
+
+    text: str
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class Query:
+    """One query: its clauses in source order, ending with `RETURN`."""
+
+    clauses: tuple[Clause, ...]
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class Match:
+    """`[OPTIONAL] MATCH paths [WHERE expression]`."""
+
+    paths: tuple[Path, ...]
+    where: Where | None
+    optional: bool
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class Return:
+    """`RETURN [DISTINCT] var`; the variable names the table whose keys come back."""
+
+    var: Name
+    distinct: bool
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class Create:
+    """`CREATE paths`, parsed for graph fixtures and rejected by the binder for now."""
+
+    paths: tuple[Path, ...]
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class Where:
+    """The `WHERE` keyword and its predicate expression."""
+
+    expr: Expr
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class Path:
+    """A comma-separated pattern path; this slice parses single node patterns."""
+
+    elements: tuple[NodePat, ...]
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class NodePat:
+    """`(var:Label {key: value, ...})`, every part optional."""
+
+    var: Name | None
+    labels: tuple[Name, ...]
+    props: tuple[PropEntry, ...]
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class PropEntry:
+    """`key: value` inside a node's property map."""
+
+    key: Name
+    value: Expr
+    span: Span
+
+
+class Comparison(StrEnum):
+    """The comparison operators of the expression language."""
+
+    EQ = "="
+    NE = "<>"
+    LT = "<"
+    LE = "<="
+    GT = ">"
+    GE = ">="
+
+
+@dataclass(frozen=True, slots=True)
+class Lit:
+    """A literal: string, integer, float, boolean or null."""
+
+    value: str | int | float | bool | None
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class Param:
+    """`$name`; the value comes from the caller's `params` mapping."""
+
+    name: str
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class Var:
+    """A variable declared in a pattern."""
+
+    name: str
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class Prop:
+    """`owner.key`, a property read."""
+
+    owner: str
+    key: str
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class Cmp:
+    """A binary comparison."""
+
+    op: Comparison
+    left: Expr
+    right: Expr
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class And:
+    """Conjunction, n-ary so `a AND b AND c` is one node and one nesting level."""
+
+    items: tuple[Expr, ...]
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class Or:
+    """Disjunction, n-ary like `And`."""
+
+    items: tuple[Expr, ...]
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class Xor:
+    """Exclusive disjunction, n-ary like `And`."""
+
+    items: tuple[Expr, ...]
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class Not:
+    """`NOT operand`."""
+
+    operand: Expr
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class IsNull:
+    """`operand IS [NOT] NULL`."""
+
+    operand: Expr
+    negated: bool
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class HasLabel:
+    """`var:Label`, a label predicate."""
+
+    operand: Var
+    label: Name
+    span: Span
+
+
+type Clause = Match | Return | Create
+type Expr = Lit | Param | Var | Prop | Cmp | And | Or | Xor | Not | IsNull | HasLabel

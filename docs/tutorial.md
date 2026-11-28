@@ -40,7 +40,6 @@ shop = Schema(nodes=[customer, product, order, review], edges=[
 ```
 ## 3. First query
 The variable in `RETURN` picks the table whose keys you get back; `'FR'` travels as a bound parameter, never SQL text.
-<!-- pending: #12 -->
 ```python
 q = shop.to_sql("MATCH (c:Customer {country: 'FR'}) RETURN c")
 print(q.sql)
@@ -54,7 +53,6 @@ WHERE n1."country" = %s::text
 ```
 ### Composite keys
 A review is identified by two columns, so its keys come back as pairs, in key order:
-<!-- pending: #12 -->
 ```python
 top = shop.to_sql("MATCH (r:Review {stars: 5}) RETURN r")
 print(top.sql)
@@ -177,7 +175,6 @@ print(conn.execute(sql, (*buyers.params, "Grace")).fetchall())
 Django, single-column key: `filter(pk__in=RawSQL(q.sql, q.params))`; composite keys: join a CTE.
 ## 8. When a query is wrong
 Errors point at the problem and suggest a fix; they never repeat your parameter values.
-<!-- pending: #12 -->
 ```python
 from cypher2sql import QueryError
 try:

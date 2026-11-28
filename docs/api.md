@@ -47,7 +47,6 @@ text is a `ParameterError` whose hint says use `{name}`. On < 3.14 only `str` is
   a label, type, property-name or variable position → `CypherSyntaxError` ("interpolations are values; names come from the query text").
 - Double literal braces (`{{`/`}}`), property maps included; errors show `{expr}` and name it, never the value.
 
-<!-- pending: #12 -->
 ```python
 q = shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c", {"country": "FR"})
 print(q.params, q.columns)
@@ -167,7 +166,6 @@ Cypher2SQLError                 base of everything raised on purpose
 `QueryError` attributes: `reason: str` (one line), `line`/`column: int` (1-based), `span: tuple[int, int]` (0-based
 `[start, end)` offsets into the query), `hint: str | None`. `str(error)` is reason and position, the offending line (≤ 120
 chars) with carets under the span, and the hint (`` `id` is the primary key of Customer; add it to properties ``).
-<!-- pending: #12 -->
 ```python
 from cypher2sql import ParameterError
 try:

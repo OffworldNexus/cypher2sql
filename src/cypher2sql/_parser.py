@@ -1,0 +1,458 @@
+"""Recursive-descent parser: tokens → AST; owns `Limits.max_nesting`.
+
+Operator levels are fixed by precedence, `AND`/`OR`/`XOR` chains are built by loops into n-ary
+nodes, and every unbounded recursion (parentheses, `NOT`) goes through a depth counter, so a long
+query can never exhaust the stack: it raises `LimitExceededError` instead. The finished tree is
+checked too, so mixed operator nesting cannot exceed the limit either.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Never, cast
+
+from ._ast import (
+    And,
+    Cmp,
+    Comparison,
+    Create,
+    Expr,
+    HasLabel,
+    IsNull,
+    Lit,
+    Match,
+    Name,
+    NodePat,
+    Not,
+    Or,
+    Param,
+    Path,
+    Prop,
+    PropEntry,
+    Query,
+    Return,
+    Var,
+    Where,
+    Xor,
+)
+from ._errors import CypherSyntaxError, LimitExceededError, Span, UnsupportedCypherError
+from ._lexer import Token, TokenKind, describe
+from ._limits import Limits
+
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
+
+_UNSUPPORTED_CLAUSES: dict[str, str] = {
+    "CALL": "CALL",
+    "DELETE": "DELETE",
+    "DETACH": "DETACH DELETE",
+    "FOREACH": "FOREACH",
+    "LIMIT": "LIMIT",
+    "MERGE": "MERGE",
+    "ORDER": "ORDER BY",
+    "REMOVE": "REMOVE",
+    "SET": "SET",
+    "SKIP": "SKIP",
+    "UNION": "UNION",
+    "UNWIND": "UNWIND",
+    "USING": "USING",
+    "WITH": "WITH",
+    "YIELD": "YIELD",
+}
+
+_UNSUPPORTED_OPERATORS: dict[str, str] = {
+    "CONTAINS": "CONTAINS",
+    "ENDS": "ENDS WITH",
+    "IN": "IN",
+    "STARTS": "STARTS WITH",
+}
+
+_LITERAL_KEYWORDS = frozenset({"TRUE", "FALSE", "NULL"})
+_OPERATOR_KEYWORDS = frozenset(
+    {"AND", "OR", "XOR", "NOT", "IS", "IN", "STARTS", "ENDS", "CONTAINS"}
+)
+_ARITHMETIC = frozenset({TokenKind.PLUS, TokenKind.MINUS, TokenKind.STAR, TokenKind.SLASH})
+_COMPARISONS: dict[TokenKind, Comparison] = {
+    TokenKind.EQ: Comparison.EQ,
+    TokenKind.NE: Comparison.NE,
+    TokenKind.LT: Comparison.LT,
+    TokenKind.LE: Comparison.LE,
+    TokenKind.GT: Comparison.GT,
+    TokenKind.GE: Comparison.GE,
+}
+
+
+def parse(tokens: tuple[Token, ...], query: str, limits: Limits) -> Query:
+    """Parse one token stream into a `Query`; `query` is the source text errors point into."""
+    parsed = _Parser(tokens, query, limits).parse_query()
+    for clause in parsed.clauses:
+        if (
+            isinstance(clause, Match)
+            and clause.where is not None
+            and _depth_of(clause.where.expr) > limits.max_nesting
+        ):
+            raise LimitExceededError(
+                f"nesting is deeper than max_nesting ({limits.max_nesting})",
+                query=query,
+                span=clause.where.span,
+            )
+    return parsed
+
+
+def _depth_of(expr: Expr) -> int:
+    """Operator nesting of an expression: atoms are 0, each operator adds one level."""
+    match expr:
+        case Lit() | Param() | Var() | Prop():
+            return 0
+        case Cmp(left=left, right=right):
+            return 1 + max(_depth_of(left), _depth_of(right))
+        case And(items=items) | Or(items=items) | Xor(items=items):
+            return 1 + max(_depth_of(item) for item in items)
+        case Not(operand=operand) | IsNull(operand=operand):
+            return 1 + _depth_of(operand)
+        case HasLabel():
+            return 1
+
+
+def _token_name(token: Token) -> str:
+    """The decoded name of a name token: backticked names carry their unescaped text."""
+    return token.value if isinstance(token.value, str) else token.text
+
+
+class _Parser:
+    """One parse of one token stream; all state is per query."""
+
+    def __init__(self, tokens: tuple[Token, ...], query: str, limits: Limits) -> None:
+        self._tokens = tokens
+        self._query = query
+        self._limits = limits
+        self._index = 0
+        self._depth = 0
+
+    # ---------------------------------------------------------------- token access
+
+    def _peek(self, offset: int = 0) -> Token:
+        return self._tokens[min(self._index + offset, len(self._tokens) - 1)]
+
+    def _advance(self) -> Token:
+        token = self._peek()
+        if token.kind is not TokenKind.EOF:
+            self._index += 1
+        return token
+
+    def _at_keyword(self, *words: str) -> bool:
+        token = self._peek()
+        return token.kind is TokenKind.KEYWORD and token.text.upper() in words
+
+    def _syntax(self, reason: str, span: Span) -> CypherSyntaxError:
+        return CypherSyntaxError(reason, query=self._query, span=span)
+
+    def _unsupported(self, token: Token, feature: str) -> UnsupportedCypherError:
+        return UnsupportedCypherError(
+            f"{feature} is not supported yet", query=self._query, span=token.span
+        )
+
+    def _expect(self, kind: TokenKind) -> Token:
+        token = self._peek()
+        if token.kind is not kind:
+            raise self._syntax(f"expected {kind.value!r}, found {describe(token)}", token.span)
+        return self._advance()
+
+    def _name(self, what: str) -> Name:
+        token = self._peek()
+        if token.kind not in (TokenKind.IDENT, TokenKind.KEYWORD):
+            raise self._syntax(f"expected {what}, found {describe(token)}", token.span)
+        self._advance()
+        return Name(_token_name(token), token.span)
+
+    @contextmanager
+    def _nested(self, span: Span) -> Iterator[None]:
+        """Count one nesting level; the limit is a real bound, not a warning."""
+        self._depth += 1
+        try:
+            if self._depth > self._limits.max_nesting:
+                raise LimitExceededError(
+                    f"nesting is deeper than max_nesting ({self._limits.max_nesting})",
+                    query=self._query,
+                    span=span,
+                )
+            yield
+        finally:
+            self._depth -= 1
+
+    # ---------------------------------------------------------------- clauses
+
+    def parse_query(self) -> Query:
+        clauses: list[Match | Return | Create] = []
+        while self._peek().kind is not TokenKind.EOF:
+            if self._at_keyword("MATCH", "OPTIONAL"):
+                clauses.append(self._match())
+            elif self._at_keyword("CREATE"):
+                clauses.append(self._create())
+            elif self._at_keyword("RETURN"):
+                clauses.append(self._return())
+                break
+            else:
+                self._raise_clause_error()
+        if not clauses or (
+            not isinstance(clauses[-1], Return)
+            and not any(isinstance(clause, Create) for clause in clauses)
+        ):
+            raise self._syntax("a query must end with RETURN", self._peek().span)
+        trailing = self._peek()
+        if trailing.kind is not TokenKind.EOF:
+            if trailing.kind is TokenKind.KEYWORD and trailing.text.upper() in _UNSUPPORTED_CLAUSES:
+                raise self._unsupported(trailing, _UNSUPPORTED_CLAUSES[trailing.text.upper()])
+            raise self._syntax(f"expected end of query, found {describe(trailing)}", trailing.span)
+        return Query(tuple(clauses), (0, len(self._query)))
+
+    def _raise_clause_error(self) -> Never:
+        token = self._peek()
+        if token.kind is TokenKind.KEYWORD and token.text.upper() in _UNSUPPORTED_CLAUSES:
+            raise self._unsupported(token, _UNSUPPORTED_CLAUSES[token.text.upper()])
+        raise self._syntax(f"expected a clause, found {describe(token)}", token.span)
+
+    def _match(self) -> Match:
+        start = self._peek()
+        optional = False
+        if self._at_keyword("OPTIONAL"):
+            self._advance()
+            optional = True
+            if not self._at_keyword("MATCH"):
+                raise self._syntax(
+                    f"expected MATCH after OPTIONAL, found {describe(self._peek())}",
+                    self._peek().span,
+                )
+        self._advance()
+        paths = tuple(self._paths())
+        where = self._where() if self._at_keyword("WHERE") else None
+        end = where.span[1] if where is not None else paths[-1].span[1]
+        return Match(paths, where, optional, (start.span[0], end))
+
+    def _create(self) -> Create:
+        start = self._advance()
+        paths = tuple(self._paths())
+        return Create(paths, (start.span[0], paths[-1].span[1]))
+
+    def _return(self) -> Return:
+        start = self._advance()
+        distinct = False
+        if self._at_keyword("DISTINCT"):
+            self._advance()
+            distinct = True
+        if self._peek().kind is TokenKind.STAR:
+            raise self._unsupported(self._peek(), "RETURN *")
+        var = self._name("a variable")
+        trailing = self._peek()
+        if trailing.kind is TokenKind.DOT:
+            self._advance()
+            property_name = self._name("a property name")
+            raise UnsupportedCypherError(
+                "returning a property is not supported yet",
+                query=self._query,
+                span=(var.span[0], property_name.span[1]),
+                hint="return the node variable; its key columns are selected for you",
+            )
+        if trailing.kind is TokenKind.COMMA:
+            raise self._unsupported(trailing, "returning several values")
+        return Return(var, distinct, (start.span[0], var.span[1]))
+
+    def _where(self) -> Where:
+        start = self._advance()
+        expr = self._expression()
+        return Where(expr, (start.span[0], expr.span[1]))
+
+    # ---------------------------------------------------------------- patterns
+
+    def _paths(self) -> list[Path]:
+        paths = [self._path()]
+        while self._peek().kind is TokenKind.COMMA:
+            self._advance()
+            paths.append(self._path())
+        return paths
+
+    def _path(self) -> Path:
+        node = self._node_pattern()
+        relationship = self._peek()
+        if relationship.kind in (TokenKind.MINUS, TokenKind.LT):
+            raise self._unsupported(relationship, "a relationship pattern")
+        return Path((node,), node.span)
+
+    def _node_pattern(self) -> NodePat:
+        opening = self._expect(TokenKind.LPAREN)
+        var = (
+            self._name("a variable")
+            if self._peek().kind
+            in (
+                TokenKind.IDENT,
+                TokenKind.KEYWORD,
+            )
+            else None
+        )
+        labels: list[Name] = []
+        while self._peek().kind is TokenKind.COLON:
+            self._advance()
+            labels.append(self._name("a label"))
+        props = self._property_map() if self._peek().kind is TokenKind.LBRACE else ()
+        closing = self._expect(TokenKind.RPAREN)
+        return NodePat(var, tuple(labels), props, (opening.span[0], closing.span[1]))
+
+    def _property_map(self) -> tuple[PropEntry, ...]:
+        self._expect(TokenKind.LBRACE)
+        entries: list[PropEntry] = []
+        while self._peek().kind is not TokenKind.RBRACE:
+            key = self._name("a property name")
+            self._expect(TokenKind.COLON)
+            value = self._expression()
+            entries.append(PropEntry(key, value, (key.span[0], value.span[1])))
+            if self._peek().kind is not TokenKind.COMMA:
+                break
+            self._advance()
+            if self._peek().kind is TokenKind.RBRACE:
+                raise self._syntax(
+                    f"expected a property name, found {describe(self._peek())}",
+                    self._peek().span,
+                )
+        self._expect(TokenKind.RBRACE)
+        return tuple(entries)
+
+    # ---------------------------------------------------------------- expressions
+
+    def _expression(self) -> Expr:
+        return self._or_expression()
+
+    def _or_expression(self) -> Expr:
+        items = [self._xor_expression()]
+        while self._at_keyword("OR"):
+            self._advance()
+            items.append(self._xor_expression())
+        if len(items) == 1:
+            return items[0]
+        return Or(tuple(items), (items[0].span[0], items[-1].span[1]))
+
+    def _xor_expression(self) -> Expr:
+        items = [self._and_expression()]
+        while self._at_keyword("XOR"):
+            self._advance()
+            items.append(self._and_expression())
+        if len(items) == 1:
+            return items[0]
+        return Xor(tuple(items), (items[0].span[0], items[-1].span[1]))
+
+    def _and_expression(self) -> Expr:
+        items = [self._not_expression()]
+        while self._at_keyword("AND"):
+            self._advance()
+            items.append(self._not_expression())
+        if len(items) == 1:
+            return items[0]
+        return And(tuple(items), (items[0].span[0], items[-1].span[1]))
+
+    def _not_expression(self) -> Expr:
+        if self._at_keyword("NOT"):
+            token = self._advance()
+            with self._nested(token.span):
+                operand = self._not_expression()
+            return Not(operand, (token.span[0], operand.span[1]))
+        return self._comparison()
+
+    def _comparison(self) -> Expr:
+        left = self._primary()
+        if self._peek().kind in _ARITHMETIC:
+            raise self._unsupported(self._peek(), "arithmetic")
+        for word, feature in _UNSUPPORTED_OPERATORS.items():
+            if self._at_keyword(word):
+                raise self._unsupported(self._peek(), feature)
+        op = _COMPARISONS.get(self._peek().kind)
+        if op is not None:
+            self._advance()
+            right = self._primary()
+            left = Cmp(op, left, right, (left.span[0], right.span[1]))
+        elif isinstance(left, Var) and self._peek().kind is TokenKind.COLON:
+            self._advance()
+            label = self._name("a label")
+            left = HasLabel(left, label, (left.span[0], label.span[1]))
+        if self._at_keyword("IS"):
+            self._advance()
+            negated = False
+            if self._at_keyword("NOT"):
+                self._advance()
+                negated = True
+            closing = self._expect_keyword("NULL")
+            return IsNull(left, negated, (left.span[0], closing.span[1]))
+        return left
+
+    def _expect_keyword(self, word: str) -> Token:
+        token = self._peek()
+        if not self._at_keyword(word):
+            raise self._syntax(f"expected {word}, found {describe(token)}", token.span)
+        return self._advance()
+
+    def _primary(self) -> Expr:
+        token = self._peek()
+        match token.kind:
+            case TokenKind.INTEGER:
+                self._advance()
+                return Lit(self._integer(token), token.span)
+            case TokenKind.FLOAT:
+                self._advance()
+                return Lit(cast(float, token.value), token.span)
+            case TokenKind.STRING:
+                self._advance()
+                return Lit(cast(str, token.value), token.span)
+            case TokenKind.PARAM:
+                self._advance()
+                return Param(cast(str, token.value), token.span)
+            case TokenKind.MINUS:
+                return self._negative_number()
+            case TokenKind.LPAREN:
+                self._advance()
+                with self._nested(token.span):
+                    inner = self._expression()
+                self._expect(TokenKind.RPAREN)
+                return inner
+            case TokenKind.IDENT | TokenKind.KEYWORD:
+                if token.kind is TokenKind.KEYWORD and token.text.upper() in _LITERAL_KEYWORDS:
+                    self._advance()
+                    return Lit(self._literal_keyword(token), token.span)
+                if token.kind is TokenKind.KEYWORD and token.text.upper() in _OPERATOR_KEYWORDS:
+                    raise self._syntax(f"expected a value, found {describe(token)}", token.span)
+                return self._var_or_property()
+            case _:
+                raise self._syntax(f"expected a value, found {describe(token)}", token.span)
+
+    def _negative_number(self) -> Expr:
+        minus = self._advance()
+        token = self._peek()
+        if token.kind is TokenKind.INTEGER:
+            self._advance()
+            return Lit(self._integer(token, sign=-1), (minus.span[0], token.span[1]))
+        if token.kind is TokenKind.FLOAT:
+            self._advance()
+            return Lit(-cast(float, token.value), (minus.span[0], token.span[1]))
+        raise self._syntax(f"expected a number, found {describe(token)}", token.span)
+
+    def _integer(self, token: Token, *, sign: int = 1) -> int:
+        value = cast(int, token.value) * sign
+        if not _INT64_MIN <= value <= _INT64_MAX:
+            raise self._syntax("integer literal is out of range", token.span)
+        return value
+
+    def _literal_keyword(self, token: Token) -> bool | None:
+        match token.text.upper():
+            case "TRUE":
+                return True
+            case "FALSE":
+                return False
+            case _:
+                return None
+
+    def _var_or_property(self) -> Expr:
+        token = self._advance()
+        owner = _token_name(token)
+        if self._peek().kind is not TokenKind.DOT:
+            return Var(owner, token.span)
+        self._advance()
+        key = self._name("a property name")
+        return Prop(owner, key.text, (token.span[0], key.span[1]))
