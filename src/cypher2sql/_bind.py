@@ -960,29 +960,14 @@ class _Binder:
                 Prop(owner=left_owner, key=left_key, key_span=left_key_span, span=left_span),
                 Prop(owner=right_owner, key=right_key, key_span=right_key_span, span=right_span),
             ):
-                left_column = self._property(left_owner, left_key, left_key_span, left_span)
-                right_column = self._property(right_owner, right_key, right_key_span, right_span)
-                left_type = property_type(left_column.pg_type)
-                right_type = property_type(right_column.pg_type)
-                mixed = (left_type is float) != (right_type is float)
-                other_type = right_type if left_type is float else left_type
-                # A float with an int/Decimal property goes through `double precision`: refuse.
-                if mixed and other_type in (int, Decimal):
-                    if left_type is float:
-                        float_key, other_key = left_key, right_key
-                    else:
-                        float_key, other_key = right_key, left_key
-                    raise UnsupportedCypherError(
-                        f"cannot compare float property {bounded_text(float_key)} with "
-                        f"{_property_type_label(other_type)} property "
-                        f"{bounded_text(other_key)} exactly",
-                        query=self._text,
-                        span=span,
-                        hint="PostgreSQL compares the pair through double precision, which rounds "
-                        "values that need more than 53 bits; compare each property with a value, "
-                        "or declare both properties with one type",
-                    )
-                return self._column_comparison(operator, left_column, right_column)
+                return self._column_comparison(
+                    operator,
+                    self._property(left_owner, left_key, left_key_span, left_span),
+                    self._property(right_owner, right_key, right_key_span, right_span),
+                    left_key,
+                    right_key,
+                    span,
+                )
         left_operand = self._operand(left)
         right_operand = self._operand(right)
         match (left_operand, right_operand):
@@ -1020,9 +1005,32 @@ class _Binder:
                     )
         return BCmp(op, sides[0], sides[1])
 
-    def _column_comparison(self, op: Op, left: BCol, right: BCol) -> BExpr:
+    def _column_comparison(
+        self,
+        op: Op,
+        left: BCol,
+        right: BCol,
+        left_name: str,
+        right_name: str,
+        span: Span,
+    ) -> BExpr:
         left_type = property_type(left.pg_type)
         right_type = property_type(right.pg_type)
+        other_type = right_type if left_type is float else left_type
+        # A float with an int/Decimal property goes through `double precision`: refuse.
+        if (left_type is float) != (right_type is float) and other_type in (int, Decimal):
+            float_name, other_name = (
+                (left_name, right_name) if left_type is float else (right_name, left_name)
+            )
+            raise UnsupportedCypherError(
+                f"cannot compare float property {bounded_text(float_name)} with "
+                f"{_property_type_label(other_type)} property {bounded_text(other_name)} exactly",
+                query=self._text,
+                span=span,
+                hint="PostgreSQL compares the pair through double precision, which rounds values "
+                "that need more than 53 bits; compare each property with a value, or store both in "
+                "columns of one exact numeric type (e.g. numeric)",
+            )
         if left_type is not right_type and not (
             left_type in _NUMERIC_TYPES and right_type in _NUMERIC_TYPES
         ):

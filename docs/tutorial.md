@@ -1,6 +1,6 @@
 # Tutorial: graph questions over your PostgreSQL schema
 In ten minutes you will describe a shop database as nodes and edges, ask it Cypher questions, and get back one plain SQL query selecting primary keys. You need Python ≥ 3.12, `pip install cypher2sql psycopg` and a scratch database (`createdb shop_tutorial`).
-**Status: pre-0.1.0** — this is the designed API; it runs as written once 0.1.0 ships.
+**Status: pre-0.1.0** — the API may still change; every example below runs in `make check` today.
 ## 1. The database you already have
 Customers, orders, products (via a join table) and reviews; load it with `psql -d shop_tutorial`:
 ```sql
@@ -219,7 +219,7 @@ unknown label :Custmer (line 1, column 10)
 hint: did you mean :Customer?
 ```
 Untrusted queries are fine: values are always bound; a value PostgreSQL cannot represent (a `$param` value such as a huge int, or a NUL in a string) is rejected at compile time with a `ParameterError` naming the declared type, never the value.
-A `float` property never compares with an `int` or `Decimal` property: PostgreSQL would round the pair through `double precision`, so the query raises `UnsupportedCypherError` instead. Compare each property with a value, or declare both with one type (see [Mixing property types](api.md#mixing-property-types)).
+A `float` property never compares with an `int` or `Decimal` one — see [Mixing property types](api.md#mixing-property-types).
 Identifiers come only from your `Schema`; [`Limits`](api.md#limits) bound compilation. Errors name what your `Schema` declares, so give each audience its own `Schema`.
 Limits do not bound execution: set `statement_timeout` (and a row cap) where untrusted queries run.
 **Coming before 0.1.0:** variable-length and recursive paths, `OPTIONAL MATCH`, `WITH`, `EXISTS { ... }` and `NOT`

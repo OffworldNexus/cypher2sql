@@ -215,7 +215,7 @@ INSERT INTO big VALUES
 """
 
 # Row 1 needs the exact 2**53 + 1 on both sides; rows 2..4 cross in each direction, rows 5..7 are
-# NULL on one side or both.
+# NULL on one side or both, and row 8 is the numeric NaN PostgreSQL sorts above every number.
 PAIR_DDL = """
 CREATE TABLE pair (id int PRIMARY KEY, i bigint, d numeric);
 INSERT INTO pair VALUES
@@ -225,7 +225,8 @@ INSERT INTO pair VALUES
     (4, 6, 5),
     (5, NULL, 5),
     (6, 5, NULL),
-    (7, NULL, NULL);
+    (7, NULL, NULL),
+    (8, 5, 'NaN');
 """
 
 
@@ -1140,8 +1141,8 @@ def test_a_float_property_never_compares_with_an_int_or_decimal_property(
     )
     assert caught.value.hint == (
         "PostgreSQL compares the pair through double precision, which rounds values that need "
-        "more than 53 bits; compare each property with a value, or declare both properties with "
-        "one type"
+        "more than 53 bits; compare each property with a value, or store both in columns of one "
+        "exact numeric type (e.g. numeric)"
     )
     # The span is the comparison itself, never the enclosing NOT or the whole WHERE.
     assert query[caught.value.span[0] : caught.value.span[1]] == condition
@@ -1175,17 +1176,10 @@ def test_the_refused_common_type_comparison_would_leak(
     ).fetchone()
     assert numeric_leak == (True,)
 
-    # So no operator on either pair is compiled at all: nothing can be emitted to leak a row.
-    for operator in _OPERATORS:
-        with pytest.raises(UnsupportedCypherError):
-            BIG.to_sql(f"MATCH (b:Big) WHERE b.score {operator} b.rating RETURN b")
-        with pytest.raises(UnsupportedCypherError):
-            METRIC.to_sql(f"MATCH (m:Metric) WHERE m.balance {operator} m.rating RETURN m")
-
 
 _PAIR_EXPECTED: dict[str, list[int]] = {
     "=": [1, 3],
-    "<>": [2, 4],
+    "<>": [2, 4, 8],
     "<": [2],
     "<=": [1, 2, 3],
     ">": [4],
@@ -1211,6 +1205,19 @@ def test_an_int_property_compares_with_a_decimal_property_exactly(
     assert 'n1."d"' in query.sql
     assert query.params == ()
     assert ids(pair, query) == expected
+
+
+def test_an_int_property_keeps_cyphers_nan_rule_against_a_decimal_property(
+    pair: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    # Row 8 stores numeric NaN, which PostgreSQL sorts above every number; Cypher makes the
+    # comparison false, so the guard keeps it out of `<` (the only mixed pair that compiles).
+    below = PAIR.to_sql("MATCH (p:Pair) WHERE p.i < p.d RETURN p")
+    assert "'NaN'::numeric" in below.sql
+    assert ids(pair, below) == [2]
+
+    unequal = PAIR.to_sql("MATCH (p:Pair) WHERE p.i <> p.d RETURN p")
+    assert ids(pair, unequal) == [2, 4, 8]
 
 
 # ---------------------------------------------------------------- string ordering

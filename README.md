@@ -4,7 +4,7 @@
 once as nodes and edges, write a Cypher pattern, and get back one plain SQL query that selects
 the primary keys of the nodes you asked for.
 
-> **Status: in development towards 0.1.0.** The example below is the designed API; follow
+> **Status: in development towards 0.1.0.** Every example below runs in CI today; follow
 > progress in [issues](https://github.com/OffworldNexus/cypher2sql/issues).
 
 ```python

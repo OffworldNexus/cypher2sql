@@ -117,8 +117,9 @@ only by predicates are `CROSS JOIN`ed.
   `int` or `Decimal` property in 0.1.0: PostgreSQL's common type for either pair is `double precision`, which
   rounds values that need more than 53 bits, and no exact float8→numeric cast exists (PostgreSQL rounds to 15
   significant digits), so such a comparison raises `UnsupportedCypherError` at bind, naming both Cypher
-  properties and the fix: compare each property with a value, or declare one type. Same-type numeric pairs and
-  `int`/`Decimal` still compare exactly in PostgreSQL.
+  properties and the fix: compare each property with a value, or store both in columns of one exact numeric
+  type (e.g. `numeric`) — a DDL change, since no cast is emitted for a property-vs-property comparison.
+  Same-type numeric pairs and `int`/`Decimal` still compare exactly in PostgreSQL.
 - **Folds** (no placeholder), with `N` = OR of `<col> IS NULL`: a literal of another type has `=` → `(N AND NULL)`
   (false on non-null rows, NULL on a NULL row), `<>` → `(NOT N OR NULL)`, ordering → plain `NULL`; a NaN value has
   `=`/ordering → `(N AND NULL)`, `<>` → `(NOT N OR NULL)`; a NUL/surrogate string has `=`/`<>` the same

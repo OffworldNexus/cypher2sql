@@ -1,6 +1,6 @@
 # API reference
 Everything public is importable from `cypher2sql`; anything else is private and may change.
-**Status: pre-0.1.0** — this is the designed API; it runs as written once 0.1.0 ships.
+**Status: pre-0.1.0** — the API may still change; every example below runs in `make check` today.
 
 | Name | Kind | Purpose |
 |---|---|---|
@@ -51,11 +51,11 @@ compare exactly in PostgreSQL; a `float` property never compares with an `int` o
 
 ### Mixing property types
 A `float` property never compares with an `int` or `Decimal` property in 0.1.0 (PostgreSQL rounds the pair
-through `double precision`; no exact cast exists) — compare each property with a value, or declare one type.
-The error names the Cypher properties, even when their columns are renamed, and both workarounds compile:
+through `double precision`; no exact cast exists) — compare each property with a value, or store both
+properties in columns of one exact numeric type (e.g. `numeric`).
+The error names the Cypher properties, even when their columns are renamed; comparing with values compiles
+exactly:
 ```python
-from decimal import Decimal
-
 from cypher2sql import Column, Node, Schema, UnsupportedCypherError
 
 product = Node(
@@ -71,34 +71,22 @@ try:
 except UnsupportedCypherError as error:
     print(error)
 
-# Compare each property with a value instead.
-by_value = mixed_types.to_sql("MATCH (p:Product) WHERE p.price = 900 AND p.weight = 0.9 RETURN p")
-print(by_value.params)
-
-# Or declare both properties with one type.
-one_type = Schema(
-    nodes=[
-        Node(
-            "Product",
-            table="product",
-            key="sku",
-            properties={
-                "price": Column("price_cents", Decimal),
-                "weight": Column("weight_grams", Decimal),
-            },
-        )
-    ]
-)
-print(one_type.to_sql("MATCH (p:Product) WHERE p.price = p.weight RETURN p").columns)
+print(mixed_types.to_sql("MATCH (p:Product) WHERE p.price = 900 AND p.weight = 0.9 RETURN p").sql)
 ```
 ```text output
 cannot compare float property weight with int property price exactly (line 1, column 25)
   MATCH (p:Product) WHERE p.price = p.weight RETURN p
                           ^^^^^^^^^^^^^^^^^^
-hint: PostgreSQL compares the pair through double precision, which rounds values that need more than 53 bits; compare each property with a value, or declare both properties with one type
-(900, 0.9)
-('sku',)
+hint: PostgreSQL compares the pair through double precision, which rounds values that need more than 53 bits; compare each property with a value, or store both in columns of one exact numeric type (e.g. numeric)
+SELECT n1."sku"
+FROM "product" AS n1
+WHERE n1."price_cents" = %s::bigint
+  AND n1."weight_grams" = %s::double precision
 ```
+Re-declaring a column does not help: a property-vs-property comparison emits no cast (`n1."a" = n1."b"`), so
+PostgreSQL still uses the columns' real types. To compare the two properties with each other, change the table
+(`ALTER TABLE ... TYPE numeric` or a new column) so both properties live in one exact numeric type, then declare
+both with that type — a DDL change, not a declaration edit.
 
 ## t-string queries
 On Python ≥ 3.14 a query may be a t-string: stdlib `string.templatelib.Template`, or any object with `.strings`/`.interpolations`
