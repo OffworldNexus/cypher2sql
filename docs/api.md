@@ -31,7 +31,7 @@ Schema.to_sql(cypher: str | Template, params: Mapping[str, object] | None = None
 
 `params` supplies `$name` values (extras ignored). A `$param` must fit the property's declared type
 ([table](#node-and-column)), so PostgreSQL never rejects or echoes it; a missing one raises `ParameterError` naming
-`$name`, a misfit one naming `$name` and the declared type, never the value. A caller `$param` of another type is
+`$name`, a misfit one naming `$name` and the declared type, never the value; the one exception is a label/type selector, whose rejected text is echoed so the message can name the declaration it should have been. A caller `$param` of another type is
 rejected (a silently empty result is a bug); `c.country = 5` is false (null when `country` is null), `<>` true on non-null
 and null on null, ordering with a different type is null, so `NOT` skips only the NULL row; NaN compares false (`<>`: true)
 whether the NaN is in the column or the value. Values never enter Cypher text: use `$param`.
@@ -95,6 +95,23 @@ print(q.to_template().values, q.params)
 ('FR',) ('FR',)
 ```
 
+## Parameters in label and type positions
+A `$param` may stand where a node label or a relationship type is written: `(x:$kind)` and `-[:$rel]->`. It is a compile-time selector, resolved against the `Schema` before any SQL is written; the result is exactly the SQL for the named label or type, with every identifier taken from your declarations. Only these two positions take a name parameter.
+```python
+template = "MATCH (x:$kind) RETURN x"
+for kind in ("Customer", "Order"):
+    print(shop.to_sql(template, {"kind": kind}).sql)
+```
+```text output
+SELECT n1."id"
+FROM "customer" AS n1
+SELECT n1."id"
+FROM "order" AS n1
+```
+Because the selector is resolved at compile time, each label/type has its own SQL: prepare one statement per label and type. The same `(template, params)` still compiles byte-identically. A label written literally is compiled directly, and property values are still ordinary `%s` parameters.
+
+Only declared names are accepted: a selector resolves to exactly one declared name — one label per pattern element — and a rejected value raises `ParameterError` naming the value (truncated to 63 bytes), a bounded list of declared names and a fix. A declared name that does not fit the pattern is the same `CypherSemanticError` a literal would raise; a list or tuple is not a single declared name: it raises `UnsupportedCypherError` (one label per pattern element; matching several labels at once is not supported). The value never becomes SQL text: it only selects among the identifiers you declared, and inference, limits and ambiguity errors are unchanged.
+
 ## `Node` and `Column`
 ```text
 Node(label: str, *, table: str, key: str | tuple[str, ...],
@@ -150,7 +167,7 @@ Frozen, keyword-only: `Schema(..., limits=Limits(max_pattern_size=8))`; see `Lim
 ## Supported Cypher
 `MATCH` with comma-separated paths; nodes with zero or one label and a property map; relationships `-[r:TYPE {..}]->`, `<-`,
 undirected, untyped; `WHERE` over `n.prop` and `r.prop` with `= <> < <= > >=`, `AND OR XOR NOT`, `IS [NOT] NULL`, `n:Label`;
-literals; `$params`; t-string interpolations; `RETURN [DISTINCT] v`. Missing labels and types are inferred (ambiguity is an
+literals; `$params` (a value, or a declared label or type as a selector); t-string interpolations; `RETURN [DISTINCT] v`. Missing labels and types are inferred (ambiguity is an
 error). A named relationship type must resolve to exactly one declared edge between the endpoints (either direction when
 undirected), else a `CypherSemanticError`. An untyped relationship first tries any declared edge joining the endpoints in the
 pattern's direction (either direction when the relationship is undirected); only when none joins them does it follow the
@@ -166,7 +183,7 @@ Cypher2SQLError                 base of everything raised on purpose
     ├── CypherSyntaxError       the text is not valid Cypher
     ├── CypherSemanticError     unknown label, type, property or variable; ambiguity; misuse
     ├── UnsupportedCypherError  valid Cypher that cypher2sql does not compile (writes, ...)
-    ├── ParameterError          a $param is missing, of an unsupported type, or misfits its property
+    ├── ParameterError          a $param is missing, has an unsupported property type, misfits its property, or is a label/type selector naming an undeclared label/type (a list or tuple raises UnsupportedCypherError)
     └── LimitExceededError      a Limits field was exceeded
 ```
 `QueryError` attributes: `reason: str` (one line), `line`/`column: int` (1-based), `span: tuple[int, int]` (0-based

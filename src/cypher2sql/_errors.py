@@ -2,7 +2,9 @@
 
 `str(QueryError)` is the format documented in `docs/api.md` → Errors: the reason with its
 position, the offending query line (at most 120 characters) with carets under the span, then the
-hint. It never contains a parameter value: values are not part of a `QueryError`.
+hint. It never contains a property value: values are not part of a `QueryError`. A label or type
+selector is the documented exception: a rejected selector's text is echoed so the message can
+name the declaration it should have been.
 """
 
 from __future__ import annotations
@@ -17,6 +19,10 @@ _ELLIPSIS = "\u2026"
 _MAX_SUGGESTION_BYTES = 63
 _MAX_DISTANCE = 3
 _CONTROL_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+# Line separators and bidi controls can forge a message line or reorder what follows, so they
+# are escaped like the C0/C1 controls instead of being printed.
+_UNSAFE_CODE_POINTS = frozenset({0x2028, 0x2029})
+_UNSAFE_RANGES = ((0x202A, 0x202E), (0x2066, 0x2069))
 
 
 class Cypher2SQLError(Exception):
@@ -132,17 +138,83 @@ def _window(line: str, start: int, end: int) -> tuple[str, int, int]:
     return shown, start - begin + lead, min(end, stop) - begin + lead
 
 
+def _escape_char(char: str) -> str:
+    """One character as printable ASCII-safe text, so it cannot break or reorder a message."""
+    code = ord(char)
+    if char in _CONTROL_ESCAPES:
+        return _CONTROL_ESCAPES[char]
+    if code <= 0x1F or 0x7F <= code <= 0x9F:
+        return f"\\x{code:02x}"
+    if code in _UNSAFE_CODE_POINTS or any(low <= code <= high for low, high in _UNSAFE_RANGES):
+        return f"\\u{code:04x}"
+    if 0xD800 <= code <= 0xDFFF:
+        return f"\\u{code:04x}"
+    return char
+
+
 def _one_line(text: str) -> str:
-    """Escape C0/C1 controls so a query-supplied name cannot break a message into lines."""
+    """Escape controls, separators, bidi controls and lone surrogates in a message."""
+    return "".join(_escape_char(char) for char in text)
+
+
+def bounded_text(text: str, *, budget: int = _MAX_SUGGESTION_BYTES) -> str:
+    """A query-supplied value, escaped and cut to a UTF-8 byte budget.
+
+    The echo is marked with an ellipsis, so a rejected label/type selector can name itself in a
+    message without letting a caller-sized value decide the message's length.
+    """
+    ellipsis = len(_ELLIPSIS.encode("utf-8"))
+    if budget <= ellipsis:
+        return ""
     escaped: list[str] = []
+    size = 0
+    truncated = False
     for char in text:
-        if char in _CONTROL_ESCAPES:
-            escaped.append(_CONTROL_ESCAPES[char])
-        elif ord(char) <= 0x1F or 0x7F <= ord(char) <= 0x9F:
-            escaped.append(f"\\x{ord(char):02x}")
-        else:
-            escaped.append(char)
-    return "".join(escaped)
+        piece = _escape_char(char)
+        width = len(piece.encode("utf-8", errors="ignore"))
+        if size + width > budget:
+            truncated = True
+            break
+        escaped.append(piece)
+        size += width
+    if not truncated:
+        return "".join(escaped)
+    while escaped and size + ellipsis > budget:
+        size -= len(escaped.pop().encode("utf-8", errors="ignore"))
+    return f"{''.join(escaped)}{_ELLIPSIS}"
+
+
+def bounded_names(
+    names: Iterable[str],
+    *,
+    prefix: str = "",
+    lead: str = "",
+    budget: int = _MAX_SUGGESTION_BYTES,
+) -> str:
+    """Declared names in declaration order, inside a hint budget of UTF-8 bytes.
+
+    `lead` introduces the list and `prefix` is written before each name (e.g. `:`). Names are
+    kept whole; a list that does not fit ends with an ellipsis instead of being cut mid-name.
+    """
+    items = [f"{prefix}{name}" for name in names]
+    if not items:
+        return ""
+    listed = f"{lead}{', '.join(items)}"
+    if len(listed.encode("utf-8", errors="ignore")) <= budget:
+        return listed
+    ellipsis = len(_ELLIPSIS.encode("utf-8"))
+    lead_size = len(lead.encode("utf-8", errors="ignore"))
+    if lead_size + ellipsis > budget:
+        return ""
+    kept: list[str] = []
+    size = lead_size
+    for item in items:
+        added = len(item.encode("utf-8", errors="ignore")) + (2 if kept else 0)
+        if size + added + ellipsis > budget:
+            break
+        kept.append(item)
+        size += added
+    return f"{lead}{', '.join(kept)}{_ELLIPSIS}"
 
 
 def did_you_mean(token: str, candidates: Iterable[str], *, prefix: str = "") -> str | None:

@@ -2,8 +2,9 @@
 
 Every lookup key is a name from the query; every answer comes from the declared schema. Unknown
 names are compile errors that suggest declared names only, and a `$param` value must fit the
-property's type before PostgreSQL ever sees it. Values are appended to `Bound.values`; no value is
-ever part of a message or of the plan.
+property's type before PostgreSQL ever sees it. Values are appended to `Bound.values`; no property
+value is ever part of a message or of the plan. A label or type selector is the one exception in a
+message: its rejected text is echoed to name the declaration it should have been.
 
 Relationships are resolved here, not in the planner: a typed relationship must name one declared
 edge, an untyped or undirected one may instead follow the shortest declared path between its
@@ -37,6 +38,7 @@ from ._ast import (
     Expr,
     HasLabel,
     IsNull,
+    LabelRef,
     Lit,
     Match,
     Name,
@@ -48,17 +50,20 @@ from ._ast import (
     Query,
     RelPat,
     Return,
+    Selector,
     Var,
     Xor,
 )
 from ._errors import (
-    _ELLIPSIS,
     _MAX_SUGGESTION_BYTES,
     CypherSemanticError,
+    CypherSyntaxError,
     LimitExceededError,
     ParameterError,
     Span,
     UnsupportedCypherError,
+    bounded_names,
+    bounded_text,
     did_you_mean,
 )
 from ._ir import (
@@ -167,10 +172,19 @@ type _Operand = BCol | _ValueSource | _Conditional
 
 
 @dataclass(slots=True)
+class _NodeSlot:
+    """One node occurrence while the pattern is resolved; `label` is already a declared name."""
+
+    pattern: NodePat
+    label: Name | None
+
+
+@dataclass(slots=True)
 class _RelSlot:
     """One relationship occurrence while the pattern is being resolved."""
 
     pattern: RelPat
+    type_name: Name | None
     left: int
     right: int
     candidates: tuple[EdgeType, ...]
@@ -205,7 +219,7 @@ class _Binder:
         self._interpolations = source.interpolations
         self._template = source.template
         self._values: list[object] = []
-        self._node_slots: list[NodePat] = []
+        self._node_slots: list[_NodeSlot] = []
         self._rel_slots: list[_RelSlot] = []
         self._node_slot_by_key: dict[tuple[int, int], int] = {}
         self._rel_slot_by_key: dict[tuple[int, int], int] = {}
@@ -292,7 +306,11 @@ class _Binder:
     # ---------------------------------------------------------------- flattening
 
     def _flatten(self, clause: Match) -> None:
-        """Turn the paths into node and relationship slots, reusing a variable's slot."""
+        """Turn the paths into node and relationship slots, reusing a variable's slot.
+
+        Every label and type position is resolved here, before inference, so a `$param` selector
+        is already the declared name the rest of the binder reasons about.
+        """
         variables: dict[str, int] = {}
         for path_index, path in enumerate(clause.paths):
             for index, element in enumerate(path.elements):
@@ -300,15 +318,16 @@ class _Binder:
                     continue
                 key = (path_index, index)
                 reused = element.var.text if element.var is not None else None
+                slot = _NodeSlot(element, self._node_label(element))
                 if reused is not None and reused in variables:
-                    slot = variables[reused]
-                    self._check_reused_label(self._node_slots[slot], element)
+                    first = variables[reused]
+                    self._check_reused_label(self._node_slots[first].label, slot)
                 else:
-                    slot = len(self._node_slots)
-                    self._node_slots.append(element)
+                    first = len(self._node_slots)
+                    self._node_slots.append(slot)
                     if reused is not None:
-                        variables[reused] = slot
-                self._node_slot_by_key[key] = slot
+                        variables[reused] = first
+                self._node_slot_by_key[key] = first
         relation_variables: set[str] = set()
         for path_index, path in enumerate(clause.paths):
             for index, element in enumerate(path.elements):
@@ -322,64 +341,156 @@ class _Binder:
                             span=element.var.span,
                         )
                     relation_variables.add(element.var.text)
+                type_name = self._rel_type(element)
                 self._rel_slot_by_key[(path_index, index)] = len(self._rel_slots)
                 self._rel_slots.append(
                     _RelSlot(
                         element,
+                        type_name,
                         self._node_slot_by_key[(path_index, index - 1)],
                         self._node_slot_by_key[(path_index, index + 1)],
-                        self._candidate_edges(element),
+                        self._candidate_edges(type_name),
                     )
                 )
 
-    def _check_reused_label(self, first: NodePat, second: NodePat) -> None:
-        if not first.labels or not second.labels:
+    def _check_reused_label(self, first: Name | None, second: _NodeSlot) -> None:
+        label = second.label
+        if first is None or label is None:
             return
-        if first.labels[0].text != second.labels[0].text:
-            subject = second.var.text if second.var is not None else "a node"
+        if first.text != label.text:
+            subject = second.pattern.var.text if second.pattern.var is not None else "a node"
             raise CypherSemanticError(
                 f"{subject} has more than one label",
                 query=self._text,
-                span=second.labels[0].span,
+                span=label.span,
                 hint="give each node one label",
             )
 
-    def _candidate_edges(self, pattern: RelPat) -> tuple[EdgeType, ...]:
+    def _candidate_edges(self, type_name: Name | None) -> tuple[EdgeType, ...]:
+        if type_name is None:
+            return self._schema.edges
+        return tuple(edge for edge in self._schema.edges if edge.type == type_name.text)
+
+    def _node_label(self, pattern: NodePat) -> Name | None:
+        """Resolve a node's label position to a declared label, once."""
+        if not pattern.labels:
+            return None
+        if len(pattern.labels) > 1:
+            first, second = pattern.labels[0], pattern.labels[1]
+            subject = pattern.var.text if pattern.var is not None else "a node"
+            raise CypherSemanticError(
+                f"{subject} has more than one label",
+                query=self._text,
+                span=(first.span[0], second.span[1]),
+                hint="give each node one label",
+            )
+        return self._selector(
+            pattern.labels[0], "label", tuple(node.label for node in self._schema.nodes)
+        )
+
+    def _rel_type(self, pattern: RelPat) -> Name | None:
+        """Resolve a relationship's type position to a declared type, once."""
         if len(pattern.types) > 1:
             raise UnsupportedCypherError(
                 "a relationship with several types is not supported yet",
                 query=self._text,
                 span=pattern.types[1].span,
             )
-        if pattern.types:
-            wanted = pattern.types[0].text
-            return tuple(edge for edge in self._schema.edges if edge.type == wanted)
-        return self._schema.edges
+        if not pattern.types:
+            return None
+        return self._selector(
+            pattern.types[0],
+            "relationship type",
+            tuple(edge.type for edge in _unique_types(self._schema.edges)),
+        )
+
+    def _selector(self, ref: LabelRef, kind: str, declared: tuple[str, ...]) -> Name:
+        """A literal name, or one `$param` naming exactly one declared label or type.
+
+        A selector is compile-time: the value only chooses among names the schema declares, so it
+        is never an identifier and never an emitted parameter, and the SQL is the literal's SQL.
+        """
+        match ref:
+            case Name():
+                return ref
+            case Selector(param=Param(name=name, span=span)):
+                if self._template:
+                    # A template's interpolations are values; a name position has no channel for
+                    # one, so a `$name` left in its text cannot select anything.
+                    raise CypherSyntaxError(
+                        "a t-string cannot select a label or relationship type",
+                        query=self._text,
+                        span=span,
+                        hint="write the name as text in the template; interpolations are "
+                        "values, never names",
+                    )
+                source = self._param_value(name, span)
+                value = source.value
+                plural = f"{kind}s"
+                if isinstance(value, (list, tuple)):
+                    raise UnsupportedCypherError(
+                        f"parameter {ref.text} names several {plural}",
+                        query=self._text,
+                        span=span,
+                        hint=f"use one {kind} per pattern element; matching several {plural} "
+                        "at once is not supported",
+                    )
+                if not isinstance(value, str):
+                    raise ParameterError(
+                        f"parameter {ref.text} must be a declared {kind}, not "
+                        f"{type(value).__name__}",
+                        query=self._text,
+                        span=span,
+                        hint=self._declared_hint(kind, declared),
+                    )
+                if value not in declared:
+                    suggestion = did_you_mean(value, declared, prefix=":")
+                    fix = f"; {suggestion}" if suggestion else "; declare it in Schema"
+                    listed = self._declared_hint(kind, declared, fix)
+                    hint = f"{listed}{fix}" if listed else suggestion
+                    raise ParameterError(
+                        f"parameter {ref.text} names no declared {kind}: '{bounded_text(value)}'",
+                        query=self._text,
+                        span=span,
+                        hint=None if hint is None else bounded_text(hint),
+                    )
+                return Name(value, span)
+
+    def _declared_hint(self, kind: str, declared: tuple[str, ...], fix: str = "") -> str | None:
+        """The bounded list of declared names, or `None` when the schema declares none.
+
+        `fix` is appended after the list, so its bytes are reserved out of the 63-byte budget.
+        """
+        budget = _MAX_SUGGESTION_BYTES - len(fix.encode("utf-8", errors="ignore"))
+        listed = bounded_names(declared, prefix=":", lead=f"{kind}s: ", budget=budget)
+        return bounded_text(listed) or None
 
     # ---------------------------------------------------------------- inference
 
     def _infer(self) -> None:
         """Narrow node types with the declared edges to a fixpoint, then resolve relationships."""
-        self._node_candidates = [self._initial_candidates(pattern) for pattern in self._node_slots]
+        self._node_candidates = [self._initial_candidates(slot) for slot in self._node_slots]
         self._rel_allowed = [slot.candidates for slot in self._rel_slots]
         for _ in range(self._schema.limits.max_pattern_size):
             if not self._narrow():
                 break
         for index, slot in enumerate(self._rel_slots):
-            if slot.pattern.types and not self._rel_allowed[index]:
-                raise self._no_edge(slot)
-        for index, pattern in enumerate(self._node_slots):
-            if pattern.labels:
+            if slot.type_name is not None and not self._rel_allowed[index]:
+                raise self._no_edge(slot, slot.type_name)
+        for index, node_slot in enumerate(self._node_slots):
+            if node_slot.label is not None:
                 continue
             candidates = self._node_candidates[index]
             if len(candidates) == 1:
                 continue
-            subject = pattern.var.text if pattern.var is not None else "the pattern"
+            subject = (
+                node_slot.pattern.var.text if node_slot.pattern.var is not None else "the pattern"
+            )
             listed = " or ".join(f":{node.label}" for node in candidates) or "none declared"
             raise CypherSemanticError(
                 f"cannot tell which node type {subject} is: {listed}",
                 query=self._text,
-                span=pattern.span,
+                span=node_slot.pattern.span,
                 hint="add a label",
             )
         self._resolutions = [
@@ -402,18 +513,21 @@ class _Binder:
             if narrowed != self._rel_allowed[index]:
                 self._rel_allowed[index] = narrowed
                 changed = True
-        for index, pattern in enumerate(self._node_slots):
-            if pattern.labels:
+        for index, node_slot in enumerate(self._node_slots):
+            if node_slot.label is not None:
                 continue
             allowed: list[NodeType] = []
             constrained = False
-            for slot_index, slot in enumerate(self._rel_slots):
-                if index not in (slot.left, slot.right) or not self._rel_allowed[slot_index]:
+            for slot_index, relation in enumerate(self._rel_slots):
+                if (
+                    index not in (relation.left, relation.right)
+                    or not self._rel_allowed[slot_index]
+                ):
                     continue
                 constrained = True
                 for edge in self._rel_allowed[slot_index]:
                     allowed.extend(
-                        _endpoint_types(edge, index == slot.left, slot.pattern.direction)
+                        _endpoint_types(edge, index == relation.left, relation.pattern.direction)
                     )
             if not constrained:
                 continue
@@ -423,18 +537,9 @@ class _Binder:
                 changed = True
         return changed
 
-    def _initial_candidates(self, pattern: NodePat) -> tuple[NodeType, ...]:
-        if len(pattern.labels) > 1:
-            first, second = pattern.labels[0], pattern.labels[1]
-            subject = pattern.var.text if pattern.var is not None else "a node"
-            raise CypherSemanticError(
-                f"{subject} has more than one label",
-                query=self._text,
-                span=(first.span[0], second.span[1]),
-                hint="give each node one label",
-            )
-        if pattern.labels:
-            return (self._find_node_type(pattern.labels[0]),)
+    def _initial_candidates(self, slot: _NodeSlot) -> tuple[NodeType, ...]:
+        if slot.label is not None:
+            return (self._find_node_type(slot.label),)
         return self._schema.nodes
 
     def _resolve(self, slot: _RelSlot, index: int) -> _Resolution:
@@ -473,11 +578,10 @@ class _Binder:
                     found.add(Orientation.BACKWARD)
                 return frozenset(found)
 
-    def _no_edge(self, slot: _RelSlot) -> CypherSemanticError:
+    def _no_edge(self, slot: _RelSlot, wanted: Name) -> CypherSemanticError:
         patterns = self._node_slots
         left_label = _labels(self._node_candidates[slot.left], patterns[slot.left])
         right_label = _labels(self._node_candidates[slot.right], patterns[slot.right])
-        wanted = slot.pattern.types[0]
         declared = tuple(edge for edge in self._schema.edges if edge.type == wanted.text)
         if not declared:
             types = _unique_types(self._schema.edges)
@@ -1167,15 +1271,8 @@ class _Binder:
 
 
 def _declared_properties_hint(properties: Mapping[str, Column]) -> str | None:
-    """An edge's declared properties, in declaration order, capped at 63 UTF-8 bytes."""
-    if not properties:
-        return None
-    listed = f"its properties: {', '.join(properties)}"
-    if len(listed.encode("utf-8")) <= _MAX_SUGGESTION_BYTES:
-        return listed
-    limit = _MAX_SUGGESTION_BYTES - len(_ELLIPSIS.encode("utf-8"))
-    kept = listed.encode("utf-8")[:limit].decode("utf-8", errors="ignore").rstrip(", ")
-    return f"{kept}{_ELLIPSIS}"
+    """An edge's declared properties, in declaration order, inside the 63-byte hint budget."""
+    return bounded_names(properties, lead="its properties: ") or None
 
 
 def _flip(op: Op) -> Op:
@@ -1307,10 +1404,10 @@ def _category(value: object) -> str | None:
     return None
 
 
-def _labels(candidates: tuple[NodeType, ...], pattern: NodePat) -> str:
+def _labels(candidates: tuple[NodeType, ...], slot: _NodeSlot) -> str:
     if len(candidates) == 1:
         return f":{candidates[0].label}"
-    return pattern.var.text if pattern.var is not None else "the node"
+    return slot.pattern.var.text if slot.pattern.var is not None else "the node"
 
 
 def _columns(edge: EdgeType, side: NodeType) -> str:

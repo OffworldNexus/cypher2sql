@@ -112,7 +112,8 @@ only by predicates are `CROSS JOIN`ed.
 
 ## Security model
 1. Values (literals, `$params`, interpolations) only travel in `params`, checked to fit first; errors never
-   include them and quote only the user's query line, capped at 120 chars.
+   include them and quote only the user's query line, capped at 120 chars. The one exception is a rejected
+   label/type selector, whose text is echoed truncated to 63 bytes so the message can name the declaration.
 2. Identifiers only come from `NodeType`/`EdgeType`, validated (non-empty; ≤ 63 bytes, never truncated into a
    collision; no NUL; no `%`) and quoted by one function.
 3. Query names are lookup keys only (unknown = compile error); suggestions come from the declared schema, so

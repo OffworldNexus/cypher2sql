@@ -22,6 +22,7 @@ from ._ast import (
     Expr,
     HasLabel,
     IsNull,
+    LabelRef,
     Lit,
     Match,
     Name,
@@ -35,6 +36,7 @@ from ._ast import (
     Query,
     RelPat,
     Return,
+    Selector,
     Var,
     Where,
     Xor,
@@ -171,6 +173,14 @@ class _Parser:
         self._advance()
         return Name(_token_name(token), token.span)
 
+    def _label_ref(self, what: str) -> LabelRef:
+        """A label or type position: a literal name, or one `$param` compile-time selector."""
+        token = self._peek()
+        if token.kind is TokenKind.PARAM:
+            self._advance()
+            return Selector(Param(cast(str, token.value), token.span))
+        return self._name(what)
+
     def _interpolation_in_name(self, token: Token) -> CypherSyntaxError:
         """An interpolation is a value; a label, type, property or variable is written as text."""
         return self._syntax("interpolations are values; names come from the query text", token.span)
@@ -298,7 +308,7 @@ class _Parser:
         else:
             self._expect(TokenKind.MINUS)
         var: Name | None = None
-        types: tuple[Name, ...] = ()
+        types: tuple[LabelRef, ...] = ()
         props: tuple[PropEntry, ...] = ()
         length: tuple[int | None, int | None] | None = None
         if self._peek().kind is TokenKind.LBRACKET:
@@ -309,7 +319,7 @@ class _Parser:
                 var = self._name("a relationship variable")
             if self._peek().kind is TokenKind.COLON:
                 self._advance()
-                types = (self._name("a relationship type"),)
+                types = (self._label_ref("a relationship type"),)
                 if self._peek().kind is TokenKind.PIPE:
                     raise self._unsupported(self._peek(), "a relationship with several types")
             if self._peek().kind is TokenKind.STAR:
@@ -354,10 +364,10 @@ class _Parser:
             )
             else None
         )
-        labels: list[Name] = []
+        labels: list[LabelRef] = []
         while self._peek().kind is TokenKind.COLON:
             self._advance()
-            labels.append(self._name("a label"))
+            labels.append(self._label_ref("a label"))
         props = self._property_map() if self._peek().kind is TokenKind.LBRACE else ()
         closing = self._expect(TokenKind.RPAREN)
         return NodePat(var, tuple(labels), props, (opening.span[0], closing.span[1]))

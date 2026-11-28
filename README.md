@@ -42,7 +42,8 @@ join a CTE. Compiling never touches the database; on Python ≥ 3.14 a [t-string
 values as `{expr}` and takes no `params` dict.
 
 - Your database stays relational: no graph extension, no data migration, no runtime dependencies.
-- Values are always bound parameters; identifiers always come from your declared schema.
+- Property values are always bound parameters; a label/type selector only chooses among identifiers from your
+  declared schema.
 - Correctness is checked against the in-scope subset of the official
   [openCypher TCK](https://github.com/opencypher/openCypher/tree/main/tck) (vendored in
   `vendor/opencypher-tck/`) on a real PostgreSQL: 12 of 3,897 scenarios today;

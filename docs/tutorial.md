@@ -167,8 +167,45 @@ print(conn.execute(sql, (*buyers.params, "Grace")).fetchall())
 [('Ada',)]
 ```
 Django, single-column key: `filter(pk__in=RawSQL(q.sql, q.params))`; composite keys: join a CTE.
-## 8. When a query is wrong
-Errors point at the problem and suggest a fix; they never repeat your parameter values.
+## 8. One template, several node types
+A label or a relationship type can be a parameter, so one template compiles for different declared shapes. Here the same template asks for Ada's orders, then her reviews.
+```python
+template = "MATCH (c:Customer {name: $name})-[:$rel]->(x:$kind) RETURN x"
+orders = shop.to_sql(template, {"name": "Ada", "rel": "PLACED", "kind": "Order"})
+print(orders.sql)
+print(keys(orders))
+```
+```text output
+SELECT n2."id"
+FROM "order" AS n2
+WHERE EXISTS (
+  SELECT 1
+  FROM "customer" AS n1
+  WHERE n2."customer_id" = n1."id"
+    AND n1."name" = %s::text
+)
+[(10,)]
+```
+The second call changes only `rel` and `kind`; the SQL is the one for `:Review`, including its composite key.
+```python
+reviews = shop.to_sql(template, {"name": "Ada", "rel": "WROTE", "kind": "Review"})
+print(reviews.sql)
+print(keys(reviews))
+```
+```text output
+SELECT n2."customer_id", n2."product_sku"
+FROM "review" AS n2
+WHERE EXISTS (
+  SELECT 1
+  FROM "customer" AS n1
+  WHERE n2."customer_id" = n1."id"
+    AND n1."name" = %s::text
+)
+[(1, 'LAMP')]
+```
+Only declared names are accepted: an unknown one raises `ParameterError`, and a list of labels is rejected too — one label per element. The value only selects among the identifiers you declared, so it never becomes SQL text; prepare one statement per label and type. Limits, inference and ambiguity errors are unchanged.
+## 9. When a query is wrong
+Errors point at the problem and suggest a fix; they never repeat property values (a label/type selector is the exception: naming what was rejected is how the message points at a declaration).
 ```python
 from cypher2sql import QueryError
 try:

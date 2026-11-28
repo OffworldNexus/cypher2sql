@@ -81,21 +81,48 @@ class Path:
 
 
 @dataclass(frozen=True, slots=True)
+class Selector:
+    """A `$param` written where a label or a relationship type belongs.
+
+    It is a compile-time selector: the value names one declared label or type, and never becomes
+    an identifier. `text` is only how the query wrote it (`$kind`), so messages can point at it.
+    """
+
+    param: Param
+
+    @property
+    def span(self) -> Span:
+        """The span of the `$param` token."""
+        return self.param.span
+
+    @property
+    def text(self) -> str:
+        """The selector as written, `$name`; never a label or a type."""
+        return f"${self.param.name}"
+
+
+type LabelRef = Name | Selector
+
+
+@dataclass(frozen=True, slots=True)
 class NodePat:
-    """`(var:Label {key: value, ...})`, every part optional."""
+    """`(var:Label {key: value, ...})`, every part optional; a label may be a `$param`."""
 
     var: Name | None
-    labels: tuple[Name, ...]
+    labels: tuple[LabelRef, ...]
     props: tuple[PropEntry, ...]
     span: Span
 
 
 @dataclass(frozen=True, slots=True)
 class RelPat:
-    """`-[var:TYPE {key: value}]->`, every part optional; `length` is `*`-bounded."""
+    """`-[var:TYPE {key: value}]->`, every part optional; `length` is `*`-bounded.
+
+    A type may be a `$param` selector.
+    """
 
     var: Name | None
-    types: tuple[Name, ...]
+    types: tuple[LabelRef, ...]
     direction: Direction
     props: tuple[PropEntry, ...]
     length: tuple[int | None, int | None] | None
