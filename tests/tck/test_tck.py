@@ -13,23 +13,34 @@ Two kinds of items run (``docs/design.md#tck``):
 Other categories are never executed (they are counted in the printed report). No in-scope
 scenario is ever skipped or xfailed.
 
+A compile-time error scenario passes only when the raised class *and* the TCK's detail code both
+match the documented tables below: matching the class alone is weaker than what the TCK asserts
+and does not count.
+
 The pure derivation and comparison rules also have unit tests here: they need no PostgreSQL.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import psycopg
 import pytest
 
-from cypher2sql import Cypher2SQLError, CypherSemanticError, CypherSyntaxError
+from cypher2sql import (
+    Cypher2SQLError,
+    CypherSemanticError,
+    CypherSyntaxError,
+    ParameterError,
+    QueryError,
+)
 
 from ._compare import CompareError, NodeIdentity, compare_identities, expected_identities
 from ._derive import UNLABELED, DerivationError, Statement, derive
-from ._gherkin import Scenario
+from ._gherkin import Scenario, parse_feature
 from ._graph import GraphError, build_graph, parse_parameter_value
 from ._scope import (
     FEATURES_PATH,
@@ -112,8 +123,85 @@ def _parameters(scenario: Scenario) -> dict[str, object]:
     return values
 
 
-def _expects_compile_error(scenario: Scenario) -> bool:
-    return any("raised at compile time" in step.text for step in scenario.steps)
+# ---------------------------------------------------------------- compile-error expectations
+
+#: ``Then a <Type> should be raised at compile time: <Detail>``; the detail is mandatory: every
+#: TCK compile-time-error step names one, and asserting the class alone is not conformance.
+_COMPILE_ERROR_STEP = re.compile(
+    r"^(?:a|an) (?P<kind>[A-Za-z]+) should be raised at compile time: (?P<detail>[A-Za-z]+)$"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CompileErrorExpectation:
+    """What one error scenario asserts: the TCK's error ``Type`` and its ``Detail`` code."""
+
+    kind: str
+    detail: str
+
+    @property
+    def label(self) -> str:
+        """The expectation as the report prints it, e.g. ``SyntaxError: UndefinedVariable``."""
+        return f"{self.kind}: {self.detail}"
+
+
+#: The TCK's error ``Type`` → the public classes we may raise for it. Only honest counterparts
+#: are listed; every scenario whose type is absent is out of scope (``docs/design.md#tck``).
+_ERROR_CLASSES: dict[str, tuple[type[Cypher2SQLError], ...]] = {
+    # The TCK's SyntaxError is every compile-time error that is not a type error; our finer split
+    # reports those as CypherSyntaxError (unparseable text) or CypherSemanticError (names).
+    "SyntaxError": (CypherSyntaxError, CypherSemanticError),
+    # openCypher's static type checks happen while binding, where CypherSemanticError comes from.
+    "TypeError": (CypherSemanticError,),
+    # A `$param` the query uses and `to_sql` did not receive is our `ParameterError`.
+    "ParameterMissing": (ParameterError,),
+}
+
+#: The TCK's ``Detail`` → a predicate on ``QueryError.reason``. A detail we cannot reproduce is
+#: absent on purpose: its scenarios are out of scope, never accepted on the class alone.
+_ERROR_DETAILS: dict[str, re.Pattern[str]] = {
+    # `_bind` rejects a name that no MATCH binds and no parameter supplies with
+    # "unknown variable <name>", which is the UndefinedVariable assertion itself.
+    "UndefinedVariable": re.compile(r"^unknown variable \S"),
+    # `_bind` raises `ParameterError("missing parameter $name")` for a `$param` `to_sql` did
+    # not receive, which is exactly the MissingParameter assertion.
+    "MissingParameter": re.compile(r"^missing parameter \$"),
+}
+
+
+def _compile_error_expectation(scenario: Scenario) -> CompileErrorExpectation | None:
+    """The scenario's compile-time error assertion, or ``None`` when it expects rows."""
+    for step in scenario.steps:
+        text = step.text.strip()
+        if "raised at compile time" not in text:
+            continue
+        match = _COMPILE_ERROR_STEP.match(text)
+        if match is None:
+            raise CompareError(
+                f"compile-time error step without a `<Type>: <Detail>` assertion: {text!r}; "
+                "the TCK always names a detail code and we never accept the class alone"
+            )
+        return CompileErrorExpectation(kind=match["kind"], detail=match["detail"])
+    return None
+
+
+def _matches_expected_error(error: Cypher2SQLError, expectation: CompileErrorExpectation) -> bool:
+    """Both the TCK's error type and its detail code must be reproduced."""
+    expected_classes = _ERROR_CLASSES.get(expectation.kind)
+    if expected_classes is None or not isinstance(error, expected_classes):
+        return False
+    predicate = _ERROR_DETAILS.get(expectation.detail)
+    return (
+        predicate is not None
+        and isinstance(error, QueryError)
+        and predicate.search(error.reason) is not None
+    )
+
+
+def _error_mismatch(expectation: CompileErrorExpectation, error: Cypher2SQLError) -> str:
+    """``expected <Type>: <Detail>, got <class>: <reason>``, the report's one-line diagnosis."""
+    reason = error.reason if isinstance(error, QueryError) else str(error)
+    return f"expected {expectation.label}, got {type(error).__name__}: {reason}"
 
 
 def _result_cells(scenario: Scenario) -> tuple[str, ...] | None:
@@ -170,10 +258,10 @@ def run_scenario(connection: psycopg.Connection[tuple[object, ...]], case: Case)
         failure = _failure(case, cypher, str(error))
         return Outcome(False, failure.detail, reclassify=error.category)
 
-    expects_error = _expects_compile_error(scenario)
+    expectation = _compile_error_expectation(scenario)
     expected: tuple[NodeIdentity, ...] | None = None
     expectation_problem = "the scenario has no expected result"
-    if not expects_error:
+    if expectation is None:
         try:
             cells = _result_cells(scenario)
             if cells is not None:
@@ -183,24 +271,26 @@ def run_scenario(connection: psycopg.Connection[tuple[object, ...]], case: Case)
 
     try:
         compiled = plan.schema.to_sql(cypher, parameters)
-    except (CypherSyntaxError, CypherSemanticError) as error:
-        if expects_error:
-            return Outcome(True)
-        return _failure(case, cypher, "compile error", comparison=str(error), expected=expected)
     except Cypher2SQLError as error:
+        if expectation is not None:
+            if _matches_expected_error(error, expectation):
+                return Outcome(True)
+            return _failure(
+                case, cypher, _error_mismatch(expectation, error), comparison=str(error)
+            )
         return _failure(
             case,
             cypher,
-            "the compiler does not support this query",
+            "the compiler rejected a scenario that expects rows",
             comparison=str(error),
             expected=expected,
         )
 
-    if expects_error:
+    if expectation is not None:
         return _failure(
             case,
             cypher,
-            "expected a compile-time SyntaxError or SemanticError, but the query compiled",
+            f"expected {expectation.label}, but the query compiled",
             sql=compiled.sql,
         )
     if expected is None:
@@ -268,7 +358,7 @@ def test_tck_scenario(
     match scenario_case.category:
         case Category.IN:
             if not outcome.passed:
-                pytest.fail(outcome.detail)
+                pytest.fail(f"{outcome.detail}\nrerun: {nodeid}")
         case Category.PLANNED:
             if outcome.passed:
                 pytest.fail(
@@ -598,3 +688,91 @@ def test_report_says_how_many_items_a_filtered_run_left_out() -> None:
     assert lines[0] == "in-scope passing: 1 / 172, out-of-scope: 223 (by category)"
     assert lines[1] == "in-scope not run: 171 / 172 (filtered or stopped early)"
     assert lines[2] == "planned not run: 223 / 223 (filtered or stopped early)"
+
+
+# ---------------------------------------------------------------- error expectation units
+
+
+def _scenarios(feature: str) -> tuple[Scenario, ...]:
+    return parse_feature("Feature: Demo\n" + feature).scenarios
+
+
+def test_compile_error_step_reads_the_type_and_the_detail() -> None:
+    with_detail, expected_rows = _scenarios(
+        '''  Scenario: [1] Detail
+    When executing query:
+      """
+      MATCH (n) RETURN n
+      """
+    Then a SyntaxError should be raised at compile time: UndefinedVariable
+
+  Scenario: [2] Rows
+    When executing query:
+      """
+      MATCH (n) RETURN n
+      """
+    Then the result should be, in any order:
+      | n |
+'''
+    )
+
+    expectation = _compile_error_expectation(with_detail)
+
+    assert expectation == CompileErrorExpectation(kind="SyntaxError", detail="UndefinedVariable")
+    assert expectation is not None
+    assert expectation.label == "SyntaxError: UndefinedVariable"
+    assert _compile_error_expectation(expected_rows) is None
+
+
+def test_compile_error_step_without_a_detail_is_a_runner_error() -> None:
+    (class_only,) = _scenarios(
+        '''  Scenario: [1] Class only
+    When executing query:
+      """
+      MATCH (n) RETURN n
+      """
+    Then a TypeError should be raised at compile time
+'''
+    )
+
+    with pytest.raises(CompareError, match="without a `<Type>: <Detail>` assertion"):
+        _compile_error_expectation(class_only)
+
+
+def test_expected_error_needs_the_mapped_class_and_the_detail_predicate() -> None:
+    undefined = CompileErrorExpectation(kind="SyntaxError", detail="UndefinedVariable")
+
+    assert _matches_expected_error(CypherSemanticError("unknown variable foo"), undefined)
+    assert not _matches_expected_error(CypherSyntaxError("expected a value"), undefined)
+    assert not _matches_expected_error(CypherSemanticError("expected a value"), undefined)
+
+    # The class alone must not pass: `MissingParameter` needs its reason predicate.
+    missing = CompileErrorExpectation(kind="ParameterMissing", detail="MissingParameter")
+    assert _matches_expected_error(ParameterError("missing parameter $p1"), missing)
+    assert not _matches_expected_error(ParameterError("parameter $p1 has the wrong type"), missing)
+
+
+def test_every_in_scope_error_expectation_is_verifiable() -> None:
+    unverifiable: list[str] = []
+    for case in _CASES:
+        if case.category is not Category.IN:
+            continue
+        expectation = _compile_error_expectation(case.scenario)
+        if expectation is None:
+            continue
+        if expectation.kind not in _ERROR_CLASSES:
+            unverifiable.append(f"{case.key}: no class for {expectation.kind}")
+        elif expectation.detail not in _ERROR_DETAILS:
+            unverifiable.append(f"{case.key}: no predicate for {expectation.detail}")
+
+    assert unverifiable == []
+
+
+def test_every_compile_error_step_in_the_corpus_has_the_documented_shape() -> None:
+    for path, feature in discover(FEATURES_PATH).items():
+        for scenario in feature.scenarios:
+            for step in scenario.steps:
+                if "raised at compile time" in step.text:
+                    assert _COMPILE_ERROR_STEP.match(step.text.strip()) is not None, (
+                        f"{path}::{scenario.title}: {step.text!r}"
+                    )

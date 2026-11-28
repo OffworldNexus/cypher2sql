@@ -155,7 +155,9 @@ The TCK assumes a schemaless graph and full projections; we return keys over a s
    by (labels, properties); one matching node is checked exactly; look-alikes (`CREATE (), ()`) must return a count in
    `[1, min(look-alikes, expected)]`; order and multiplicity are not checked (the product returns sets); unexpected
    descriptions fail.
-6. **Errors:** a compile-time error scenario passes on `CypherSyntaxError`/`CypherSemanticError`.
+6. **Errors:** a compile-time error scenario passes only when both the TCK's expected error `Type` (mapped to
+   our public class) and its `Detail` (mapped to a predicate on `reason`) match. Every TCK compile-time-error
+   step names a detail, so there is no class-only path; see [Compile-error expectations](#compile-error-expectations).
 
 `tests/tck/scope.toml` (generated and maintained by `tools/tck_scope.py`):
 
@@ -175,15 +177,50 @@ in_scope_floor = 1   # must equal the number of "in" entries; lowering it needs 
 | `projection` | returns anything but one node variable (properties, relationships, paths, several columns) | no |
 | `aggregation` | depends on aggregates (`count`, `collect`, …) | not in 0.1.0 |
 | `ordering-paging` | depends on `ORDER BY`, `SKIP`, `LIMIT` | no (keys are a set) |
-| `unsupported-clause` | `UNWIND`, `UNION`, `CALL`, `FOREACH`, procedures | not in 0.1.0 |
-| `unsupported-expression` | functions/operators outside our expression language (temporal, maps, `CASE`, comprehensions, type conversion) | not in 0.1.0 |
-| `schemaless-only` | the graph or query has no static-schema equivalent (multi-label nodes, mixed property types, ambiguous unlabeled matches, runtime `labels()`/`type()`) | no |
+| `unsupported-clause` | `UNWIND`, `UNION`, `CALL`, `FOREACH`, procedures, named paths (`MATCH p = …`) | not in 0.1.0 |
+| `unsupported-expression` | functions/operators outside our expression language (temporal, maps, `CASE`, comprehensions, type conversion), pattern predicates | not in 0.1.0 |
+| `schemaless-only` | the graph or query has no static-schema equivalent (multi-label nodes, mixed property types, ambiguous or untyped unlabeled matches, runtime `labels()`/`type()`) | no |
 | `runtime-error` | expects an error raised at run time | no |
 | `setup-unsupported` | setup is not plain `CREATE` | no |
 
 **Ratchet:** `tests/tck/test_scope.py` fails on a missing scenario, stale key, unknown category, or
 `in_scope_floor` ≠ the `in` count, so a coverage decrease is a visible, reviewed diff; `make tck` prints
 `in-scope passing: N / N, out-of-scope: M (by category)`.
+
+### Compile-error expectations
+
+A `Then a <Type> should be raised at compile time: <Detail>` step asserts an error type *and* a detail code.
+We verify both, from two tables in `tests/tck/test_tck.py`; a step without a detail is a runner error, and a
+scenario whose type or detail is absent from the tables is out of scope. Matching the class alone was the old
+rule and inflated the ratchet, so the floor was lowered from 172 to 12 as a correction, not a regression. The
+floor's value and the reason for every moved scenario live in this subsection: `scope.toml` stays the
+canonical classification, and its header is generated from `tests/tck/_scope.py`, so hand-written reasons
+there would be lost on the next `tck_scope.py` run.
+
+| TCK `Type` | the class we raise | why it is the counterpart |
+|---|---|---|
+| `SyntaxError` | `CypherSyntaxError` or `CypherSemanticError` | the TCK's `SyntaxError` is every compile-time error that is not a type error; our finer split calls unparseable text a syntax error and unknown names a semantic one |
+| `TypeError` | `CypherSemanticError` | openCypher's static type checks are binding-time checks here |
+| `ParameterMissing` | `ParameterError` | a `$param` the query uses and `to_sql` did not receive |
+
+| TCK `Detail` | predicate on `reason` | why it is the counterpart |
+|---|---|---|
+| `UndefinedVariable` | starts with `unknown variable` | the binder's undefined-name rejection *is* that assertion |
+| `MissingParameter` | starts with `missing parameter $` | the binder's missing-`$param` rejection *is* that assertion; its only scenario needs procedure setup, so it stays `setup-unsupported` |
+
+The details we do not reproduce, and where their scenarios now live:
+
+| detail codes | category | why we cannot verify them |
+|---|---|---|
+| `VariableTypeConflict`, `VariableAlreadyBound` on a named path (`MATCH p = …`) | `unsupported-clause` | named paths are not parsed, so the assertion is never reached |
+| `InvalidArgumentType` on a property of a named path (`MATCH r = … WHERE r.name = …`) | `unsupported-clause` | named paths and path-typed values are not supported, so it is rejected while parsing `MATCH r = …` |
+| `VariableTypeConflict` on an untyped relationship between unlabeled nodes (directed ones included) | `schemaless-only` | the derived schema has no such edge; the binder rejects before the variable-reuse check |
+| `InvalidParameterUse` on a pattern predicate; `InvalidArgumentType`/`UndefinedVariable` on a pattern predicate or a bare-identifier operand | `unsupported-expression` | pattern predicates and bare-identifier operands are outside our expression language |
+| `InvalidArgumentType` on `RETURN NOT <literal>` | `projection` | the query projects a value, not the key of one node type |
+| every other code (`InvalidAggregation`, `UnexpectedSyntax`, `IntegerOverflow`, …) | its feature's category | the feature (aggregation, writes, ordering, …) is out of scope on its own |
+
+A `planned` scenario needing an unimplemented feature raises `UnsupportedCypherError`, which is not
+`CypherSyntaxError`, so it can never be mistaken for the expected error and promoted early.
 
 ## Decisions
 

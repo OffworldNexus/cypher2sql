@@ -43,9 +43,10 @@ values as `{expr}` and takes no `params` dict.
 
 - Your database stays relational: no graph extension, no data migration, no runtime dependencies.
 - Values are always bound parameters; identifiers always come from your declared schema.
-- Correctness is checked against the official
+- Correctness is checked against the in-scope subset of the official
   [openCypher TCK](https://github.com/opencypher/openCypher/tree/main/tck) (vendored in
-  `vendor/opencypher-tck/`) on a real PostgreSQL.
+  `vendor/opencypher-tck/`) on a real PostgreSQL: 12 of 3,897 scenarios today;
+  `tests/tck/scope.toml` classifies every one and `docs/design.md#tck` records why.
 
 Start with the [tutorial](docs/tutorial.md); every name is in the [API reference](docs/api.md).
 
