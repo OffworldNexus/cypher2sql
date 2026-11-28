@@ -228,14 +228,14 @@ def test_limits_are_unchanged_by_a_selector() -> None:
 # ---------------------------------------------------------------- rejected selectors
 
 
-def test_an_unknown_label_names_the_value_the_declared_labels_and_a_fix() -> None:
+def test_an_unknown_label_value_names_the_value_and_suggests() -> None:
     with pytest.raises(ParameterError) as caught:
         SHOP.to_sql(TEMPLATE, {"kind": "Custmer"})
 
     error = caught.value
     assert error.reason == "parameter $kind names no declared label: 'Custmer'"
-    assert error.hint == "labels: :Customer, :Product, :Order\u2026; did you mean :Customer?"
-    assert len(error.hint.encode("utf-8")) == 63
+    assert error.hint == "did you mean :Customer?"
+    assert len(error.hint.encode("utf-8")) <= 63
     assert error.span == (9, 14)
 
 
@@ -265,11 +265,11 @@ def test_an_injection_attempt_is_a_parameter_error_and_never_sql(value: str) -> 
     assert "SELECT" not in caught.value.reason
 
 
-def test_a_value_near_no_declared_name_still_gets_the_list_and_a_fix() -> None:
+def test_a_value_near_no_declared_name_still_gets_the_declared_labels() -> None:
     with pytest.raises(ParameterError) as caught:
         SHOP.to_sql(TEMPLATE, {"kind": "Project; DROP TABLE product"})
 
-    assert caught.value.hint == "labels: :Customer, :Product, :Order\u2026; declare it in Schema"
+    assert caught.value.hint == "labels: :Customer, :Product, :Order, :Review"
     assert len(caught.value.hint.encode("utf-8")) <= 63
 
 
@@ -367,9 +367,7 @@ def test_an_unknown_relationship_type_is_a_parameter_error() -> None:
         SHOP.to_sql("MATCH (c:Customer)-[:$rel]->(o:Order) RETURN o", {"rel": "OWNZZ"})
 
     assert caught.value.reason == "parameter $rel names no declared relationship type: 'OWNZZ'"
-    assert caught.value.hint == (
-        "relationship types: :PLACED, :CONTAINS\u2026; declare it in Schema"
-    )
+    assert caught.value.hint == "relationship types: :PLACED, :CONTAINS, :WROTE"
 
 
 def test_a_declared_type_that_does_not_join_raises_the_literal_error() -> None:

@@ -3,8 +3,10 @@
 Every lookup key is a name from the query; every answer comes from the declared schema. Unknown
 names are compile errors that suggest declared names only, and a `$param` value must fit the
 property's type before PostgreSQL ever sees it. Values are appended to `Bound.values`; no property
-value is ever part of a message or of the plan. A label or type selector is the one exception in a
-message: its rejected text is echoed to name the declaration it should have been.
+value is ever part of a message or of the plan. A name taken from the query text — a selector's
+rejected text, an unknown label, type, property, variable or `$param` name — is echoed in a message
+only through `bounded_text`, so a caller-sized name cannot make a caller-sized message; a declared
+name is bounded by the schema and is named as declared.
 
 Relationships are resolved here, not in the planner: a typed relationship must name one declared
 edge, an untyped or undirected one may instead follow the shortest declared path between its
@@ -168,6 +170,14 @@ class _ValueSource:
     span: Span
     label: str | None = None
 
+    @property
+    def shown(self) -> str:
+        """How a message names this token; `_param_value` sets it together with `param`."""
+        if self.param is None or self.label is None:
+            # Unreachable by construction: only a value token is ever named in a message.
+            raise RuntimeError("a literal has no written name to show in a message")
+        return self.label
+
 
 @dataclass(frozen=True, slots=True)
 class _Conditional:
@@ -275,7 +285,7 @@ class _Binder:
         target = variables.get(target_return.var.text)
         if target is None:
             raise CypherSemanticError(
-                f"unknown variable {target_return.var.text}",
+                f"unknown variable {bounded_text(target_return.var.text)}",
                 query=self._text,
                 span=target_return.var.span,
                 hint=_DECLARE_IN_MATCH,
@@ -366,7 +376,11 @@ class _Binder:
         if first is None or label is None:
             return
         if first.text != label.text:
-            subject = second.pattern.var.text if second.pattern.var is not None else "a node"
+            subject = (
+                bounded_text(second.pattern.var.text)
+                if second.pattern.var is not None
+                else "a node"
+            )
             raise CypherSemanticError(
                 f"{subject} has more than one label",
                 query=self._text,
@@ -385,7 +399,7 @@ class _Binder:
             return None
         if len(pattern.labels) > 1:
             first, second = pattern.labels[0], pattern.labels[1]
-            subject = pattern.var.text if pattern.var is not None else "a node"
+            subject = bounded_text(pattern.var.text) if pattern.var is not None else "a node"
             raise CypherSemanticError(
                 f"{subject} has more than one label",
                 query=self._text,
@@ -437,7 +451,7 @@ class _Binder:
                 plural = f"{kind}s"
                 if isinstance(value, (list, tuple)):
                     raise UnsupportedCypherError(
-                        f"parameter {ref.text} names several {plural}",
+                        f"parameter {bounded_text(ref.text)} names several {plural}",
                         query=self._text,
                         span=span,
                         hint=f"use one {kind} per pattern element; matching several {plural} "
@@ -445,33 +459,21 @@ class _Binder:
                     )
                 if not isinstance(value, str):
                     raise ParameterError(
-                        f"parameter {ref.text} must be a declared {kind}, not "
+                        f"parameter {bounded_text(ref.text)} must be a declared {kind}, not "
                         f"{type(value).__name__}",
                         query=self._text,
                         span=span,
-                        hint=self._declared_hint(kind, declared),
+                        hint=_declared_hint(kind, declared),
                     )
                 if value not in declared:
-                    suggestion = did_you_mean(value, declared, prefix=":")
-                    fix = f"; {suggestion}" if suggestion else "; declare it in Schema"
-                    listed = self._declared_hint(kind, declared, fix)
-                    hint = f"{listed}{fix}" if listed else suggestion
                     raise ParameterError(
-                        f"parameter {ref.text} names no declared {kind}: '{bounded_text(value)}'",
+                        f"parameter {bounded_text(ref.text)} names no declared {kind}: "
+                        f"'{bounded_text(value)}'",
                         query=self._text,
                         span=span,
-                        hint=None if hint is None else bounded_text(hint),
+                        hint=_name_hint(value, kind, declared),
                     )
                 return Name(value, span)
-
-    def _declared_hint(self, kind: str, declared: tuple[str, ...], fix: str = "") -> str | None:
-        """The bounded list of declared names, or `None` when the schema declares none.
-
-        `fix` is appended after the list, so its bytes are reserved out of the 63-byte budget.
-        """
-        budget = _MAX_SUGGESTION_BYTES - len(fix.encode("utf-8", errors="ignore"))
-        listed = bounded_names(declared, prefix=":", lead=f"{kind}s: ", budget=budget)
-        return bounded_text(listed) or None
 
     # ---------------------------------------------------------------- inference
 
@@ -492,7 +494,9 @@ class _Binder:
             if len(candidates) == 1:
                 continue
             subject = (
-                node_slot.pattern.var.text if node_slot.pattern.var is not None else "the pattern"
+                bounded_text(node_slot.pattern.var.text)
+                if node_slot.pattern.var is not None
+                else "the pattern"
             )
             listed = " or ".join(f":{node.label}" for node in candidates) or "none declared"
             raise CypherSemanticError(
@@ -553,7 +557,11 @@ class _Binder:
     def _resolve(self, slot: _RelSlot, index: int) -> _Resolution:
         allowed = self._rel_allowed[index]
         if len(allowed) > 1:
-            subject = slot.pattern.var.text if slot.pattern.var is not None else "the relationship"
+            subject = (
+                bounded_text(slot.pattern.var.text)
+                if slot.pattern.var is not None
+                else "the relationship"
+            )
             listed = " or ".join(f":{edge.type}" for edge in _unique_types(allowed))
             raise CypherSemanticError(
                 f"cannot tell which relationship type {subject} is: {listed}",
@@ -594,17 +602,22 @@ class _Binder:
         if not declared:
             types = _unique_types(self._schema.edges)
             return CypherSemanticError(
-                f"unknown relationship :{wanted.text}",
+                f"unknown relationship :{bounded_text(wanted.text)}",
                 query=self._text,
                 span=wanted.span,
-                hint=did_you_mean(wanted.text, (edge.type for edge in types), prefix=":"),
+                hint=_name_hint(
+                    wanted.text,
+                    "relationship type",
+                    tuple(edge.type for edge in types),
+                ),
             )
         hint = "; ".join(
             f":{edge.source.label} joins :{edge.target.label} on {_columns(edge, edge.source)}"
             for edge in declared
         )
         return CypherSemanticError(
-            f"relationship :{wanted.text} does not connect {left_label} and {right_label}",
+            f"relationship :{bounded_text(wanted.text)} does not connect "
+            f"{left_label} and {right_label}",
             query=self._text,
             span=slot.pattern.span,
             hint=hint,
@@ -894,7 +907,7 @@ class _Binder:
         """A node may be named twice in one pattern; a node and a relationship may not share."""
         if clash:
             raise CypherSemanticError(
-                f"variable {name.text} is already declared",
+                f"variable {bounded_text(name.text)} is already declared",
                 query=self._text,
                 span=name.span,
                 hint="give each node and relationship its own name",
@@ -1000,13 +1013,13 @@ class _Binder:
             key = entry.key.text
             if key in seen:
                 raise CypherSemanticError(
-                    f"duplicate property {key}", query=self._text, span=entry.key.span
+                    f"duplicate property {bounded_text(key)}", query=self._text, span=entry.key.span
                 )
             seen.add(key)
             column = node.node_type.properties.get(key)
             if column is None:
                 raise CypherSemanticError(
-                    f"unknown property {key} on :{node.node_type.label}",
+                    f"unknown property {bounded_text(key)} on :{node.node_type.label}",
                     query=self._text,
                     span=entry.key.span,
                     hint=self._property_hint(node.node_type, key),
@@ -1024,13 +1037,13 @@ class _Binder:
             key = entry.key.text
             if key in seen:
                 raise CypherSemanticError(
-                    f"duplicate property {key}", query=self._text, span=entry.key.span
+                    f"duplicate property {bounded_text(key)}", query=self._text, span=entry.key.span
                 )
             seen.add(key)
             column = rel.edge_type.properties.get(key)
             if column is None:
                 raise CypherSemanticError(
-                    f"unknown property {key} on :{rel.edge_type.type}",
+                    f"unknown property {bounded_text(key)} on :{rel.edge_type.type}",
                     query=self._text,
                     span=entry.key.span,
                     hint=self._rel_property_hint(rel.edge_type, key),
@@ -1097,7 +1110,9 @@ class _Binder:
             return BConst(ConstValue.NULL)
         if not isinstance(source.value, bool):
             raise ParameterError(
-                f"parameter {source.label} is not a valid bool", query=self._text, span=span
+                f"parameter {bounded_text(source.shown)} is not a valid bool",
+                query=self._text,
+                span=span,
             )
         return self._value(source.value, PgType.BOOLEAN)
 
@@ -1138,7 +1153,7 @@ class _Binder:
         """Labels are static: the inferred node type decides the predicate at bind time."""
         if operand.name in self._rel_vars:
             raise CypherSemanticError(
-                f"a relationship cannot have a label: {operand.name}",
+                f"a relationship cannot have a label: {bounded_text(operand.name)}",
                 query=self._text,
                 span=operand.span,
                 hint="labels apply to nodes",
@@ -1244,7 +1259,8 @@ class _Binder:
         if not _fits(value.value, declared):
             if value.param is not None:
                 raise ParameterError(
-                    f"parameter {value.label} is not a valid {_property_type_label(declared)}",
+                    f"parameter {bounded_text(value.shown)} is not a valid "
+                    f"{_property_type_label(declared)}",
                     query=self._text,
                     span=value.span,
                     hint=_property_type_hint(declared),
@@ -1344,7 +1360,7 @@ class _Binder:
             column = node.node_type.properties.get(key)
             if column is None:
                 raise CypherSemanticError(
-                    f"unknown property {key} on :{node.node_type.label}",
+                    f"unknown property {bounded_text(key)} on :{node.node_type.label}",
                     query=self._text,
                     span=key_span,
                     hint=self._property_hint(node.node_type, key),
@@ -1363,7 +1379,7 @@ class _Binder:
         column = rel.edge_type.properties.get(key)
         if column is None:
             raise CypherSemanticError(
-                f"unknown property {key} on :{rel.edge_type.type}",
+                f"unknown property {bounded_text(key)} on :{rel.edge_type.type}",
                 query=self._text,
                 span=key_span,
                 hint=self._rel_property_hint(rel.edge_type, key),
@@ -1378,7 +1394,10 @@ class _Binder:
 
     def _unknown_variable(self, name: str, span: Span) -> CypherSemanticError:
         return CypherSemanticError(
-            f"unknown variable {name}", query=self._text, span=span, hint=_DECLARE_IN_MATCH
+            f"unknown variable {bounded_text(name)}",
+            query=self._text,
+            span=span,
+            hint=_DECLARE_IN_MATCH,
         )
 
     def _param_value(self, name: str, span: Span) -> _ValueSource:
@@ -1390,7 +1409,7 @@ class _Binder:
         elif name in self._params:
             return _ValueSource(self._params[name], name, span, self._label(name))
         raise ParameterError(
-            f"missing parameter ${name}",
+            f"missing parameter ${bounded_text(name)}",
             query=self._text,
             span=span,
             hint=self._missing_hint(name),
@@ -1402,6 +1421,12 @@ class _Binder:
 
     def _missing_hint(self, name: str) -> str:
         """A `str` query takes a `params` entry; a template takes an interpolation."""
+        size = _utf8_size(name)
+        if size is not None and size > _MAX_SUGGESTION_BYTES:
+            # A truncated name is not a key anyone can pass: name its size, not a fake key.
+            if self._template:
+                return f"use an interpolation under the name the query shows ({size} bytes)"
+            return f"pass it in params under the name the query shows ({size} bytes)"
         if self._template:
             return f"use an interpolation instead: {{{name}}}"
         return f'pass it in params: to_sql(cypher, {{"{name}": ...}})'
@@ -1427,23 +1452,27 @@ class _Binder:
                 return node
         labels = [node.label for node in self._schema.nodes]
         raise CypherSemanticError(
-            f"unknown label :{name.text}",
+            f"unknown label :{bounded_text(name.text)}",
             query=self._text,
             span=name.span,
-            hint=did_you_mean(name.text, labels, prefix=":"),
+            hint=_name_hint(name.text, "label", tuple(labels)),
         )
 
     def _property_hint(self, node_type: NodeType, key: str) -> str | None:
         if key in node_type.key:
-            return f"`{key}` is the primary key of {node_type.label}; add it to properties"
-        return did_you_mean(key, node_type.properties.keys())
+            return (
+                f"`{bounded_text(key)}` is the primary key of {node_type.label}; "
+                "add it to properties"
+            )
+        return _property_name_hint(key, node_type.properties)
 
     def _rel_property_hint(self, edge_type: EdgeType, key: str) -> str | None:
         if key in edge_type.key:
-            return f"`{key}` identifies one :{edge_type.type} relationship; add it to properties"
-        return did_you_mean(key, edge_type.properties.keys()) or _declared_properties_hint(
-            edge_type.properties
-        )
+            return (
+                f"`{bounded_text(key)}` identifies one :{edge_type.type} relationship; "
+                "add it to properties"
+            )
+        return _property_name_hint(key, edge_type.properties)
 
     def _value(self, value: object, pg: PgType) -> BValue:
         self._values.append(value)
@@ -1453,6 +1482,55 @@ class _Binder:
 def _declared_properties_hint(properties: Mapping[str, Column]) -> str | None:
     """An edge's declared properties, in declaration order, inside the 63-byte hint budget."""
     return bounded_names(properties, lead="its properties: ") or None
+
+
+def _declared_hint(kind: str, declared: tuple[str, ...]) -> str | None:
+    """The bounded list of declared names, or `None` when the schema declares none."""
+    listed = bounded_names(declared, prefix=":", lead=f"{kind}s: ")
+    return bounded_text(listed) or None
+
+
+def _utf8_size(name: str) -> int | None:
+    """`name`'s UTF-8 size in bytes, or `None` when the text cannot be encoded."""
+    try:
+        return len(name.encode("utf-8"))
+    except UnicodeEncodeError:
+        return None
+
+
+def _over_length_hint(name: str) -> str | None:
+    """The static hint for a name no declared name could be, or `None` when it could be one.
+
+    Every schema name is at most 63 UTF-8 bytes (`Schema` enforces it), so a longer token cannot
+    be suggested or listed; naming its size teaches both limits without echoing it, inside the
+    same 63-byte budget as every other name hint.
+    """
+    size = _utf8_size(name)
+    if size is None or size <= _MAX_SUGGESTION_BYTES:
+        return None
+    return f"declared names are at most {_MAX_SUGGESTION_BYTES} bytes; this one is {size}"
+
+
+def _name_hint(name: str, kind: str, declared: tuple[str, ...]) -> str | None:
+    """The teaching hint for a name from the query that names no declaration.
+
+    A near miss names the suggestion, otherwise the declared names are listed; a name over 63
+    bytes gets the static size clause. The suggestion and the list stay inside the 63-byte budget.
+    """
+    over = _over_length_hint(name)
+    if over is not None:
+        return over
+    suggestion = did_you_mean(name, declared, prefix=":")
+    hint = suggestion if suggestion is not None else _declared_hint(kind, declared)
+    return None if hint is None else bounded_text(hint)
+
+
+def _property_name_hint(key: str, properties: Mapping[str, Column]) -> str | None:
+    """A near-miss property, the declared properties, or the clause for an over-long name."""
+    over = _over_length_hint(key)
+    if over is not None:
+        return over
+    return did_you_mean(key, properties) or _declared_properties_hint(properties)
 
 
 def _flip(op: Op) -> Op:
@@ -1513,7 +1591,8 @@ def _fold_values(
     for side in (left, right):
         if side.param is not None and _category(side.value) is None:
             raise ParameterError(
-                f"parameter {side.label} has unsupported type {type(side.value).__name__}",
+                f"parameter {bounded_text(side.shown)} has unsupported type "
+                f"{type(side.value).__name__}",
                 query=text,
                 span=side.span,
             )
@@ -1562,7 +1641,10 @@ def _fold_values(
 
 def _incomparable_hint(left: _ValueSource, right: _ValueSource) -> str | None:
     """Name the value tokens only; their values never enter a message."""
-    names = [side.label for side in (left, right) if side.label is not None]
+    names: list[str] = []
+    for side in (left, right):
+        if side.label is not None:
+            names.append(bounded_text(side.label))
     if not names:
         return None
     return f"{' and '.join(names)} must hold values of the same kind"
@@ -1601,7 +1683,7 @@ def _category(value: object) -> str | None:
 def _labels(candidates: tuple[NodeType, ...], slot: _NodeSlot) -> str:
     if len(candidates) == 1:
         return f":{candidates[0].label}"
-    return slot.pattern.var.text if slot.pattern.var is not None else "the node"
+    return bounded_text(slot.pattern.var.text) if slot.pattern.var is not None else "the node"
 
 
 def _columns(edge: EdgeType, side: NodeType) -> str:

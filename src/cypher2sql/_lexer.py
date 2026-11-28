@@ -20,7 +20,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Protocol, runtime_checkable
 
-from ._errors import CypherSyntaxError, LimitExceededError, Span
+from ._errors import CypherSyntaxError, LimitExceededError, Span, bounded_text
 from ._limits import Limits
 
 _KEYWORDS = frozenset(
@@ -210,8 +210,12 @@ class QuerySource:
 
 
 def describe(token: Token) -> str:
-    """How a token is named inside `found ...` in a syntax error."""
-    return token.kind.value if token.kind is TokenKind.EOF else f"'{token.text}'"
+    """How a token is named inside `found ...` in a syntax error.
+
+    A token's text is caller input, so it is quoted inside the documented 63-byte budget; a
+    syntax error never grows with the query text.
+    """
+    return token.kind.value if token.kind is TokenKind.EOF else f"'{bounded_text(token.text)}'"
 
 
 def tokenize(text: str, limits: Limits) -> tuple[Token, ...]:

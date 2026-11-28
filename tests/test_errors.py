@@ -8,12 +8,14 @@ change to the wording is a visible diff.
 from __future__ import annotations
 
 import math
+import re
 
 import pytest
 
 from cypher2sql import (
     CypherSemanticError,
     CypherSyntaxError,
+    Edge,
     LimitExceededError,
     Limits,
     Node,
@@ -22,6 +24,8 @@ from cypher2sql import (
     Schema,
     UnsupportedCypherError,
 )
+from cypher2sql._errors import _pointer
+from cypher2sql._lexer import _InterpolationLike
 
 CUSTOMER = Node("Customer", table="customer", key="id", properties={"name": str, "country": str})
 ORDER = Node("Order", table="order", key="id")
@@ -171,15 +175,21 @@ def test_an_unlabeled_node_is_inferred_only_when_unambiguous() -> None:
     assert query.columns == ("id",)
 
 
-def test_a_weak_suggestion_is_not_invented() -> None:
-    assert error_of("MATCH (c:Xyzzy) RETURN c").hint is None
+def test_an_unknown_label_with_no_near_miss_lists_the_declared_labels() -> None:
+    error = error_of("MATCH (c:Xyzzy) RETURN c")
+
+    assert type(error) is CypherSemanticError
+    assert error.reason == "unknown label :Xyzzy"
+    assert error.hint == "labels: :Customer, :Order"
 
 
-def test_a_token_over_63_bytes_gets_no_suggestion() -> None:
+def test_a_token_over_63_bytes_gets_the_size_clause() -> None:
     error = error_of(f"MATCH (c:{'a' * 64}) RETURN c")
 
     assert type(error) is CypherSemanticError
-    assert error.hint is None
+    assert error.reason == f"unknown label :{'a' * 60}\u2026"
+    assert error.hint == "declared names are at most 63 bytes; this one is 64"
+    assert len(error.hint.encode("utf-8")) <= 63
 
 
 # ---------------------------------------------------------------- parameters
@@ -296,3 +306,159 @@ def test_nesting_error_names_the_limit() -> None:
 
     assert type(error) is LimitExceededError
     assert error.reason == "nesting is deeper than max_nesting (2)"
+
+
+# ---------------------------------------------------------------- bounded name echoes
+
+# A name the caller can make arbitrarily long; every echo of it must stay inside the documented
+# 63-byte budget, so a query can never make a message caller-sized.
+HUGE = "z" * 5_000
+OVER_LENGTH = "declared names are at most 63 bytes; this one is 5000"
+LONG_PARAM_HINT = "pass it in params under the name the query shows (5000 bytes)"
+PLACED = Edge("PLACED", CUSTOMER, ORDER, source_columns="customer_id")
+EDGED = Schema(nodes=[CUSTOMER, ORDER], edges=[PLACED])
+
+
+class _TextTemplate:
+    """A template-shaped object with no interpolations, so a `$name` stays in its text."""
+
+    strings: tuple[str, ...]
+    interpolations: tuple[_InterpolationLike, ...]
+
+    def __init__(self, *strings: str) -> None:
+        self.strings = strings
+        self.interpolations = ()
+
+
+def assert_bounded(error: QueryError) -> None:
+    """The reason and hint fit 120 chars; the echoed run is ≤63 UTF-8 bytes (60 chars + `…`)."""
+    assert len(error.reason) <= 120
+    assert HUGE not in error.reason
+    assert "z" * 64 not in error.reason
+    assert "\u2026" in error.reason
+    hint = error.hint or ""
+    assert len(hint) <= 120
+    assert HUGE not in hint
+    assert "z" * 64 not in hint
+
+
+def test_a_long_unknown_label_echo_is_bounded() -> None:
+    error = error_of(f"MATCH (c:{HUGE}) RETURN c")
+
+    assert type(error) is CypherSemanticError
+    assert error.hint == OVER_LENGTH
+    assert_bounded(error)
+
+
+def test_a_long_unknown_relationship_type_echo_is_bounded() -> None:
+    error = error_of(f"MATCH (c:Customer)-[:{HUGE}]->(o:Order) RETURN c", schema=EDGED)
+
+    assert type(error) is CypherSemanticError
+    assert error.hint == OVER_LENGTH
+    assert_bounded(error)
+
+
+def test_a_long_unknown_property_echo_is_bounded() -> None:
+    mapped = error_of(f"MATCH (c:Customer {{{HUGE}: 'FR'}}) RETURN c")
+    filtered = error_of(f"MATCH (c:Customer) WHERE c.{HUGE} = 'FR' RETURN c")
+
+    for error in (mapped, filtered):
+        assert type(error) is CypherSemanticError
+        assert error.hint == OVER_LENGTH
+        assert_bounded(error)
+
+
+def test_a_long_undeclared_variable_echo_is_bounded() -> None:
+    returned = error_of(f"MATCH (c:Customer) RETURN {HUGE}")
+    filtered = error_of(f"MATCH (c:Customer) WHERE {HUGE} IS NULL RETURN c")
+
+    for error in (returned, filtered):
+        assert type(error) is CypherSemanticError
+        assert error.hint == "declare it in MATCH"
+        assert_bounded(error)
+
+
+def test_a_long_variable_in_an_unresolved_edge_reason_is_bounded() -> None:
+    # `:PLACED` exists but cannot leave :Customer, so the left endpoint keeps both candidates and
+    # the composed reason has to name the query's variable in the middle of a sentence.
+    error = error_of(f"MATCH ({HUGE})-[:PLACED]->(c:Customer) RETURN c", schema=EDGED)
+
+    assert type(error) is CypherSemanticError
+    assert error.reason.startswith("relationship :PLACED does not connect ")
+    assert_bounded(error)
+
+
+def test_a_long_undeclared_parameter_echo_is_bounded() -> None:
+    error = error_of(f"MATCH (c:Customer {{country: ${HUGE}}}) RETURN c")
+
+    assert type(error) is ParameterError
+    assert error.hint == LONG_PARAM_HINT
+    assert_bounded(error)
+
+
+def test_a_long_selector_parameter_name_is_bounded() -> None:
+    error = error_of(f"MATCH (c:${HUGE}) RETURN c")
+
+    assert type(error) is ParameterError
+    assert error.hint == LONG_PARAM_HINT
+    assert_bounded(error)
+
+
+def test_a_long_parameter_name_in_template_text_gets_the_template_hint() -> None:
+    source = _TextTemplate(f"MATCH (c:Customer {{country: ${HUGE}}}) RETURN c")
+
+    with pytest.raises(ParameterError) as caught:
+        SHOP.to_sql(source)
+
+    assert caught.value.hint == "use an interpolation under the name the query shows (5000 bytes)"
+    assert_bounded(caught.value)
+
+
+def test_a_long_token_in_a_syntax_error_is_bounded() -> None:
+    inside_pattern = error_of(f"MATCH (c:Customer {HUGE} RETURN c")
+    trailing = error_of(f"MATCH (c:Customer) RETURN c {HUGE}")
+
+    for error in (inside_pattern, trailing):
+        assert type(error) is CypherSyntaxError
+        assert_bounded(error)
+
+
+def test_a_control_character_before_the_span_cannot_forge_the_caret_line() -> None:
+    error = error_of("MATCH (c:Customer {name: '\x1b'}) RETURN mystery")
+
+    lines = str(error).splitlines()
+    assert type(error) is CypherSemanticError
+    assert "\x1b" not in str(error)
+    assert "\\x1b" in str(error)
+    start = lines[2].index("^")
+    assert lines[1][start:] == "mystery"
+    assert lines[2][start:] == "^" * len("mystery")
+
+
+# ---------------------------------------------------------------- the shown line window
+
+# A backslash only ever starts a whole escape: a window cut may never leave `\u20` behind.
+_ESCAPED_LINE = re.compile(r"(?:[^\\]|\\[nrt]|\\x[0-9a-f]{2}|\\u[0-9a-f]{4})*")
+
+
+@pytest.mark.parametrize(
+    ("query", "start", "token"),
+    [
+        pytest.param("TOKEN" + "a" * 114, 0, "TOKEN", id="119-chars"),
+        pytest.param("TOKEN" + "a" * 115, 0, "TOKEN", id="120-chars"),
+        pytest.param("TOKEN" + "a" * 116, 0, "TOKEN", id="121-chars"),
+        pytest.param("\x1b" * 40 + "TOKEN" + "a" * 500, 40, "TOKEN", id="escape-run"),
+        pytest.param("\x1b" * 200, 200, "", id="empty-span-at-eol"),
+    ],
+)
+def test_the_shown_line_stays_at_120_escaped_characters(query: str, start: int, token: str) -> None:
+    line, offset, length = _pointer(query, start, start + len(token))
+
+    assert line is not None
+    assert len(line) <= 120
+    assert _ESCAPED_LINE.fullmatch(line) is not None
+    if token:
+        assert line[offset : offset + length] == token
+    else:
+        assert offset == len(line)
+        assert length == 1

@@ -18,7 +18,7 @@ Before the AST, the front-end checks `len(.strings) == len(.interpolations) + 1`
 |---|---|---|
 | `__init__.py` | re-exports + `__all__` | logic |
 | `_schema.py`, `_limits.py` | `Node`, `Edge`, `Column`, `Schema`, protocols, `Limits`, validation, `to_sql` orchestration | SQL text |
-| `_errors.py` | exceptions, caret formatting, "did you mean" (edit distance ≤ 3, ties by name; no hint over 63 bytes) | — |
+| `_errors.py` | exceptions, caret formatting, "did you mean" (edit distance ≤ 3, ties by name; suggested names within 63 bytes), escaped query line | — |
 | `_lexer.py`, `_parser.py`, `_ast.py` | text → AST, syntax errors, `max_query_length`, `max_nesting` | schema lookups |
 | `_bind.py`, `_ir.py` | name resolution, type inference, param typing, semantic errors, `max_pattern_size`, path limits | SQL text |
 | `_plan.py` | IR → relational plan: aliases, `EXISTS` groups, join order, predicate placement, recursion tier | SQL text |
@@ -138,8 +138,11 @@ only by predicates are `CROSS JOIN`ed.
 
 ## Security model
 1. Values (literals, `$params`, interpolations) only travel in `params`, checked to fit first; errors never
-   include them and quote only the user's query line, capped at 120 chars. The one exception is a rejected
-   label/type selector, whose text is echoed truncated to 63 bytes so the message can name the declaration.
+   include them and quote only the user's query line, escaped and capped at 120 chars. Names taken from the
+   query — a selector's rejected value included — are echoed cut to 63 UTF-8 bytes with `…`; declared names are
+   escaped and shown within the same hint budget (a long list ends with `…`). An unknown label, relationship
+   type or property hint lists the declarations or, past 63 bytes, the size clause; a missing variable or
+   parameter gets a static hint.
 2. Identifiers only come from `NodeType`/`EdgeType`, validated (non-empty; ≤ 63 bytes, never truncated into a
    collision; no NUL; no `%`) and quoted by one function.
 3. Query names are lookup keys only (unknown = compile error); suggestions come from the declared schema, so

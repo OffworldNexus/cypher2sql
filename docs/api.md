@@ -120,7 +120,7 @@ FROM "order" AS n1
 ```
 Because the selector is resolved at compile time, each label/type has its own SQL: prepare one statement per label and type. The same `(template, params)` still compiles byte-identically. A label written literally is compiled directly, and property values are still ordinary `%s` parameters.
 
-Only declared names are accepted: a selector resolves to exactly one declared name — one label per pattern element — and a rejected value raises `ParameterError` naming the value (truncated to 63 bytes), a bounded list of declared names and a fix. A declared name that does not fit the pattern is the same `CypherSemanticError` a literal would raise; a list or tuple is not a single declared name: it raises `UnsupportedCypherError` (one label per pattern element; matching several labels at once is not supported). The value never becomes SQL text: it only selects among the identifiers you declared, and inference, limits and ambiguity errors are unchanged.
+Only declared names are accepted: a selector resolves to exactly one declared name — one label per pattern element — and a rejected value raises `ParameterError` naming the value (truncated to 63 bytes) and a bounded hint (a suggestion, the declared names, or the size clause). A declared name that does not fit the pattern is the same `CypherSemanticError` a literal would raise; a list or tuple is not a single declared name: it raises `UnsupportedCypherError` (one label per pattern element; matching several labels at once is not supported). The value never becomes SQL text: it only selects among the identifiers you declared, and inference, limits and ambiguity errors are unchanged.
 
 ## `Node` and `Column`
 ```text
@@ -202,6 +202,11 @@ Cypher2SQLError                 base of everything raised on purpose
 `QueryError` attributes: `reason: str` (one line), `line`/`column: int` (1-based), `span: tuple[int, int]` (0-based
 `[start, end)` offsets into the query), `hint: str | None`. `str(error)` is reason and position, the offending line (≤ 120
 chars) with carets under the span, and the hint (`` `id` is the primary key of Customer; add it to properties ``).
+A name taken from the query is echoed cut to 63 UTF-8 bytes with `…`; declared names are escaped and
+shown within the same hint budget (a long list is cut with `…`). An unknown label, relationship type or
+property hint lists what the schema declares — or the size clause when the name is over 63 bytes; a
+missing variable or parameter gets its own static hint. Control characters in the shown line are
+escaped, so the carets stay under the token.
 ```python
 from cypher2sql import ParameterError
 try:

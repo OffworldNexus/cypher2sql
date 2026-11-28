@@ -2,9 +2,11 @@
 
 `str(QueryError)` is the format documented in `docs/api.md` → Errors: the reason with its
 position, the offending query line (at most 120 characters) with carets under the span, then the
-hint. It never contains a property value: values are not part of a `QueryError`. A label or type
-selector is the documented exception: a rejected selector's text is echoed so the message can
-name the declaration it should have been.
+hint. It never contains a value: values are not part of a `QueryError`. A query-supplied name is
+echoed cut to the 63-byte suggestion budget, so a caller-sized name cannot make a caller-sized
+message; declared names are escaped and shown within the same hint budget (a long list is cut with
+`…`). The query line is escaped before it is windowed, so a control byte in the query cannot reach
+a terminal and the carets stay under the token.
 """
 
 from __future__ import annotations
@@ -110,7 +112,12 @@ def _position(query: str, start: int) -> tuple[int, int]:
 
 
 def _pointer(query: str, start: int, end: int) -> tuple[str | None, int, int]:
-    """The offending line windowed to 120 characters, and the span's caret offset and length."""
+    """The offending line windowed to 120 characters, escaped, and the span's caret there.
+
+    Every character of the line becomes one escaped cell before windowing, so a control byte or
+    bidi override never reaches a terminal, a cut never splits an escape, and the caret offset is
+    measured in the escaped text — it stays under the token however long its escape is.
+    """
     if not query:
         return None, 0, 0
     offset = min(start, len(query))
@@ -120,22 +127,46 @@ def _pointer(query: str, start: int, end: int) -> tuple[str | None, int, int]:
         line_end = len(query)
     caret_start = offset - line_start
     caret_end = min(max(end, offset + 1), line_end) - line_start
-    line, caret_start, caret_end = _window(query[line_start:line_end], caret_start, caret_end)
-    return line, caret_start, max(caret_end - caret_start, 1)
+    cells = [_escape_char(char) for char in query[line_start:line_end]]
+    line, offset, length = _window(cells, caret_start, caret_end)
+    return line, offset, max(length, 1)
 
 
-def _window(line: str, start: int, end: int) -> tuple[str, int, int]:
-    """Cut a long line around the span; return it and the span's bounds inside the window."""
-    if len(line) <= _QUERY_LINE_LIMIT:
-        return line, start, end
+def _fill(cells: list[str], begin: int, budget: int) -> tuple[int, int]:
+    """The index after the last cell that fits from `begin` (the caller's `stop`), and its width."""
+    stop = begin
+    width = 0
+    while stop < len(cells) and width + len(cells[stop]) <= budget:
+        width += len(cells[stop])
+        stop += 1
+    return stop, width
+
+
+def _window(cells: list[str], start: int, end: int) -> tuple[str, int, int]:
+    """Cut the escaped cells around the span; return the shown line and the span inside it.
+
+    One cell is one source character escaped, so the shown line stays at most
+    `_QUERY_LINE_LIMIT` characters and a cut never splits an escape sequence. Leading context is
+    dropped rather than the token when a run of long escapes would otherwise push the span out.
+    """
+    if sum(map(len, cells)) <= _QUERY_LINE_LIMIT:
+        return "".join(cells), sum(map(len, cells[:start])), sum(map(len, cells[start:end]))
     begin = max(0, start - _LEADING_CONTEXT)
-    lead = 1 if begin > 0 else 0
-    stop = min(len(line), begin + _QUERY_LINE_LIMIT - lead)
-    trail = 1 if stop < len(line) else 0
-    if trail:
-        stop = begin + _QUERY_LINE_LIMIT - lead - trail
-    shown = f"{_ELLIPSIS if lead else ''}{line[begin:stop]}{_ELLIPSIS if trail else ''}"
-    return shown, start - begin + lead, min(end, stop) - begin + lead
+    lead = int(begin > 0)
+    stop, width = _fill(cells, begin, _QUERY_LINE_LIMIT - lead)
+    if stop <= start and start < len(cells):
+        begin, lead = start, int(start > 0)
+        stop, width = _fill(cells, begin, _QUERY_LINE_LIMIT - lead)
+    trailing = stop < len(cells)
+    while trailing and width + 1 > _QUERY_LINE_LIMIT - lead and stop > start + 1:
+        stop -= 1
+        width -= len(cells[stop])
+    shown = f"{_ELLIPSIS if lead else ''}{''.join(cells[begin:stop])}"
+    if trailing:
+        shown = f"{shown}{_ELLIPSIS}"
+    offset = lead + sum(map(len, cells[begin:start]))
+    length = sum(map(len, cells[start : min(end, stop)]))
+    return shown, offset, length
 
 
 def _escape_char(char: str) -> str:
