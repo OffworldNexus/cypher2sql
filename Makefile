@@ -1,4 +1,4 @@
-.PHONY: check fmt lint types test tck
+.PHONY: check fmt lint types test tck check-py314
 
 UV := uv run --frozen
 
@@ -20,3 +20,8 @@ test:
 
 tck:
 	$(UV) pytest -m tck
+
+# The docs contain `python requires: py3.14` blocks (t-strings); run them on 3.14, where the
+# harness executes them instead of skipping them.
+check-py314:
+	UV_PROJECT_ENVIRONMENT=.venv-py314 $(UV) --python 3.14 pytest tests/test_docs.py

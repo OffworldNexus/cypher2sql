@@ -8,11 +8,14 @@ via the `db` fixture, so tests never see each other's tables.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import psycopg
 import pytest
@@ -96,3 +99,57 @@ def db(pg_cluster: PostgresCluster) -> Iterator[psycopg.Connection[tuple[object,
     finally:
         with psycopg.connect(pg_cluster.conninfo("postgres"), autocommit=True) as admin:
             admin.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentDatabase:
+    """One database, its connection and its Python namespace, shared by one document's blocks."""
+
+    name: str
+    socket_dir: Path
+    conn: psycopg.Connection[tuple[object, ...]]
+    namespace: dict[str, object]
+
+
+@pytest.fixture(scope="session")
+def document_database(
+    pg_cluster: PostgresCluster,
+) -> Iterator[Callable[[Path], DocumentDatabase]]:
+    """A brand-new database per document, created on first use and dropped WITH (FORCE) at the end.
+
+    Every block of a document runs against the same database, with a shared namespace, so the
+    docs can build on each other exactly as a reader would run them top to bottom.
+    """
+    created: dict[Path, DocumentDatabase] = {}
+
+    def database_for(document: Path) -> DocumentDatabase:
+        if document not in created:
+            stem = re.sub(r"[^a-z0-9]+", "_", document.stem.lower())
+            name = f"doc_{stem}_{uuid.uuid4().hex[:8]}"
+            with psycopg.connect(pg_cluster.conninfo("postgres"), autocommit=True) as admin:
+                admin.execute(f'CREATE DATABASE "{name}"')
+            created[document] = DocumentDatabase(
+                name=name,
+                socket_dir=pg_cluster.socket_dir,
+                conn=psycopg.connect(pg_cluster.conninfo(name), autocommit=True),
+                namespace={"__name__": f"doc:{document.as_posix()}"},
+            )
+        return created[document]
+
+    try:
+        yield database_for
+    finally:
+        for database in created.values():
+            database.conn.close()
+        with psycopg.connect(pg_cluster.conninfo("postgres"), autocommit=True) as admin:
+            for database in created.values():
+                admin.execute(f'DROP DATABASE "{database.name}" WITH (FORCE)')
+
+
+def pytest_terminal_summary(terminalreporter: Any, config: pytest.Config) -> None:
+    """Print the executable-docs report (`tests/test_docs.py`) after the test summary."""
+    notes: list[str] = getattr(config, "_c2s_doc_notes", [])
+    if notes:
+        terminalreporter.section("executable docs")
+        for line in notes:
+            terminalreporter.write_line(line)
