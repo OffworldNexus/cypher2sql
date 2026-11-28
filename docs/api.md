@@ -69,12 +69,12 @@ SQLQuery.to_template() -> Template  # Python >= 3.14
 ```
 | Attribute | Type | Meaning |
 |---|---|---|
-| `sql` | `LiteralString` | One `SELECT`, no trailing semicolon, positional `%s` placeholders |
+| `sql` | `str` | One `SELECT`, no trailing semicolon, positional `%s` placeholders |
 | `params` | `tuple[object, ...]` | One value per `%s` occurrence, in textual order |
 | `columns` | `tuple[str, ...]` | Output column names = the target node's key columns, in key order |
 
 `len(q.params) == q.sql.count("%s")`, with no other `%` and a cast on every placeholder; `sql` is our own generated text, never
-caller input. It runs with psycopg 3 `conn.execute`, psycopg 2 `cur.execute`, Django `RawSQL`, SQLAlchemy `exec_driver_sql`; pass `q.params` even when empty.
+caller input — a plain `str`, not `LiteralString`; pyright users cast it where they pass it on (`cast(LiteralString, q.sql)`), that call being the trust boundary. It runs with psycopg 3 `conn.execute`, psycopg 2 `cur.execute`, Django `RawSQL`, SQLAlchemy `exec_driver_sql`; pass `q.params` even when empty.
 
 To embed it, best first — only `q.sql`/`to_template()` is spliced, never a value:
 

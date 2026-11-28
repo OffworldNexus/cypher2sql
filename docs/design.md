@@ -186,8 +186,8 @@ in_scope_floor = 1   # must equal the number of "in" entries; lowering it needs 
    properties. Rejected: one class per table with class attributes (metaclass tricks).
 2. **Entry point:** `to_sql(cypher: str | Template, params)`, target = the `RETURN` variable; not `target=`.
    Template acceptance is additive; `SQLQuery.to_template()` is deferred to its own follow-up (#19); `SQLQuery.sql`
-   is `LiteralString` because the emitter writes only fixed SQL and validated schema identifiers, and values never
-   enter the text. Reachability and emission tiers are inferred from the schema, never a query hint.
+   stays `str`: schema-derived text, not a literal, so the pyright `LiteralString` cast at the `execute` call is the
+   documented trust boundary. Reachability and emission tiers are inferred from the schema, never a query hint.
 3. **Parameters:** positional `%s::type`; not `%(name)s` (breaks `RawSQL`, collides when composed).
 4. **Limits** are declared once on `Schema`, beside what they protect; rejected: per-call overrides (a
    second way).
