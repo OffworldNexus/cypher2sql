@@ -25,7 +25,7 @@ def keys(q): return sorted(conn.execute(q.sql, q.params).fetchall())
 A `Node` maps a table to a label and names its primary key (a tuple when composite); `properties` maps property names to column types (`Column` renames). A key column is a property only if listed, like `sku` below.
 An `Edge` names the columns pointing at each end's key: a foreign key names one side (`source_columns="customer_id"` lives in the target's table, whose own side is its key); a join table names both sides and its `table`.
 ```python
-from cypher2sql import Column, Edge, Node, Schema
+from cypher2sql import Column, Edge, Limits, Node, Schema
 customer = Node("Customer", table="customer", key="id", properties={"name": str, "country": str})
 product = Node("Product", table="product", key="sku",
                properties={"sku": str, "price": Column("price_cents", int)})
@@ -237,7 +237,7 @@ INSERT INTO substitute VALUES ('MUG', 'LAMP'), ('LAMP', 'BOOK');
 ```python
 substitute = Edge("SUBSTITUTE", product, product, source_columns="product_sku",
                   target_columns="alternative_sku", table="substitute")
-shelf = Schema(nodes=[product], edges=[substitute])
+shelf = Schema(nodes=[product], edges=[substitute], limits=Limits(open_path_length=8))
 subs = shelf.to_sql("MATCH (p:Product {sku: 'MUG'})-[:SUBSTITUTE*1..2]->(alt:Product) RETURN alt")
 print(subs.sql)
 print(keys(subs))
@@ -274,20 +274,52 @@ intermediate product — and only the keys of `alt` come back, once each. The `<
 path may not walk the same `substitute` row twice, so the two hops must read different rows. The lower end may be omitted
 (`*..2` is `*1..2`), `*2` is `*2..2`, and `*0..0` is the identity: zero hops means both sides are the same node,
 so no edge row is read. A bound that can take a hop must name its relationship type.
-Hops are joins, so every length the bound allows counts against [`max_pattern_size`](api.md#limits) (each hop
-of the one-hop and of the two-hop alternative), and the upper bound against
-`max_path_length`. The join budget is checked first: a query past either raises `LimitExceededError`, never
-partial SQL.
-An open-ended `*` (or `*1..`) has no fixed number of joins, so it waits for the recursive tier; until then it raises
-`UnsupportedCypherError` rather than silently stopping at some depth. The block below is that case, and shows the
-answer it will return:
-<!-- pending: #17 -->
+Hops are joins while they fit, so every length the bound allows counts against
+[`max_pattern_size`](api.md#limits) (each hop of the one-hop and of the two-hop alternative); a
+bound past `max_path_length`, or a running join total past `max_pattern_size`, raises
+`LimitExceededError`, never partial SQL.
+An open-ended `*` (or `*1..`) has no fixed number of joins, and a bound whose hops exceed the join budget
+cannot be a fixed number of joins either; both compile with `WITH RECURSIVE` instead — a walk bounded by
+[`open_path_length`](api.md#limits) (`*` resolved first) or by the bound. `open_path_length` has no
+default: the keyword on `Limits` above sets it, and leaving it unset raises `LimitExceededError`. It
+is at most `max_path_length`. The walk carries the rows it has read and stops at its depth even on a
+cycle, so it never reads a row twice; a chain longer than N is cut there silently — no error — and keys
+beyond N hops are not returned. Two expansions of the same relationship type in one path would need one walk over the
+whole path, which is not built, so they are refused rather than risking a repeated row. This block
+reaches both products without naming a hop count, and prints the walk it compiles:
 ```python
 reaches = shelf.to_sql("MATCH (p:Product {sku: 'MUG'})-[:SUBSTITUTE*]->(alt:Product) RETURN alt")
+print(reaches.sql)
 print(keys(reaches))
 ```
 ```text output
+SELECT n2."sku"
+FROM "product" AS n2
+WHERE EXISTS (
+  SELECT 1
+  FROM "product" AS n1
+  WHERE n1."sku" = %s::text
+    AND EXISTS (
+      WITH RECURSIVE reach1 (depth, src1, dst1, trail) AS (
+        SELECT 1, e1."product_sku", e1."alternative_sku", ARRAY[ROW(e1."product_sku", e1."alternative_sku")]
+        FROM "substitute" AS e1
+        WHERE e1."product_sku" = n1."sku"
+        UNION ALL
+        SELECT reach1.depth + 1, e1."product_sku", e1."alternative_sku", reach1.trail || ROW(e1."product_sku", e1."alternative_sku")
+        FROM reach1
+        JOIN "substitute" AS e1 ON e1."product_sku" = reach1.dst1
+        WHERE reach1.depth < 8
+          AND NOT (ROW(e1."product_sku", e1."alternative_sku") = ANY (reach1.trail))
+      )
+      SELECT 1
+      FROM reach1
+      WHERE reach1.depth BETWEEN 1 AND 8
+        AND reach1.dst1 = n2."sku"
+    )
+)
 [('BOOK',), ('LAMP',)]
 ```
-**Coming before 0.1.0:** recursive and open-ended paths, `OPTIONAL MATCH`, `WITH`, `EXISTS { ... }` and `NOT`
-patterns, `p.sku IN $skus`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`.
+`depth` is how many `substitute` rows the walk has read and `trail` is those rows, so the
+`NOT (... = ANY (trail))` line is the same one-path-never-reuses-a-row rule as the `<>` above.
+**Coming before 0.1.0:** `OPTIONAL MATCH`, `WITH`, `EXISTS { ... }` and `NOT` patterns, `p.sku IN $skus`,
+`STARTS WITH`, `ENDS WITH`, `CONTAINS`.

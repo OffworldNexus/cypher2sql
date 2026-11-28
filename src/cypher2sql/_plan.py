@@ -24,8 +24,12 @@ row is an outer conjunct.
 Relationship uniqueness is per path: no occurrence in one trail (`_ir.BTrail`) may bind a row
 another occurrence of the same declared edge binds. The declared occurrences are compared in their
 group; an expansion's hop is compared against the path's declared occurrences inside each
-alternative's `EXISTS`, because those outer aliases are visible there. Two expansions of one edge
-type in one path cannot share a scope without the recursive tier, so the binder refuses them.
+alternative's `EXISTS`, because those outer aliases are visible there. A walk's declared rows and
+both endpoints share one group, so every alias it names is in scope. A recursive walk seeds its
+trail with the row each such occurrence actually binds: the occurrence's own detached alias when
+uniqueness gave it one, else its single carrying end's row. Seeding both ends of an undirected edge
+would forbid a row the path never read. Two expansions of one edge type in one path
+cannot share one scope in either tier, so the binder refuses them.
 
 A bounded variable-length relationship is a `BInferred` whose alternatives are its lengths: each
 non-empty alternative is an `EXISTS` over that many joins, an empty one is the zero-hop equality
@@ -52,6 +56,7 @@ from ._ir import (
     BOr,
     Bound,
     BOwner,
+    BRecursive,
     BRel,
     BRelRef,
     BTrail,
@@ -63,6 +68,7 @@ from ._ir import (
     Orientation,
     PgType,
 )
+from ._schema import EdgeType
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,7 +207,34 @@ class Exists:
 class AnyOf:
     """Alternative `EXISTS` bodies or a zero-hop equality, ORed: one per path length."""
 
-    items: tuple[SqlExpr | Exists, ...]
+    items: tuple[SqlExpr | Exists | Recursive, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Recursive:
+    """One correlated `WITH RECURSIVE` walk of a variable-length relationship.
+
+    The state row is one edge row (`key` identifies it for the trail, `source_columns` and
+    `target_columns` carry its two ends), `at_target` says which end the walk arrived at (only an
+    undirected walk needs it), and `trail` is every row the path already read. Depth is the only
+    stopping rule, so cyclic data terminates; the trail check is semantics, not cycle detection.
+    """
+
+    cte: str
+    edge_alias: str
+    table: str
+    key: tuple[str, ...]
+    source_columns: tuple[str, ...]
+    target_columns: tuple[str, ...]
+    left: tuple[ColRef, ...]
+    right: tuple[ColRef, ...]
+    right_is_source: bool
+    right_is_target: bool
+    base: tuple[Orientation, ...]
+    steps: tuple[tuple[bool, Orientation], ...]
+    seed: tuple[tuple[ColRef, ...], ...]
+    depth_min: int
+    depth_max: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,7 +244,7 @@ class Select:
     columns: tuple[ColRef, ...]
     table: str
     alias: str
-    where: tuple[SqlExpr | Exists | AnyOf, ...]
+    where: tuple[SqlExpr | Exists | AnyOf | Recursive, ...]
 
 
 type SqlExpr = (
@@ -229,7 +262,7 @@ type SqlExpr = (
     | Or
     | TupleNe
 )
-type Conjunct = SqlExpr | Exists | AnyOf
+type Conjunct = SqlExpr | Exists | AnyOf | Recursive
 
 _ORDERING = frozenset({Op.LT, Op.LE, Op.GT, Op.GE})
 
@@ -276,21 +309,13 @@ class _Planner:
                 for rel in path.rels:
                     self._rels[rel.id] = rel
         self._inferred_trail: dict[int, BTrail] = {}
+        self._recursive_trail: dict[int, BTrail] = {}
         for trail in bound.trails:
             for index in trail.expansions:
                 self._inferred_trail[index] = trail
-        scopes: list[list[BRel]] = [list(bound.rels)]
-        for trail in bound.trails:
-            for index in trail.expansions:
-                for path in bound.inferred[index].alternatives:
-                    scopes.append([*trail.rels, *path.rels])
-        self._detached = frozenset(
-            rel.id
-            for scope in scopes
-            for pair in _identity_pairs(scope)
-            for rel in pair
-            if _row_varies(rel)
-        )
+            for index in trail.recursions:
+                self._recursive_trail[index] = trail
+        self._detached = _detached_rows(bound)
         self._rel_alias: dict[int, str] = {}
         index = 0
         for rel in self._rels.values():
@@ -379,6 +404,11 @@ class _Planner:
                 for trail in trails
                 for index in trail.expansions
             ]
+            recursive = [
+                (index, self._bound.recursive[index])
+                for trail in trails
+                for index in trail.recursions
+            ]
             group = _GroupBuilder(
                 self,
                 members,
@@ -386,6 +416,7 @@ class _Planner:
                 properties=self._group_expressions(self._bound.properties, elements),
                 predicates=self._group_expressions(tuple(_conjuncts(self._bound.where)), elements),
                 inferred=inferred,
+                recursive=recursive,
                 uniqueness=self.trail_uniqueness(trails) + self.uniqueness_in(rels),
             ).build()
             if group is not None:
@@ -408,27 +439,44 @@ class _Planner:
                     self._bound.inferred[index].right,
                 )
             )
+            or any(
+                end in member_ids
+                for index in trail.recursions
+                for end in (
+                    self._bound.recursive[index].left,
+                    self._bound.recursive[index].right,
+                )
+            )
         ]
 
     def _outer_paths(self) -> list[Conjunct]:
         """Expansions whose whole trail is the target's own row: no group can hold them."""
         items: list[Conjunct] = []
-        for index, inferred in enumerate(self._bound.inferred):
-            trail = self._inferred_trail[index]
+        for trail in self._bound.trails:
             if not self._trail_is_outer(trail):
                 continue
-            rendered = self.inferred_expr(inferred, trail.rels)
-            if rendered is not None:
-                items.append(rendered)
+            for index in trail.expansions:
+                rendered = self.inferred_expr(self._bound.inferred[index], trail.rels)
+                if rendered is not None:
+                    items.append(rendered)
+            for index in trail.recursions:
+                rendered = self.recursive_expr(index, self._bound.recursive[index])
+                if rendered is not None:
+                    items.append(rendered)
         return items
 
     def _trail_is_outer(self, trail: BTrail) -> bool:
         """Whether every occurrence in this trail is the target's own row (so no group holds it)."""
         if any(self._parts(rel) for rel in trail.rels):
             return False
-        return all(
+        if not all(
             inferred.left == self._target and inferred.right == self._target
             for inferred in (self._bound.inferred[index] for index in trail.expansions)
+        ):
+            return False
+        return all(
+            recursive.left == self._target and recursive.right == self._target
+            for recursive in (self._bound.recursive[index] for index in trail.recursions)
         )
 
     def _group_expressions(
@@ -477,8 +525,24 @@ class _Planner:
 
         for rel in self._bound.rels:
             union(self._parts(rel))
-        for inferred in self._bound.inferred:
-            union([("node", end) for end in (inferred.left, inferred.right) if end != self._target])
+        for trail in self._bound.trails:
+            # One path's declared rows and both endpoints of its expansions/walks share a group:
+            # uniqueness compares the declared row with the walk's hops, and a walk seeds itself
+            # from those rows, so naming any of them from another group would be out of scope.
+            elements = [part for rel in trail.rels for part in self._parts(rel)]
+            for index in trail.expansions:
+                inferred = self._bound.inferred[index]
+                elements.extend(
+                    ("node", end) for end in (inferred.left, inferred.right) if end != self._target
+                )
+            for index in trail.recursions:
+                recursive = self._bound.recursive[index]
+                elements.extend(
+                    ("node", end)
+                    for end in (recursive.left, recursive.right)
+                    if end != self._target
+                )
+            union_known(set(elements))
         for first, second in self._uniqueness_pairs():
             union([*self._parts(first), *self._parts(second)])
         for expr in _conjuncts(self._bound.where):
@@ -633,6 +697,75 @@ class _Planner:
             return Bool(ConstValue.FALSE)
         return branches[0] if len(branches) == 1 else AnyOf(tuple(branches))
 
+    def recursive_expr(self, index: int, recursive: BRecursive) -> Conjunct | None:
+        """One `WITH RECURSIVE` walk, ORed with the zero-hop identity when the bound allows it.
+
+        The trail seed is the row each earlier occurrence of the same declared edge actually
+        binds, whose aliases are visible here: the walk may not read a row the path already read.
+        A detached occurrence names its row with its own alias; any other has one orientation (or
+        both ends are one pattern node), so the carrying end's row is the seed. Seeding both ends
+        of an undirected occurrence would forbid a row the path never read. A walk that lands on
+        no hop count at all matches nothing (unless zero hops is allowed).
+        """
+        edge = recursive.edge_type
+        right_type = self._nodes[recursive.right].node_type
+        identity = (edge.type, edge.source.label, edge.target.label)
+        trail = self._recursive_trail[index]
+        seed: list[tuple[ColRef, ...]] = []
+        seeded: set[tuple[tuple[str, str], ...]] = set()
+        for rel in trail.rels:
+            if (rel.edge_type.type, rel.edge_type.source.label, rel.edge_type.target.label) != (
+                identity
+            ):
+                continue
+            alias = (
+                self._rel_alias[rel.id]
+                if self.own_row(rel)
+                else self._row_alias(rel, _orientations(rel)[0])
+            )
+            row = tuple(ColRef(alias, column) for column in edge.key)
+            columns = tuple((column.alias, column.column) for column in row)
+            if columns not in seeded:
+                seeded.add(columns)
+                seed.append(row)
+        items: list[SqlExpr | Recursive] = []
+        if recursive.min_depth == 0:
+            same = self.same_row(recursive.left, recursive.right)
+            if same is None:
+                # Zero hops always hold: the zero-length alternative satisfies the expansion.
+                return None
+            items.append(same)
+        depth_min = max(recursive.min_depth, 1)
+        if recursive.max_depth >= depth_min:
+            items.append(
+                Recursive(
+                    cte=f"reach{index + 1}",
+                    edge_alias=f"e{index + 1}",
+                    table=edge.table,
+                    key=edge.key,
+                    source_columns=edge.source_columns,
+                    target_columns=edge.target_columns,
+                    left=self._node_keys(recursive.left),
+                    right=self._node_keys(recursive.right),
+                    right_is_source=right_type.label == edge.source.label,
+                    right_is_target=right_type.label == edge.target.label,
+                    base=recursive.base,
+                    steps=recursive.steps,
+                    seed=tuple(seed),
+                    depth_min=depth_min,
+                    depth_max=recursive.max_depth,
+                )
+            )
+        if not items:
+            return Bool(ConstValue.FALSE)
+        return items[0] if len(items) == 1 else AnyOf(tuple(items))
+
+    def _node_keys(self, node_id: int) -> tuple[ColRef, ...]:
+        """The key columns of the pattern node at this position, under its alias."""
+        return tuple(
+            ColRef(self.alias(node_id), column) for column in self._nodes[node_id].node_type.key
+        )
+
     def chain_predicate(self, rels: tuple[BRel, ...]) -> SqlExpr:
         """A path with no element to join: just its equalities, one disjunction per hop."""
         return _and(
@@ -762,6 +895,7 @@ class _GroupBuilder:
         properties: list[SqlExpr] | None = None,
         predicates: list[SqlExpr] | None = None,
         inferred: list[tuple[int, BInferred]] | None = None,
+        recursive: list[tuple[int, BRecursive]] | None = None,
         uniqueness: list[SqlExpr] | None = None,
     ) -> None:
         self._planner = planner
@@ -770,6 +904,7 @@ class _GroupBuilder:
         self._properties = properties or []
         self._predicates = predicates or []
         self._inferred = inferred or []
+        self._recursive = recursive or []
         self._uniqueness = uniqueness or []
         self._outer = frozenset(outer) if outer is not None else frozenset({planner.target_alias()})
         self._present: set[tuple[str, int]] = set()
@@ -798,11 +933,28 @@ class _GroupBuilder:
         self._where.extend(self._properties)
         self._where.extend(self._predicates)
         for index, inferred in self._inferred:
+            if not self._owns(inferred.left, inferred.right):
+                continue
             rendered = self._planner.inferred_expr(inferred, self._planner.inferred_rels(index))
+            if rendered is not None:
+                self._where.append(rendered)
+        for index, recursive in self._recursive:
+            if not self._owns(recursive.left, recursive.right):
+                continue
+            rendered = self._planner.recursive_expr(index, recursive)
             if rendered is not None:
                 self._where.append(rendered)
         self._where.extend(self._uniqueness)
         return Group(self._table, self._alias, tuple(self._joins), tuple(self._where))
+
+    def _owns(self, left: int, right: int) -> bool:
+        """Whether both endpoint aliases are visible here, so this group may render the walk.
+
+        `_components` puts both endpoints of one expansion or walk in one group, so exactly one
+        group sees both; rendering it in any other would name an alias outside its `FROM`.
+        """
+        scope = self._aliases | self._outer
+        return self._planner.alias(left) in scope and self._planner.alias(right) in scope
 
     # ---------------------------------------------------------------- joining
 
@@ -939,8 +1091,45 @@ def _row_varies(rel: BRel) -> bool:
     return rel.carrier is not Carrier.OWN and len(rel.orientations) > 1 and rel.left != rel.right
 
 
+def _detached_rows(bound: Bound) -> frozenset[int]:
+    """End-row edges whose row depends on the orientation, so uniqueness must name it.
+
+    An edge stored in an end's own table can be either end's row when it is undirected and joins
+    two different nodes. Comparing it with another occurrence of the same declared edge, or seeding
+    a walk from it, needs an alias pinned to the row the chosen orientation binds. A recursive
+    walk is one such occurrence even though it carries no `BRel` of its own: its edge identity
+    detaches the declared rel.
+    """
+    scopes: list[tuple[list[BRel], frozenset[tuple[str, str, str]]]] = [
+        (list(bound.rels), frozenset())
+    ]
+    for trail in bound.trails:
+        for index in trail.expansions:
+            for path in bound.inferred[index].alternatives:
+                scopes.append(([*trail.rels, *path.rels], frozenset()))
+        if trail.recursions:
+            walks = frozenset(
+                _edge_identity(bound.recursive[index].edge_type) for index in trail.recursions
+            )
+            scopes.append((list(trail.rels), walks))
+    detached: set[int] = set()
+    for rels, walks in scopes:
+        identities = [_identity(rel) for rel in rels]
+        for rel in rels:
+            if not _row_varies(rel):
+                continue
+            identity = _identity(rel)
+            if identity in walks or identities.count(identity) > 1:
+                detached.add(rel.id)
+    return frozenset(detached)
+
+
+def _edge_identity(edge: EdgeType) -> tuple[str, str, str]:
+    return (edge.type, edge.source.label, edge.target.label)
+
+
 def _identity(rel: BRel) -> tuple[str, str, str]:
-    return (rel.edge_type.type, rel.edge_type.source.label, rel.edge_type.target.label)
+    return _edge_identity(rel.edge_type)
 
 
 def _identity_pairs(rels: Iterable[BRel]) -> list[tuple[BRel, BRel]]:

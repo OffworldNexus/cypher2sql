@@ -475,6 +475,7 @@ def test_schema_revalidates_the_limits_object() -> None:
         max_nesting=0,
         max_pattern_size=32,
         max_path_length=8,
+        open_path_length=None,
     )
     with _schema_error("Limits: max_nesting must be a positive integer, got 0"):
         Schema(nodes=[CUSTOMER], limits=bad)  # type: ignore[arg-type]  # duck-typed limits
@@ -497,6 +498,7 @@ class MutableLimits:
         self.max_pattern_size = 32
         self.max_path_length = 8
         self.max_inferred_paths = 32
+        self.open_path_length = 3
 
 
 def test_schema_snapshots_the_limits_it_is_given() -> None:
@@ -505,9 +507,11 @@ def test_schema_snapshots_the_limits_it_is_given() -> None:
 
     limits.max_nesting = 1
     limits.max_inferred_paths = 1
+    limits.open_path_length = 1
 
     assert isinstance(schema.limits, Limits)
     assert (schema.limits.max_nesting, schema.limits.max_inferred_paths) == (32, 32)
+    assert schema.limits.open_path_length == 3
 
 
 class PlainNode:
@@ -705,7 +709,8 @@ def test_limits_defaults_are_the_documented_ones() -> None:
         limits.max_pattern_size,
         limits.max_path_length,
         limits.max_inferred_paths,
-    ) == (10_000, 32, 32, 8, 32)
+        limits.open_path_length,
+    ) == (10_000, 32, 32, 8, 32, None)
 
 
 @pytest.mark.parametrize(
@@ -750,3 +755,23 @@ def test_limits_is_keyword_only_and_frozen() -> None:
     assert limits.max_inferred_paths == 8
     with pytest.raises(FrozenInstanceError, match="cannot assign to field 'max_nesting'"):
         limits.max_nesting = 1  # type: ignore[misc]  # a validated limit cannot change
+
+
+@pytest.mark.parametrize(
+    "value",
+    [0, -1, 9.0, float("nan"), True],
+)
+def test_limits_rejects_a_bad_open_path_length(value: object) -> None:
+    with _schema_error(f"Limits: open_path_length must be a positive integer, got {value!r}"):
+        Limits(open_path_length=value)  # type: ignore[arg-type]  # a non-int must not bound anything
+
+
+def test_open_path_length_must_not_exceed_max_path_length() -> None:
+    with _schema_error("Limits: open_path_length must not exceed max_path_length, got 9 > 8"):
+        Limits(open_path_length=9)
+    with _schema_error("Limits: open_path_length must not exceed max_path_length, got 5 > 4"):
+        Limits(max_path_length=4, open_path_length=5)
+
+
+def test_open_path_length_is_optional_and_snapshotted() -> None:
+    assert Limits(max_path_length=3, open_path_length=3).open_path_length == 3

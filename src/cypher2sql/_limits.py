@@ -17,6 +17,7 @@ class Limits:
     max_pattern_size: int = 32
     max_path_length: int = 8
     max_inferred_paths: int = 32
+    open_path_length: int | None = None
 
     def __post_init__(self) -> None:
         _validate_limits(self)
@@ -32,6 +33,7 @@ def _validate_limits(limits: object) -> None:
         "max_inferred_paths",
     ):
         _positive_int(limits, name)
+    _open_path_length(limits)
 
 
 def _copy_limits(limits: object) -> Limits:
@@ -43,6 +45,7 @@ def _copy_limits(limits: object) -> Limits:
         max_pattern_size=cast(int, _field(limits, "max_pattern_size")),
         max_path_length=cast(int, _field(limits, "max_path_length")),
         max_inferred_paths=cast(int, _field(limits, "max_inferred_paths")),
+        open_path_length=cast(int | None, _field(limits, "open_path_length")),
     )
 
 
@@ -57,3 +60,17 @@ def _positive_int(limits: object, name: str) -> None:
     value = _field(limits, name)
     if type(value) is not int or value < 1:
         raise SchemaError(f"Limits: {name} must be a positive integer, got {value!r}")
+
+
+def _open_path_length(limits: object) -> None:
+    """`open_path_length` is either unset or a positive bound within `max_path_length`."""
+    value = _field(limits, "open_path_length")
+    if value is None:
+        return
+    if type(value) is not int or value < 1:
+        raise SchemaError(f"Limits: open_path_length must be a positive integer, got {value!r}")
+    longest = cast(int, _field(limits, "max_path_length"))
+    if value > longest:
+        raise SchemaError(
+            f"Limits: open_path_length must not exceed max_path_length, got {value!r} > {longest!r}"
+        )

@@ -211,21 +211,27 @@ Frozen, keyword-only: `Schema(..., limits=Limits(max_pattern_size=8))`; see `Lim
 |---|---|---|
 | `max_query_length` | `10_000` | characters of Cypher text (for a Template: joined text plus interpolation slots, checked before parsing) |
 | `max_nesting` | `32` | depth of nested parentheses, `NOT`s, operators and subqueries (a flat `a AND b AND c` is one level) |
-| `max_pattern_size` | `32` | node + relationship patterns in the whole query (≈ joins), summed: the declared pattern plus every hop of every non-zero length a `[*a..b]` stands for (`Σ(2k-1)`, so `*1..3` is `1+3+5`; zero hops add nothing), and every alternative of an inferred untyped path. Exceeding it raises `LimitExceededError` whose span is the bound that pushes the total over |
-| `max_path_length` | `8` | the longest upper bound `[*a..b]` may name, and the longest inferred untyped path between two labels (either arrow). A bound past it raises `LimitExceededError`; a bounded expansion whose hops also exceed `max_pattern_size` raises that limit first (an expansion is joins, not a recursive query) |
+| `max_pattern_size` | `32` | node + relationship patterns in the whole query (≈ joins), summed: the declared pattern plus every hop of every non-zero length a join-tier `[*a..b]` stands for (`Σ(2k-1)`, so `*1..3` is `1+3+5`; zero hops add nothing), and every alternative of an inferred untyped path. A bound whose own hops are over it is compiled with `WITH RECURSIVE` instead and is not charged; the total is what raises `LimitExceededError`, whose span is the bound that pushes it over |
+| `max_path_length` | `8` | the longest upper bound `[*a..b]` may name, and the longest inferred untyped path between two labels (either arrow). A bound past it raises `LimitExceededError`, join tier or recursive walk |
 | `max_inferred_paths` | `32` | shortest relationship paths inferred for one untyped relationship (either arrow; a typed relationship never infers); more raise `LimitExceededError` naming this limit and the count — a `10**N` bound once CPython's int-to-string cap is reached (declare an `Edge` instead) |
+| `open_path_length` | `None` | the depth an open-ended `*`/`*a..` resolves to before anything else is planned; it has no default — unset, an open-ended path raises `LimitExceededError` naming this field, because a path that never stops is not a query — and it must be a positive integer no larger than `max_path_length` (else `SchemaError`). An open-ended `*a..` whose lower end exceeds the resolved depth raises `LimitExceededError` too, naming the depth, rather than returning no rows. Truncation at this depth is silent — a rewrite would change results — and a chain longer than N is cut there: keys beyond N hops are not returned |
 
 ## Supported Cypher
 `MATCH` with comma-separated paths; nodes with zero or one label and a property map; relationships `-[r:TYPE {..}]->`, `<-`,
-undirected, untyped; a typed relationship may be a bounded variable-length expansion `-[r:TYPE*a..b]->` (`*2` is
-`*2..2`, `*..3` is `*1..3`, `*0..0` is zero hops: both sides are the node itself), compiled as one join/`EXISTS`
-alternative per length, every length's hops counted by `max_pattern_size`. Two occurrences in one path never bind
-the same relationship row: an expansion's hops are compared with the path's declared relationships inside its
-`EXISTS`. Two inferred occurrences of the same declared edge in one path (two `[*a..b]`, two `--`, or one of
-each) cannot share that check, so they raise `UnsupportedCypherError` until the recursive tier lands; two
-occurrences that merely share a type name on different declared edges are not refused. An
-open-ended `*` or `*a..` raises it too, as do an untyped `-[*1..2]-` (name the type) and a property map on a
-variable-length relationship. An empty interval (`*2..1`, `*..0`) matches nothing;
+undirected, untyped; a typed relationship may be a variable-length expansion `-[r:TYPE*a..b]->` (`*2` is `*2..2`,
+`*..3` is `*1..3`, `*0..0` is zero hops: both sides are the node itself). Every length a bound allows is one
+join/`EXISTS` alternative while its hops fit `max_pattern_size`; an open-ended `*`/`*a..` or a bound whose hops
+exceed that budget is one cycle-safe `WITH RECURSIVE` walk instead, stopping at `open_path_length` (`*` resolved
+first) or at the bound; a chain longer than that is cut there, so keys beyond it are not returned. Two
+occurrences in one path never bind the same relationship row: a join-tier expansion's
+hops are compared with the path's declared relationships inside its `EXISTS`, and a recursive walk starts its
+trail with the row each one actually binds (never both ends of an undirected edge) and never re-reads a row. Two inferred occurrences of the same declared edge in one path (two
+`[*a..b]`, two `--`, or one of each) would need one row stream over the whole path, which is not built, so they
+raise `UnsupportedCypherError`; two occurrences that merely share a type name on different declared edges are not
+refused. An untyped `-[*1..2]-` raises it too (name the type), as does a property map on a variable-length
+relationship. An empty interval (`*2..1`, `*..0`) matches nothing; an open-ended `*a..` whose lower
+end is past the resolved `open_path_length` is not an empty interval: it raises `LimitExceededError`
+naming that depth, because the bound itself was refused, not satisfied by no path;
 `WHERE` over `n.prop` and `r.prop` with `= <> < <= > >=`, `AND OR XOR NOT`, `IS [NOT] NULL`, `n:Label`;
 literals; `$params` (a value, or a declared label or type as a selector); t-string interpolations; `RETURN [DISTINCT] v`. Missing labels and types are inferred (ambiguity is an
 error). A named relationship type must resolve to exactly one declared edge between the endpoints (either direction when
@@ -234,8 +240,8 @@ pattern's direction (either direction when the relationship is undirected); only
 shortest declared path (`A-C-B`) up to `max_path_length`, a deliberate extension of Cypher's single-relationship `--`, emitted
 as OR-of-`EXISTS`; no path at all is a `CypherSemanticError` naming the foreign keys that would relate them (a longer
 path, or more than `max_inferred_paths` equally short paths — declare an `Edge` or raise the limit — is a
-`LimitExceededError`). Before 0.1.0: recursive/open-ended `-[*]->`, `OPTIONAL MATCH`, `WITH`, `EXISTS`/pattern
-predicates, lists, `IN`, string predicates. Writes and other projections are not planned.
+`LimitExceededError`). Before 0.1.0: `OPTIONAL MATCH`, `WITH`, `EXISTS`/pattern predicates, lists, `IN`, string
+predicates. Writes and other projections are not planned.
 ## Errors
 ```text
 Cypher2SQLError                 base of everything raised on purpose

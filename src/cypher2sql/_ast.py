@@ -119,7 +119,8 @@ class Length:
     """The hop bound of a variable-length relationship, `*min..max`.
 
     `max` is `None` for an open-ended bound (`*`, `*a..`); the parser always writes at least one
-    of the two numbers, and the binder refuses an open-ended one until the recursive tier exists.
+    of the two numbers, and the binder resolves an open-ended one to `Limits.open_path_length`
+    before anything is planned (so it compiles as a bounded recursive walk).
     """
 
     min: int

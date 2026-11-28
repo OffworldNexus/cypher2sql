@@ -160,17 +160,41 @@ class BInferred:
 
 
 @dataclass(frozen=True, slots=True)
+class BRecursive:
+    """A variable-length relationship compiled as one `WITH RECURSIVE` walk of one edge.
+
+    `base` is every orientation the first hop may take from the left node; `steps` lists one
+    (arrived at the row's target end, orientation) pair per later hop the walk may take. A
+    one-way walk still lists both arrival ends, one of which no hop can reach; the emitter
+    drops that unreachable entry when it omits `at_target`.
+    `max_depth` is the deepest hop count that lands on the right endpoint and fits the bound
+    (`0` when no hop count does). Cycle safety is the depth counter: a walk stops at that depth,
+    while the trail array keeps it from reading an edge row the path already read.
+    """
+
+    left: int
+    right: int
+    edge_type: EdgeType
+    min_depth: int
+    max_depth: int
+    base: tuple[Orientation, ...]
+    steps: tuple[tuple[bool, Orientation], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class BTrail:
-    """One path's relationship occurrences: its declared rels, its inlined chains, its expansions.
+    """One path's relationship occurrences: declared rels, inlined chains, recursive walks.
 
     Relationship uniqueness is per path: no two occurrences in one trail may bind the same row.
     `rels` are the occurrences planned in the path's own scope (declared relationships and the
     hops of a single inferred path, inlined), `expansions` index `Bound.inferred`; an expansion's
-    hops live in its alternatives, each its own `EXISTS`.
+    hops live in its alternatives, each its own `EXISTS`; `recursions` index `Bound.recursive`,
+    whose right end is the state of one `WITH RECURSIVE` walk.
     """
 
     rels: tuple[BRel, ...]
     expansions: tuple[int, ...]
+    recursions: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,6 +310,7 @@ class Bound:
     nodes: tuple[BNode, ...]
     rels: tuple[BRel, ...]
     inferred: tuple[BInferred, ...]
+    recursive: tuple[BRecursive, ...]
     trails: tuple[BTrail, ...]
     properties: tuple[BExpr, ...]
     where: BExpr

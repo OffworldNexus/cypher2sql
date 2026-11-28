@@ -1,12 +1,18 @@
-"""Bounded variable-length paths: every supported spelling, its exact key set and its SQL.
+"""Variable-length paths: every supported spelling, its exact key set and its SQL.
 
 The graphs are real PostgreSQL tables; each test compiles through `Schema.to_sql`, executes the
 emitted SQL and asserts the exact primary-key set, including the rows that must *not* come back:
 a chain outside the bound, the wrong direction, an unreachable endpoint, a join-table row reused
 twice, and a row a declared relationship already walked in the same path. `*0..0` is pinned as the
-identity, and one representative expansion as an SQL snapshot so its readability and determinism
-stay visible. Two expansions of one edge type in one path cannot share a uniqueness scope without
-the recursive tier, so they are refused rather than compiled with a missing check.
+identity, and one representative expansion of each tier as an SQL snapshot so their readability
+and determinism stay visible.
+
+Hops whose summed count fits `max_pattern_size` are a join/`EXISTS` expansion. An open-ended
+`*`/`*a..` (resolved by `Limits.open_path_length`) and a bound whose hops exceed the join budget
+compile to one `WITH RECURSIVE` walk instead: the depth counter terminates on cyclic data, and
+the trail array keeps a walk from reading an edge row the path already read. Two inferred
+occurrences of one edge type in one path would need one row stream over the whole path, which is
+not built, so they are refused rather than compiled with a missing check.
 """
 
 from __future__ import annotations
@@ -253,19 +259,25 @@ def test_trail_uniqueness_excludes_only_the_reused_row(
 
 
 @pytest.mark.parametrize("edge", ["NEXT", "LINK"])
-def test_two_expansions_of_one_type_need_the_recursive_tier(edge: str) -> None:
+def test_two_expansions_of_one_type_are_refused(edge: str) -> None:
     text = f"MATCH (a:Node {{id: 1}})-[:{edge}*1..2]->(b:Node)-[:{edge}*1..2]-(c:Node) RETURN c"
 
-    # Their hops live in two separate EXISTS bodies, so no scope holds both rows; refusing is
-    # the only alternative to returning a row the path already read.
+    # Their hops live in two separate EXISTS (or recursive) scopes, so no scope holds both rows;
+    # refusing is the only alternative to returning a row the path already read.
     with pytest.raises(UnsupportedCypherError, match="a path with two variable-length") as caught:
         STEP.to_sql(text)
 
     assert f"[:{edge}]" in caught.value.reason
-    assert "recursive tier" in (caught.value.hint or "")
+    assert caught.value.hint == (
+        "use one variable-length relationship per path; the two walks cannot share one "
+        "uniqueness check"
+    )
+    # The caret sits on the second occurrence, the one that creates the conflict.
+    second = text.index("*1..2", text.index("*1..2") + 1)
+    assert caught.value.span == (second, second + len("*1..2"))
 
 
-def test_two_inferred_paths_of_one_type_need_the_recursive_tier() -> None:
+def test_two_inferred_paths_of_one_type_are_refused() -> None:
     # A reaches B by U or V and B reaches C back through Y the same way, so both inferred
     # relationships can traverse the same declared edge (T6, T7 or T9) and read one row twice.
     nodes = [Node(label, table=label.lower(), key="id") for label in "ABCUVXY"]
@@ -295,7 +307,9 @@ def test_two_inferred_paths_of_one_type_need_the_recursive_tier() -> None:
 
     # The message names the first shared edge in written order, whatever the hash seed.
     assert "[:T7]" in caught.value.reason
-    assert "recursive tier" in (caught.value.hint or "")
+    assert caught.value.hint == (
+        "use one inferred relationship per path; the two paths cannot share one uniqueness check"
+    )
 
 
 def test_two_expansions_of_different_types_compose(
@@ -307,6 +321,41 @@ def test_two_expansions_of_different_types_compose(
 
     # Different declared edges cannot read one row, so each expansion keeps its own check.
     assert keys(chain, query) == [(1,), (2,), (3,), (4,)]
+
+
+def test_a_declared_undirected_row_seeds_only_the_row_it_binds(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    # 2 -> 1 -> 5, so an undirected declared NEXT from 1 may bind 1's row (1 -> 5) or 2's
+    # row (2 -> 1). The occurrence names exactly one row through its own alias, and the walk
+    # may not read that row; seeding both ends would forbid a row the path never read.
+    db.execute(
+        """
+        CREATE TABLE node (id int PRIMARY KEY, next_id int REFERENCES node);
+        INSERT INTO node VALUES (1, 5), (2, 1), (5, NULL);
+        """
+    )
+    text = "MATCH (a:Node {id: 1})-[:NEXT]-(b:Node)-[:NEXT*1..3]-(c:Node) RETURN c"
+    join = STEP.to_sql(text)
+    forced = Schema(
+        nodes=[NODE],
+        edges=[Edge("NEXT", NODE, NODE, source_columns="next_id")],
+        limits=Limits(max_pattern_size=8),
+    ).to_sql(text)
+    open_ended = Schema(
+        nodes=[NODE],
+        edges=[Edge("NEXT", NODE, NODE, source_columns="next_id")],
+        limits=Limits(open_path_length=3),
+    ).to_sql("MATCH (a:Node {id: 1})-[:NEXT]-(b:Node)-[:NEXT*]-(c:Node) RETURN c")
+
+    assert "WITH RECURSIVE" not in join.sql
+    assert "WITH RECURSIVE" in forced.sql
+    assert "WITH RECURSIVE" in open_ended.sql
+    # One row, named by the occurrence's detached alias; neither end's row is seeded blindly.
+    assert 'ARRAY[ROW(r1."next_id", r1."id")]' in forced.sql
+    assert 'ROW(n1."next_id", n1."id")' not in forced.sql
+    assert 'ROW(n2."next_id", n2."id")' not in forced.sql
+    assert keys(db, join) == keys(db, forced) == keys(db, open_ended) == []
 
 
 # ---------------------------------------------------------------- composition
@@ -392,6 +441,88 @@ def test_an_inferred_path_and_a_typed_expansion_compose(
     assert keys(db, query) == [(1,), (2,)]
 
 
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [("a", [(1,)]), ("b", [(2,)]), ("c", [(3,), (4,)])],
+)
+def test_a_recursive_walk_composes_with_the_target_between_both_ends(
+    chain: psycopg.Connection[tuple[object, ...]], target: str, expected: list[tuple[int]]
+) -> None:
+    # A trail's declared rows and both walk endpoints share one group, so every alias the walk
+    # names is in its FROM whatever pattern position the target takes.
+    query = RECURSIVE.to_sql(
+        f"MATCH (a:Node {{id: 1}})-[:NEXT]->(b:Node)-[:NEXT*]->(c:Node) RETURN {target}"
+    )
+
+    assert query.sql.count("WITH RECURSIVE") == 1
+    assert keys(chain, query) == expected
+
+
+def test_a_join_tier_expansion_composes_with_the_target_between_both_ends(
+    chain: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    # Same shape one tier down: the join expansion may only render where its right alias exists.
+    query = STEP.to_sql("MATCH (a:Node {id: 1})-[:NEXT]->(b:Node)-[:LINK*1..1]-(c:Node) RETURN b")
+
+    assert query.sql.count('FROM "link" AS r1') == 1
+    assert keys(chain, query) == [(2,)]
+
+
+def test_a_join_expansion_returns_the_middle_node_of_an_undirected_declared_predecessor(
+    chain: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    # The declared occurrence's detached row alias and the expansion's hop end up in one group,
+    # so `r1` (used by the uniqueness check) is inside the FROM of the hop's EXISTS.
+    query = STEP.to_sql("MATCH (a:Node {id: 1})-[:NEXT]-(b:Node)-[:NEXT*1..1]-(c:Node) RETURN b")
+
+    assert "WITH RECURSIVE" not in query.sql
+    assert keys(chain, query) == [(2,)]
+
+
+def test_a_recursive_walk_returns_the_middle_node_of_an_undirected_declared_predecessor(
+    chain: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    forced = Schema(
+        nodes=[NODE],
+        edges=[Edge("NEXT", NODE, NODE, source_columns="next_id")],
+        limits=Limits(open_path_length=4, max_pattern_size=5),
+    ).to_sql("MATCH (a:Node {id: 1})-[:NEXT]-(b:Node)-[:NEXT*1..4]-(c:Node) RETURN b")
+    open_ended = RECURSIVE.to_sql(
+        "MATCH (a:Node {id: 1})-[:NEXT]-(b:Node)-[:NEXT*]-(c:Node) RETURN b"
+    )
+
+    # The walk's seed names the declared occurrence's own row alias (`r1`), whose FROM is the
+    # group holding the walk; the open-ended twin used to name `n1` from another group.
+    assert "WITH RECURSIVE" in forced.sql
+    assert "WITH RECURSIVE" in open_ended.sql
+    assert keys(chain, forced) == keys(chain, open_ended) == [(2,)]
+
+
+def test_the_join_and_recursive_tiers_agree_when_both_orientations_are_satisfiable(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    # 1 -> 2 and 2 -> 1 are both real rows, so an undirected declared edge may bind either one.
+    # Seeding only the row the occurrence binds leaves the other free for the walk; seeding both
+    # ends would forbid a row the path never read, and the two tiers would disagree.
+    db.execute(
+        """
+        CREATE TABLE node (id int PRIMARY KEY, next_id int REFERENCES node);
+        INSERT INTO node VALUES (1, 2), (2, 1);
+        """
+    )
+    text = "MATCH (a:Node {id: 1})-[:NEXT]-(b:Node)-[:NEXT*1..4]-(c:Node) RETURN b"
+    join = STEP.to_sql(text)
+    forced = Schema(
+        nodes=[NODE],
+        edges=[Edge("NEXT", NODE, NODE, source_columns="next_id")],
+        limits=Limits(max_pattern_size=5),
+    ).to_sql(text)
+
+    assert "WITH RECURSIVE" not in join.sql
+    assert "WITH RECURSIVE" in forced.sql
+    assert keys(db, join) == keys(db, forced) == [(2,)]
+
+
 # ---------------------------------------------------------------- refusals and limits
 
 
@@ -403,11 +534,33 @@ def test_an_untyped_variable_length_relationship_names_its_fix() -> None:
 
 
 @pytest.mark.parametrize("bound", ["*", "*1..", "*.."])
-def test_open_ended_bounds_wait_for_the_recursive_tier(bound: str) -> None:
-    with pytest.raises(UnsupportedCypherError, match="open-ended") as caught:
+def test_an_open_ended_bound_requires_open_path_length(bound: str) -> None:
+    with pytest.raises(LimitExceededError, match=r"needs Limits\.open_path_length") as caught:
         STEP.to_sql(f"MATCH (a:Node)-[:NEXT{bound}]->(b:Node) RETURN b")
 
-    assert "recursive tier" in (caught.value.hint or "")
+    assert caught.value.hint is not None
+    assert caught.value.hint.startswith("set Limits(open_path_length=")
+
+
+def test_an_open_ended_lower_bound_past_the_configured_depth_raises() -> None:
+    schema = Schema(
+        nodes=[NODE],
+        edges=[Edge("NEXT", NODE, NODE, source_columns="next_id")],
+        limits=Limits(open_path_length=4),
+    )
+    text = "MATCH (a:Node)-[:NEXT*40..]->(b:Node) RETURN b"
+
+    # An empty open-ended interval is not "matches nothing": the bound itself names a depth the
+    # configured limit refuses, so it raises (naming `open_path_length`) instead of `WHERE FALSE`.
+    with pytest.raises(LimitExceededError, match="open_path_length is 4") as caught:
+        schema.to_sql(text)
+
+    assert caught.value.reason == (
+        "variable-length path starts at 40 relationships; open_path_length is 4"
+    )
+    assert caught.value.hint == ("raise Limits(open_path_length=40) or write a shorter lower bound")
+    bound = text.index("*40..")
+    assert caught.value.span == (bound, bound + len("*40.."))
 
 
 def test_a_property_map_on_a_variable_length_relationship_is_refused() -> None:
@@ -438,22 +591,31 @@ def test_zero_hops_between_two_labels_names_the_real_conflict() -> None:
     assert caught.value.hint == "give both ends the same label, or use a bound of at least one hop"
 
 
-def test_the_join_budget_names_max_pattern_size() -> None:
+def test_a_bound_past_max_path_length_raises_before_the_join_budget() -> None:
     text = "MATCH (a:Node)-[:NEXT*1..40]->(b:Node) RETURN b"
 
-    with pytest.raises(LimitExceededError, match="max_pattern_size is 32") as caught:
+    # `*1..40` stands for 1600 joins, so it is not a join-tier expansion at all: the recursive
+    # tier would walk it, but its requested depth is past `max_path_length`, so it raises naming
+    # that limit instead of the join budget. The caret sits on the bound.
+    with pytest.raises(LimitExceededError, match="max_path_length is 8") as caught:
         STEP.to_sql(text)
 
-    # Every length 1..40 is an alternative the plan emits, so the expansion stands for
-    # 1+3+...+79 = 1600 elements, not its longest alternative's 79. The caret sits on the bound
-    # that pushes the total over, not on the whole MATCH.
-    assert caught.value.reason == "pattern has 1603 elements; max_pattern_size is 32"
+    assert caught.value.reason == (
+        "variable-length path reaches 40 relationships; max_path_length is 8"
+    )
     bound = text.index("*1..40")
     assert caught.value.span == (bound, bound + len("*1..40"))
-    assert caught.value.hint == (
-        "this bound stands for 1600 elements; write a shorter bound, or raise "
-        "Limits(max_pattern_size=...)"
-    )
+    assert caught.value.hint == "raise Limits(max_path_length=40) or write a shorter bound"
+
+
+def test_an_over_budget_bound_within_max_path_length_is_recursive(
+    chain: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    # `*1..6` stands for 36 joins, past the budget, but its depth is inside `max_path_length`.
+    query = STEP.to_sql("MATCH (a:Node {id: 1})-[:NEXT*1..6]->(b:Node) RETURN b")
+
+    assert "WITH RECURSIVE" in query.sql
+    assert keys(chain, query) == [(2,), (3,), (4,)]
 
 
 def test_the_join_budget_sums_every_expansion() -> None:
@@ -470,17 +632,17 @@ def test_the_join_budget_sums_every_expansion() -> None:
     second = text.index("*1..4", first + 1)
     assert caught.value.span == (second, second + len("*1..4"))
 
-    # Separate paths sum too: 8 paths of 3 declared elements plus 64 each.
+    # Separate paths sum too: 8 paths of 3 declared elements plus 16 each.
     wide = (
         "MATCH "
-        + ", ".join(f"(a{i}:Node)-[:NEXT*1..8]->(b{i}:Node)" for i in range(8))
+        + ", ".join(f"(a{i}:Node)-[:NEXT*1..4]->(b{i}:Node)" for i in range(8))
         + " RETURN a0"
     )
     with pytest.raises(LimitExceededError, match="max_pattern_size is 32") as caught:
         STEP.to_sql(wide)
-    assert caught.value.reason == "pattern has 536 elements; max_pattern_size is 32"
+    assert caught.value.reason == "pattern has 152 elements; max_pattern_size is 32"
     assert caught.value.hint is not None
-    assert "stands for 64 elements" in caught.value.hint
+    assert "stands for 16 elements" in caught.value.hint
 
 
 def test_a_zero_starting_range_is_charged_for_its_hops_only() -> None:
@@ -612,3 +774,296 @@ def test_the_same_query_compiles_byte_identically() -> None:
         second.params,
         second.columns,
     )
+
+
+# ---------------------------------------------------------------- the recursive tier
+
+
+RECURSIVE = Schema(
+    nodes=[NODE],
+    edges=[Edge("NEXT", NODE, NODE, source_columns="next_id")],
+    limits=Limits(open_path_length=3),
+)
+# `LINK` stays a join expansion (`*1..1`); `NEXT*1..4` is 16 joins, past this budget, so it is
+# a recursive walk in the same pattern.
+TIGHT = Schema(
+    nodes=[NODE],
+    edges=[
+        Edge("NEXT", NODE, NODE, source_columns="next_id"),
+        Edge("LINK", NODE, NODE, source_columns="from_id", target_columns="to_id", table="link"),
+    ],
+    limits=Limits(open_path_length=4, max_pattern_size=8),
+)
+
+
+def test_an_open_ended_walk_returns_the_reachable_keys(
+    chain: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    forwards = RECURSIVE.to_sql("MATCH (a:Node {id: 1})-[:NEXT*]->(b:Node) RETURN b")
+    backwards = RECURSIVE.to_sql("MATCH (a:Node {id: 4})<-[:NEXT*]-(b:Node) RETURN b")
+
+    assert "WITH RECURSIVE" in forwards.sql
+    # One direction only: no arrival state and no dead `NOT at_target` join disjunct.
+    assert "at_target" not in forwards.sql
+    assert "at_target" not in backwards.sql
+    assert forwards.params == (1,)
+    assert keys(chain, forwards) == [(2,), (3,), (4,)]
+    assert keys(chain, backwards) == [(1,), (2,), (3,)]
+
+
+def test_an_undirected_walk_keeps_the_arrival_state(
+    chain: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = RECURSIVE.to_sql("MATCH (a:Node {id: 1})-[:NEXT*]-(b:Node) RETURN b")
+
+    # Either end of a row may be the next node, so the walk must carry where it arrived.
+    assert "at_target" in query.sql
+    assert keys(chain, query) == [(2,), (3,), (4,)]
+
+
+def test_open_path_length_truncates_silently(
+    chain: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    # The chain reaches node 4 in three hops; a configured bound of two stops the walk there
+    # without an error, because a rewrite would change the answer.
+    schema = Schema(
+        nodes=[NODE],
+        edges=[Edge("NEXT", NODE, NODE, source_columns="next_id")],
+        limits=Limits(open_path_length=2),
+    )
+    query = schema.to_sql("MATCH (a:Node {id: 1})-[:NEXT*]->(b:Node) RETURN b")
+
+    assert "depth BETWEEN 1 AND 2" in query.sql
+    assert "depth < 2" in query.sql
+    assert keys(chain, query) == [(2,), (3,)]
+
+
+def test_a_recursive_walk_terminates_on_a_two_way_cycle(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    db.execute(
+        """
+        CREATE TABLE node (id int PRIMARY KEY, next_id int REFERENCES node);
+        INSERT INTO node VALUES (1, 2), (2, 1), (3, 3);
+        """
+    )
+    forced = Schema(
+        nodes=[NODE],
+        edges=[Edge("NEXT", NODE, NODE, source_columns="next_id")],
+        limits=Limits(open_path_length=4, max_pattern_size=3),
+    )
+    open_ended = RECURSIVE.to_sql("MATCH (a:Node {id: 1})-[:NEXT*]->(b:Node) RETURN b")
+    exact = forced.to_sql("MATCH (a:Node {id: 1})-[:NEXT*3..3]->(b:Node) RETURN b")
+    self_loop = forced.to_sql("MATCH (a:Node {id: 3})-[:NEXT*3..3]->(b:Node) RETURN b")
+
+    # 1 -> 2 -> 1 reads two different rows; a third hop would read 1 -> 2 again.
+    assert keys(db, open_ended) == [(1,), (2,)]
+    assert "WITH RECURSIVE" in exact.sql
+    assert keys(db, exact) == []
+    # Node 3's only NEXT row points at itself: a three-hop walk would read it three times.
+    assert keys(db, self_loop) == []
+
+
+def test_a_recursive_walk_terminates_on_a_manager_cycle(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    employee = Node("Employee", table="employee", key="id", properties={"id": int})
+    staff = Schema(
+        nodes=[employee],
+        edges=[Edge("MANAGES", employee, employee, source_columns="manager_id")],
+        limits=Limits(open_path_length=4),
+    )
+    db.execute(
+        """
+        CREATE TABLE employee (id int PRIMARY KEY, manager_id int REFERENCES employee);
+        INSERT INTO employee VALUES (1, 3), (2, 1), (3, 2), (4, NULL), (5, 4);
+        """
+    )
+    query = staff.to_sql("MATCH (a:Employee {id: 1})-[:MANAGES*]->(b:Employee) RETURN b")
+    exact = staff.to_sql("MATCH (a:Employee {id: 1})-[:MANAGES*2..2]->(b:Employee) RETURN b")
+
+    # 1 manages 2 manages 3 manages 1: the cycle closes after three different rows.
+    assert "WITH RECURSIVE" in query.sql
+    assert keys(db, query) == [(1,), (2,), (3,)]
+    assert keys(db, exact) == [(3,)]
+
+
+def test_a_recursive_walk_never_reads_a_row_the_path_already_read(
+    chain: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    # Node 7's only NEXT row is 7 -> 7; the declared hop reads it, so the walk may not.
+    query = RECURSIVE.to_sql("MATCH (a:Node {id: 7})-[:NEXT]->(b:Node)-[:NEXT*]-(c:Node) RETURN c")
+
+    assert "ARRAY[ROW(e1." in query.sql
+    assert keys(chain, query) == []
+
+
+def test_a_recursive_walk_alternates_across_two_labels(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    left = Node("A", table="a", key="id", properties={"id": int})
+    right = Node("B", table="b", key="id", properties={"id": int})
+    schema = Schema(
+        nodes=[left, right],
+        edges=[Edge("GO", left, right, source_columns="a_id")],
+        limits=Limits(open_path_length=4, max_pattern_size=3),
+    )
+    db.execute(
+        """
+        CREATE TABLE a (id int PRIMARY KEY);
+        CREATE TABLE b (id int PRIMARY KEY, a_id int REFERENCES a);
+        INSERT INTO a VALUES (1), (2);
+        INSERT INTO b VALUES (10, 1), (11, 2);
+        """
+    )
+    query = schema.to_sql("MATCH (a:A)-[:GO*]-(b:B) RETURN b")
+
+    # The only edge joins :A to :B, so a second hop lands back on :A: one hop reaches each :B.
+    assert "WITH RECURSIVE" in query.sql
+    assert keys(db, query) == [(10,), (11,)]
+
+
+def test_zero_hops_composes_with_a_recursive_walk(
+    chain: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    tight = Schema(
+        nodes=[NODE],
+        edges=[Edge("NEXT", NODE, NODE, source_columns="next_id")],
+        limits=Limits(max_pattern_size=3),
+    )
+    query = tight.to_sql("MATCH (a:Node {id: 1})-[:NEXT*0..2]->(b:Node) RETURN b")
+
+    assert "WITH RECURSIVE" in query.sql
+    assert 'n1."id" = n2."id"' in query.sql
+    assert keys(chain, query) == [(1,), (2,), (3,)]
+
+
+def test_an_inferred_path_and_a_recursive_walk_compose(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    db.execute(COMPOSED_DDL)
+    schema = Schema(
+        nodes=[CUSTOMER, PRODUCT, ORDER, WISHLIST],
+        edges=[
+            Edge("PLACED", CUSTOMER, ORDER, source_columns="customer_id"),
+            Edge(
+                "CONTAINS",
+                ORDER,
+                PRODUCT,
+                source_columns="order_id",
+                target_columns="product_sku",
+                table="order_line",
+            ),
+            Edge("COVETS", CUSTOMER, WISHLIST, source_columns="customer_id"),
+            Edge(
+                "OFFERS",
+                WISHLIST,
+                PRODUCT,
+                source_columns="wishlist_id",
+                target_columns="product_sku",
+                table="wishlist_line",
+            ),
+            Edge(
+                "LINK",
+                PRODUCT,
+                PRODUCT,
+                source_columns="from_sku",
+                target_columns="to_sku",
+                table="product_link",
+            ),
+        ],
+        limits=Limits(open_path_length=3),
+    )
+    query = schema.to_sql("MATCH (c:Customer)--(p:Product)-[:LINK*]->(q:Product) RETURN c")
+
+    # Customer--Product still has two shortest paths (orders, wishlists), ORed as EXISTS; the
+    # LINK walk is one `WITH RECURSIVE` in the same group. Customer 3 reaches only ERASER.
+    assert query.sql.count("EXISTS (") >= 3
+    assert "WITH RECURSIVE" in query.sql
+    assert keys(db, query) == [(1,), (2,)]
+
+
+def test_a_join_tier_walk_and_a_recursive_walk_compose(
+    chain: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = TIGHT.to_sql(
+        "MATCH (a:Node {id: 1})-[:LINK*1..1]->(b:Node)-[:NEXT*1..4]-(c:Node) RETURN c"
+    )
+
+    # `*1..1` is one join; `*1..4` is 16 joins, past the budget, so it is recursive.
+    assert "WITH RECURSIVE" in query.sql
+    assert keys(chain, query) == [(1,), (3,), (4,)]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "MATCH (a:Node {id: 1})-[:NEXT*1..2]->(b:Node) RETURN b",
+        "MATCH (a:Node {id: 1})-[:NEXT*1..2]-(b:Node) RETURN b",
+        "MATCH (a:Node {id: 4})<-[:NEXT*1..2]-(b:Node) RETURN b",
+    ],
+)
+def test_a_recursive_walk_matches_the_join_tier(
+    chain: psycopg.Connection[tuple[object, ...]], text: str
+) -> None:
+    join = STEP.to_sql(text)
+    tight = Schema(
+        nodes=[NODE],
+        edges=[Edge("NEXT", NODE, NODE, source_columns="next_id")],
+        limits=Limits(max_pattern_size=3),
+    ).to_sql(text)
+
+    assert "WITH RECURSIVE" not in join.sql
+    assert "WITH RECURSIVE" in tight.sql
+    assert keys(chain, join) == keys(chain, tight)
+
+
+def test_two_recursive_walks_of_one_edge_are_refused() -> None:
+    text = "MATCH (a:Node {id: 1})-[:NEXT*]->(b:Node)-[:NEXT*]->(c:Node) RETURN c"
+
+    with pytest.raises(UnsupportedCypherError, match="a path with two variable-length") as caught:
+        RECURSIVE.to_sql(text)
+
+    assert "[:NEXT]" in caught.value.reason
+    assert caught.value.hint == (
+        "use one variable-length relationship per path; the two walks cannot share one "
+        "uniqueness check"
+    )
+    # The second walk creates the conflict, so the caret names it.
+    second = text.index("*", text.index("*") + 1)
+    assert caught.value.span == (second, second + 1)
+
+
+def test_a_recursive_walk_is_a_stable_snapshot(
+    chain: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = RECURSIVE.to_sql("MATCH (a:Node {id: 1})-[:NEXT*]->(b:Node) RETURN b")
+
+    assert query.sql == snapshot("var_length_recursive.sql")
+    assert query.params == (1,)
+    assert query.columns == ("id",)
+    assert keys(chain, query) == [(2,), (3,), (4,)]
+
+
+def test_the_same_recursive_query_compiles_byte_identically() -> None:
+    text = "MATCH (a:Node {id: 1})-[:NEXT*]->(b:Node) RETURN b"
+    first = RECURSIVE.to_sql(text)
+    second = RECURSIVE.to_sql(text)
+
+    assert (first.sql, first.params, first.columns) == (
+        second.sql,
+        second.params,
+        second.columns,
+    )
+
+
+def test_a_recursive_depth_never_reaches_the_sql_text(
+    chain: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = RECURSIVE.to_sql("MATCH (a:Node {id: $id})-[:NEXT*]->(b:Node) RETURN b", {"id": 1})
+
+    assert "WITH RECURSIVE" in query.sql
+    assert "*" not in query.sql
+    assert "depth BETWEEN 1 AND 3" in query.sql
+    assert query.params == (1,)
+    assert keys(chain, query) == [(2,), (3,), (4,)]
