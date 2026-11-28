@@ -52,6 +52,8 @@ from ._ast import (
     Xor,
 )
 from ._errors import (
+    _ELLIPSIS,
+    _MAX_SUGGESTION_BYTES,
     CypherSemanticError,
     LimitExceededError,
     ParameterError,
@@ -1131,11 +1133,25 @@ class _Binder:
     def _rel_property_hint(self, edge_type: EdgeType, key: str) -> str | None:
         if key in edge_type.key:
             return f"`{key}` identifies one :{edge_type.type} relationship; add it to properties"
-        return did_you_mean(key, edge_type.properties.keys())
+        return did_you_mean(key, edge_type.properties.keys()) or _declared_properties_hint(
+            edge_type.properties
+        )
 
     def _value(self, value: object, pg: PgType) -> BValue:
         self._values.append(value)
         return BValue(len(self._values) - 1, pg)
+
+
+def _declared_properties_hint(properties: Mapping[str, Column]) -> str | None:
+    """An edge's declared properties, in declaration order, capped at 63 UTF-8 bytes."""
+    if not properties:
+        return None
+    listed = f"its properties: {', '.join(properties)}"
+    if len(listed.encode("utf-8")) <= _MAX_SUGGESTION_BYTES:
+        return listed
+    limit = _MAX_SUGGESTION_BYTES - len(_ELLIPSIS.encode("utf-8"))
+    kept = listed.encode("utf-8")[:limit].decode("utf-8", errors="ignore").rstrip(", ")
+    return f"{kept}{_ELLIPSIS}"
 
 
 def _flip(op: Op) -> Op:

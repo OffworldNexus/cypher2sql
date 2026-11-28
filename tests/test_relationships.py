@@ -121,6 +121,20 @@ FRIENDSHIP = Schema(
     ],
 )
 
+# A join table with its own key can hold two rows for the same endpoint pair, so a relationship
+# property must be read from the matching row, never from either node's table.
+ADDED = Edge(
+    "ADDED",
+    ORDER,
+    PRODUCT,
+    source_columns="order_id",
+    target_columns="product_sku",
+    table="basket_line",
+    properties={"quantity": int},
+    key="line_id",
+)
+BASKET = Schema(nodes=[ORDER, PRODUCT], edges=[ADDED])
+
 # A foreign key lives in one end's row; the no-edge hint must name that FK column, never the key
 # it points at, whether the FK is declared on the source side or the target side.
 A_NODE = Node("A", table="a", key="id")
@@ -145,6 +159,20 @@ CREATE TABLE friendship (
 );
 INSERT INTO person VALUES (1, NULL), (2, 1), (3, 2), (4, NULL);
 INSERT INTO friendship VALUES (1, 2, 2000), (2, 3, 2001), (1, 3, 2002);
+"""
+
+BASKET_DDL = """
+CREATE TABLE product (sku text PRIMARY KEY, price_cents int NOT NULL);
+CREATE TABLE "order" (id int PRIMARY KEY);
+CREATE TABLE basket_line (
+    line_id int PRIMARY KEY,
+    order_id int REFERENCES "order",
+    product_sku text REFERENCES product,
+    quantity int NOT NULL
+);
+INSERT INTO product VALUES ('MUG', 900), ('LAMP', 4500);
+INSERT INTO "order" VALUES (10), (11);
+INSERT INTO basket_line VALUES (1, 10, 'MUG', 2), (2, 10, 'MUG', 5), (3, 11, 'LAMP', 4);
 """
 
 DDL = """
@@ -223,6 +251,13 @@ def catalogue(
 def people(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
     """Self-type edges: a friendship join table and a knowing foreign key."""
     db.execute(PERSON_DDL)
+    return db
+
+
+@pytest.fixture
+def basket(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
+    """A keyed join table with two rows for one pair and one row for another."""
+    db.execute(BASKET_DDL)
     return db
 
 
@@ -512,6 +547,113 @@ def test_relationship_uniqueness_never_reuses_one_row(
     # bind one order_line row twice, which uniqueness forbids.
     assert keys(shop, query) == [(10,), (11,)]
     assert ') <> (r2."order_id", r2."product_sku")' in query.sql
+
+
+# ---------------------------------------------------------------- join-table properties
+
+
+def test_an_inline_relationship_property_map_reads_the_join_table(
+    shop: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    two = SHOP.to_sql(
+        "MATCH (c:Customer)-[:PLACED]->(:Order)-[l:CONTAINS {quantity: 2}]->(p:Product) RETURN p"
+    )
+    five = SHOP.to_sql(
+        "MATCH (c:Customer)-[:PLACED]->(:Order)-[l:CONTAINS {quantity: 5}]->(p:Product) RETURN p"
+    )
+
+    # The map is an equality on order_line's own row, and that row is the only quantity named.
+    assert 'r1."quantity" = %s::bigint' in two.sql
+    assert two.sql.count('"quantity"') == 1
+    assert two.params == (2,)
+    # Order 10's MUG line holds 2; order 11's MUG line holds 1, so it cannot match.
+    assert keys(shop, two) == [("MUG",)]
+    assert keys(shop, five) == []
+
+
+def test_a_parameter_on_the_left_of_an_edge_property_comparison(
+    shop: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    text = "MATCH (o:Order)-[l:CONTAINS]->(p:Product) WHERE $q <= l.quantity RETURN p"
+    at_least_two = SHOP.to_sql(text, {"q": 2})
+    nothing = SHOP.to_sql(text, {"q": None})
+
+    # The flipped comparison keeps the column on the left, so the cast sees the column type.
+    assert 'r1."quantity" >= %s::bigint' in at_least_two.sql
+    assert at_least_two.params == (2,)
+    # Order 10's MUG (2) and order 12's BOOK (3); both LAMP and order 11's MUG are 1.
+    assert keys(shop, at_least_two) == [("BOOK",), ("MUG",)]
+    # A NULL parameter folds the comparison to NULL, which no row satisfies.
+    assert "NULL" in nothing.sql
+    assert nothing.params == ()
+    assert keys(shop, nothing) == []
+
+
+def test_a_keyed_join_table_exposes_one_property_row_per_relationship(
+    basket: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    text = "MATCH (o:Order)-[l:ADDED]->(p:Product) WHERE l.quantity = {} RETURN p"
+    two = BASKET.to_sql(text.format(2))
+    five = BASKET.to_sql(text.format(5))
+    missing = BASKET.to_sql(text.format(3))
+    single = BASKET.to_sql(text.format(4))
+
+    # The predicate reads basket_line's own row, so two lines for one (order, product) pair
+    # cannot multiply the target: only the matching line survives.
+    assert 'JOIN "basket_line" AS r1' in two.sql
+    assert 'r1."quantity" = %s::bigint' in two.sql
+    assert 'n1."quantity"' not in two.sql
+    assert 'n2."quantity"' not in two.sql
+    assert (two.params, five.params, missing.params, single.params) == ((2,), (5,), (3,), (4,))
+    assert keys(basket, two) == [("MUG",)]
+    assert keys(basket, five) == [("MUG",)]
+    assert keys(basket, missing) == []
+    # The second pair has a single line, so its one quantity still matches.
+    assert keys(basket, single) == [("LAMP",)]
+
+
+def test_an_unknown_edge_property_without_a_close_match_lists_the_declared_ones() -> None:
+    edge = Edge(
+        "ADDED",
+        ORDER,
+        PRODUCT,
+        source_columns="order_id",
+        target_columns="product_sku",
+        table="basket_line",
+        properties={"gift_wrap": bool, "quantity": int},
+    )
+    schema = Schema(nodes=[ORDER, PRODUCT], edges=[edge])
+
+    with pytest.raises(CypherSemanticError) as caught:
+        schema.to_sql("MATCH (o:Order)-[l:ADDED]->(p:Product) WHERE l.zzz = 1 RETURN p")
+
+    # `zzz` is not close to any declared property, so the hint teaches the declared ones.
+    assert caught.value.reason == "unknown property zzz on :ADDED"
+    assert caught.value.hint == "its properties: gift_wrap, quantity"
+
+    # A list longer than the 63-byte hint cap is truncated with an ellipsis, never cut mid-char.
+    wide = Edge(
+        "ADDED",
+        ORDER,
+        PRODUCT,
+        source_columns="order_id",
+        target_columns="product_sku",
+        table="basket_line",
+        properties={
+            "gift_wrap": bool,
+            "quantity": int,
+            "requested_delivery_date": str,
+            "gift_message": str,
+        },
+    )
+    with pytest.raises(CypherSemanticError) as caught_long:
+        Schema(nodes=[ORDER, PRODUCT], edges=[wide]).to_sql(
+            "MATCH (o:Order)-[l:ADDED]->(p:Product) WHERE l.zzz = 1 RETURN p"
+        )
+
+    hint = caught_long.value.hint
+    assert hint == "its properties: gift_wrap, quantity, requested_delivery_date\u2026"
+    assert len(hint.encode("utf-8")) == 63
 
 
 # ---------------------------------------------------------------- groups and parameters
