@@ -21,12 +21,14 @@ compared with a property: a finite `float` against an `int` property binds its e
 integral float inside int64 as that `int` (`%s::bigint`, index-friendly), otherwise as the double's
 exact decimal (`%s::numeric`) — so the `bigint` column is promoted exactly and never rounded; an
 `int` against a `float` property binds as the nearest double, and an integer no double equals folds
-`=`/`<>` and orders against the neighbouring double, so neither direction rounds an int64. A NaN
-value folds, while a NaN column keeps its three-valued answer through an explicit guard; ±infinity
-against an `int` property folds to its definite answer, keeping the row's null-ness. Labels are
-static, so `n:Label` folds to a constant. String ordering never depends on the database collation:
-the planner pins `COLLATE "C"`, and a string PostgreSQL cannot store is refused in an ordering
-comparison.
+`=`/`<>` and orders against the neighbouring double, so neither direction rounds an int64. A `float`
+property never compares against an `int` or `Decimal` property, though: PostgreSQL's common type for
+the pair rounds through `double precision`, and no exact cast exists, so the bind raises
+`UnsupportedCypherError` naming both properties and the fix. A NaN value folds, while a NaN column
+keeps its three-valued answer through an explicit guard; ±infinity against an `int` property folds
+to its definite answer, keeping the row's null-ness. Labels are static, so `n:Label` folds to a
+constant. String ordering never depends on the database collation: the planner pins `COLLATE "C"`,
+and a string PostgreSQL cannot store is refused in an ordering comparison.
 """
 
 from __future__ import annotations
@@ -953,11 +955,37 @@ class _Binder:
         self, op: Comparison, left: Expr, right: Expr, op_span: Span, span: Span
     ) -> BExpr:
         operator = _OPS[op]
+        match (left, right):
+            case (
+                Prop(owner=left_owner, key=left_key, key_span=left_key_span, span=left_span),
+                Prop(owner=right_owner, key=right_key, key_span=right_key_span, span=right_span),
+            ):
+                left_column = self._property(left_owner, left_key, left_key_span, left_span)
+                right_column = self._property(right_owner, right_key, right_key_span, right_span)
+                left_type = property_type(left_column.pg_type)
+                right_type = property_type(right_column.pg_type)
+                mixed = (left_type is float) != (right_type is float)
+                other_type = right_type if left_type is float else left_type
+                # A float with an int/Decimal property goes through `double precision`: refuse.
+                if mixed and other_type in (int, Decimal):
+                    if left_type is float:
+                        float_key, other_key = left_key, right_key
+                    else:
+                        float_key, other_key = right_key, left_key
+                    raise UnsupportedCypherError(
+                        f"cannot compare float property {bounded_text(float_key)} with "
+                        f"{_property_type_label(other_type)} property "
+                        f"{bounded_text(other_key)} exactly",
+                        query=self._text,
+                        span=span,
+                        hint="PostgreSQL compares the pair through double precision, which rounds "
+                        "values that need more than 53 bits; compare each property with a value, "
+                        "or declare both properties with one type",
+                    )
+                return self._column_comparison(operator, left_column, right_column)
         left_operand = self._operand(left)
         right_operand = self._operand(right)
         match (left_operand, right_operand):
-            case (BCol() as left_column, BCol() as right_column):
-                return self._column_comparison(operator, left_column, right_column)
             case (BCol() as column, _ValueSource() as value):
                 return self._value_comparison(operator, column, value)
             case (_ValueSource() as value, BCol() as column):

@@ -113,6 +113,19 @@ MEASURE = Schema(nodes=[MEASURE_NODE])
 BIG_NODE = Node("Big", table="big", key="id", properties={"score": int, "rating": float})
 BIG = Schema(nodes=[BIG_NODE])
 
+# An `int` and a `Decimal` column are both exact above 2**53, unlike `int` and `float`.
+PAIR_NODE = Node("Pair", table="pair", key="id", properties={"i": int, "d": Decimal})
+PAIR = Schema(nodes=[PAIR_NODE])
+
+# The refusal must name the Cypher property, never the physical column it is stored in.
+RENAMED_NODE = Node(
+    "Rename",
+    table="rename",
+    key="id",
+    properties={"price": Column("price_cents", int), "weight": Column("weight_grams", float)},
+)
+RENAMED = Schema(nodes=[RENAMED_NODE])
+
 
 SHOP_DDL = """
 CREATE TABLE customer (id int PRIMARY KEY, name text NOT NULL, country text);
@@ -201,6 +214,20 @@ INSERT INTO big VALUES
     (8, NULL, NULL);
 """
 
+# Row 1 needs the exact 2**53 + 1 on both sides; rows 2..4 cross in each direction, rows 5..7 are
+# NULL on one side or both.
+PAIR_DDL = """
+CREATE TABLE pair (id int PRIMARY KEY, i bigint, d numeric);
+INSERT INTO pair VALUES
+    (1, 9007199254740993, 9007199254740993),
+    (2, 9007199254740991, 9007199254740992),
+    (3, 5, 5),
+    (4, 6, 5),
+    (5, NULL, 5),
+    (6, 5, NULL),
+    (7, NULL, NULL);
+"""
+
 
 @pytest.fixture
 def shop(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
@@ -234,6 +261,13 @@ def measure(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tu
 def big(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
     """Values on both sides of 2**53, where a `double precision` comparison stops being exact."""
     db.execute(BIG_DDL)
+    return db
+
+
+@pytest.fixture
+def pair(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
+    """An `int` and a `Decimal` column, exact on both sides of 2**53."""
+    db.execute(PAIR_DDL)
     return db
 
 
@@ -1008,16 +1042,17 @@ def test_a_property_map_float_compares_with_an_int_property(
 def test_a_column_comparison_keeps_null_through_its_nan_guards(
     metric: psycopg.Connection[tuple[object, ...]],
 ) -> None:
-    # `score` is non-NULL only on rows 1 (y is NaN) and 2 (y is 2.0): NaN is above every number
-    # to PostgreSQL but compares false in Cypher, and a NULL operand stays NULL, never true.
-    above = METRIC.to_sql("MATCH (m:Metric) WHERE m.score > m.y RETURN m")
-    assert ids(metric, above) == [2]
+    # Both columns are `double precision`; the guards keep NaN and NULL out of `>` exactly as
+    # Cypher wants. An `int`/`float` pair cannot be answered exactly and is refused (below).
+    above = METRIC.to_sql("MATCH (m:Metric) WHERE m.x > m.y RETURN m")
+    assert "'NaN'::double precision" in above.sql
+    assert ids(metric, above) == [6]
 
-    negated = METRIC.to_sql("MATCH (m:Metric) WHERE NOT (m.score > m.y) RETURN m")
-    assert ids(metric, negated) == [1]
+    negated = METRIC.to_sql("MATCH (m:Metric) WHERE NOT (m.x > m.y) RETURN m")
+    assert ids(metric, negated) == [1, 2, 4, 5, 7, 8]
 
-    asked = METRIC.to_sql("MATCH (m:Metric) WHERE (m.score > m.y) IS NULL RETURN m")
-    assert ids(metric, asked) == [3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    asked = METRIC.to_sql("MATCH (m:Metric) WHERE (m.x > m.y) IS NULL RETURN m")
+    assert ids(metric, asked) == [3, 9, 10, 11, 12]
 
 
 def test_a_non_finite_float_against_an_int_property_is_decided_and_keeps_null(
@@ -1066,6 +1101,116 @@ def test_the_int_float_value_snapshot(
     assert literal.sql == snapshot("where_int_float_literal.sql")
     assert literal.params == (5,)
     assert type(literal.params[0]) is int
+
+
+# ---------------------------------------------------------------- float vs int/Decimal columns
+
+_MIXED_COLUMNS = [
+    pytest.param(BIG, "b", "score", "int", "rating", id="int-float"),
+    pytest.param(METRIC, "m", "balance", "decimal.Decimal", "rating", id="decimal-float"),
+]
+
+
+@pytest.mark.parametrize(("schema", "variable", "other", "other_type", "float_key"), _MIXED_COLUMNS)
+@pytest.mark.parametrize("swapped", [False, True], ids=["other-first", "float-first"])
+@pytest.mark.parametrize("operator", _OPERATORS)
+@pytest.mark.parametrize("negated", [False, True], ids=["plain", "not"])
+def test_a_float_property_never_compares_with_an_int_or_decimal_property(
+    schema: Schema,
+    variable: str,
+    other: str,
+    other_type: str,
+    float_key: str,
+    swapped: bool,
+    operator: str,
+    negated: bool,
+) -> None:
+    first, second = (float_key, other) if swapped else (other, float_key)
+    condition = f"{variable}.{first} {operator} {variable}.{second}"
+    where = f"NOT ({condition})" if negated else condition
+    query = f"MATCH ({variable}:{schema.nodes[0].label}) WHERE {where} RETURN {variable}"
+
+    # No operator is compiled, in either order and under NOT: PostgreSQL's common type rounds the
+    # pair through `double precision`, so there is no SQL that could answer exactly.
+    with pytest.raises(UnsupportedCypherError) as caught:
+        schema.to_sql(query)
+
+    assert caught.value.reason == (
+        f"cannot compare float property {float_key} with {other_type} property {other} exactly"
+    )
+    assert caught.value.hint == (
+        "PostgreSQL compares the pair through double precision, which rounds values that need "
+        "more than 53 bits; compare each property with a value, or declare both properties with "
+        "one type"
+    )
+    # The span is the comparison itself, never the enclosing NOT or the whole WHERE.
+    assert query[caught.value.span[0] : caught.value.span[1]] == condition
+
+
+def test_the_refusal_names_the_cypher_properties_not_their_columns() -> None:
+    with pytest.raises(UnsupportedCypherError) as caught:
+        RENAMED.to_sql("MATCH (r:Rename) WHERE r.price = r.weight RETURN r")
+
+    assert caught.value.reason == (
+        "cannot compare float property weight with int property price exactly"
+    )
+    assert "price_cents" not in str(caught.value)
+    assert "weight_grams" not in str(caught.value)
+
+
+def test_the_refused_common_type_comparison_would_leak(
+    big: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    # The pair from the epic gate: 2**53 + 1 in the int column, 2**53.0 in the float one.
+    # PostgreSQL compares the two in double precision, rounds the int up to 2**53 and calls them
+    # equal, while Cypher says they differ.
+    big.execute("INSERT INTO big VALUES (9, 9007199254740993, 9007199254740992.0)")
+    leaked = big.execute("SELECT id FROM big WHERE score = rating ORDER BY id").fetchall()
+    assert (9,) in leaked
+    assert not _matches(2**53 + 1, "=", float(2**53))
+
+    # `numeric` against `double precision` has the same common type and the same leak.
+    numeric_leak = big.execute(
+        "SELECT 9007199254740993::numeric = 9007199254740992::float8"
+    ).fetchone()
+    assert numeric_leak == (True,)
+
+    # So no operator on either pair is compiled at all: nothing can be emitted to leak a row.
+    for operator in _OPERATORS:
+        with pytest.raises(UnsupportedCypherError):
+            BIG.to_sql(f"MATCH (b:Big) WHERE b.score {operator} b.rating RETURN b")
+        with pytest.raises(UnsupportedCypherError):
+            METRIC.to_sql(f"MATCH (m:Metric) WHERE m.balance {operator} m.rating RETURN m")
+
+
+_PAIR_EXPECTED: dict[str, list[int]] = {
+    "=": [1, 3],
+    "<>": [2, 4],
+    "<": [2],
+    "<=": [1, 2, 3],
+    ">": [4],
+    ">=": [1, 3, 4],
+}
+_PAIR_MIRRORS = {"=": "=", "<>": "<>", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
+_PAIR_COLUMN_CASES = [
+    (f"p.i {operator} p.d", expected) for operator, expected in _PAIR_EXPECTED.items()
+] + [
+    (f"p.d {operator} p.i", _PAIR_EXPECTED[_PAIR_MIRRORS[operator]]) for operator in _PAIR_EXPECTED
+]
+
+
+@pytest.mark.parametrize(("condition", "expected"), _PAIR_COLUMN_CASES)
+def test_an_int_property_compares_with_a_decimal_property_exactly(
+    pair: psycopg.Connection[tuple[object, ...]], condition: str, expected: list[int]
+) -> None:
+    # Both types are exact above 2**53, so row 1 (2**53 + 1 on both sides) matches and row 2
+    # (2**53 - 1 below 2**53) is never rounded into an equality.
+    query = PAIR.to_sql(f"MATCH (p:Pair) WHERE {condition} RETURN p")
+
+    assert 'n1."i"' in query.sql
+    assert 'n1."d"' in query.sql
+    assert query.params == ()
+    assert ids(pair, query) == expected
 
 
 # ---------------------------------------------------------------- string ordering

@@ -35,16 +35,70 @@ Schema.to_sql(cypher: str | Template, params: Mapping[str, object] | None = None
 rejected (a silently empty result is a bug); `c.country = 5` is false (null when `country` is null), `<>` true on non-null
 and null on null, ordering with a different type is null, so `NOT` skips only the NULL row; NaN compares false (`<>`: true)
 whether the NaN is in the column or the value. Cypher's `int` and `float` are one domain for a *value* compared
-with a property, never for two properties: a `float` value compared with an `int` property matches by value
-(`score = 5.0` matches 5, `<> 5.0` excludes it) exactly, and an `int` value compared with a `float` property is
-exact too (`9007199254740993` never matches the double `9007199254740992.0`); an integer no double can equal
-makes `=` false on every non-null row (NULL on a NULL row) and `<>` true, and orders against the neighbouring
-double (`rating < 9007199254740993` emits `"rating" <= %s::double precision` with `9007199254740992.0`).
-±infinity and NaN exist only as a `$param` (`float("inf")`), never as a Cypher literal; ±infinity against an
-`int` property is above / below every integer (`< +inf` is true on every non-null row). A `decimal.Decimal`
-property takes an `int` or a `Decimal` value only: a `float` is a type mismatch (`m.balance = 5.0` is false on
-every non-null row, NULL on a NULL row; a `$param` raises `ParameterError`). Two *properties* of different
-numeric types compare in PostgreSQL's common type (see design.md). Values never enter Cypher text: use `$param`.
+with a property, never for two properties that mix `float` with `int` or `Decimal`: a `float` value compared with
+an `int` property matches by value (`score = 5.0` matches 5, `<> 5.0` excludes it) exactly, and an `int` value
+compared with a `float` property is exact too (`9007199254740993` never matches the double
+`9007199254740992.0`); an
+integer no double can equal makes `=` false on every non-null row (NULL on a NULL row) and `<>` true, and orders
+against the neighbouring double (`rating < 9007199254740993` emits `"rating" <= %s::double precision` with
+`9007199254740992.0`). ±infinity and NaN exist only as a `$param` (`float("inf")`), never as a Cypher literal;
+±infinity against an `int` property is above / below every integer (`< +inf` is true on every non-null row). A
+`decimal.Decimal` property takes an `int` or a `Decimal` value only: a `float` is a type mismatch
+(`m.balance = 5.0` is false on every non-null row, NULL on a NULL row; a `$param` raises `ParameterError`).
+Same-type numeric pairs (`int`/`int`, `float`/`float`, `Decimal`/`Decimal`) and `int` versus `Decimal`
+compare exactly in PostgreSQL; a `float` property never compares with an `int` or `Decimal` property in
+0.1.0 (see [Mixing property types](#mixing-property-types)). Values never enter Cypher text: use `$param`.
+
+### Mixing property types
+A `float` property never compares with an `int` or `Decimal` property in 0.1.0 (PostgreSQL rounds the pair
+through `double precision`; no exact cast exists) — compare each property with a value, or declare one type.
+The error names the Cypher properties, even when their columns are renamed, and both workarounds compile:
+```python
+from decimal import Decimal
+
+from cypher2sql import Column, Node, Schema, UnsupportedCypherError
+
+product = Node(
+    "Product",
+    table="product",
+    key="sku",
+    properties={"price": Column("price_cents", int), "weight": Column("weight_grams", float)},
+)
+mixed_types = Schema(nodes=[product])
+
+try:
+    mixed_types.to_sql("MATCH (p:Product) WHERE p.price = p.weight RETURN p")
+except UnsupportedCypherError as error:
+    print(error)
+
+# Compare each property with a value instead.
+by_value = mixed_types.to_sql("MATCH (p:Product) WHERE p.price = 900 AND p.weight = 0.9 RETURN p")
+print(by_value.params)
+
+# Or declare both properties with one type.
+one_type = Schema(
+    nodes=[
+        Node(
+            "Product",
+            table="product",
+            key="sku",
+            properties={
+                "price": Column("price_cents", Decimal),
+                "weight": Column("weight_grams", Decimal),
+            },
+        )
+    ]
+)
+print(one_type.to_sql("MATCH (p:Product) WHERE p.price = p.weight RETURN p").columns)
+```
+```text output
+cannot compare float property weight with int property price exactly (line 1, column 25)
+  MATCH (p:Product) WHERE p.price = p.weight RETURN p
+                          ^^^^^^^^^^^^^^^^^^
+hint: PostgreSQL compares the pair through double precision, which rounds values that need more than 53 bits; compare each property with a value, or declare both properties with one type
+(900, 0.9)
+('sku',)
+```
 
 ## t-string queries
 On Python ≥ 3.14 a query may be a t-string: stdlib `string.templatelib.Template`, or any object with `.strings`/`.interpolations`
