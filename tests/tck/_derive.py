@@ -446,7 +446,7 @@ def _column_type(values: Sequence[GraphValue], owner: str) -> PropertyType:
             f"{owner} holds both {listed} values; a static column has one type",
         )
     (kind,) = kinds
-    return cast(PropertyType, kind)
+    return cast(PropertyType, kind)  # every GraphValue type is a PropertyType
 
 
 def _typed_columns(columns: Sequence[ColumnSpec]) -> list[tuple[str, str]]:
@@ -496,10 +496,8 @@ def _insert(
     placeholder = "(" + ", ".join("%s" for _ in columns) + ")"
     values = ", ".join(placeholder for _ in rows)
     params = tuple(value for row in rows for value in row)
-    sql = (
-        # Schema-derived, quoted identifiers and placeholders only; every value is a parameter.
-        f"INSERT INTO {quote_ident(table)} ({names}) VALUES {values}"  # noqa: S608
-    )
+    # Values travel as parameters; the table and columns are quoted schema-derived names.
+    sql = f"INSERT INTO {quote_ident(table)} ({names}) VALUES {values}"  # noqa: S608
     return Statement(sql, params)
 
 

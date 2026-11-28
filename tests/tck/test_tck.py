@@ -15,7 +15,8 @@ scenario is ever skipped or xfailed.
 
 A compile-time error scenario passes only when the raised class *and* the TCK's detail code both
 match the documented tables below: matching the class alone is weaker than what the TCK asserts
-and does not count.
+and does not count. Both `in` and `planned` error scenarios must therefore name a mapped type and
+detail; one expecting an unmapped detail can never pass and stays out of scope.
 
 The pure derivation and comparison rules also have unit tests here: they need no PostgreSQL.
 """
@@ -34,7 +35,6 @@ from cypher2sql import (
     Cypher2SQLError,
     CypherSemanticError,
     CypherSyntaxError,
-    ParameterError,
     QueryError,
 )
 
@@ -151,10 +151,6 @@ _ERROR_CLASSES: dict[str, tuple[type[Cypher2SQLError], ...]] = {
     # The TCK's SyntaxError is every compile-time error that is not a type error; our finer split
     # reports those as CypherSyntaxError (unparseable text) or CypherSemanticError (names).
     "SyntaxError": (CypherSyntaxError, CypherSemanticError),
-    # openCypher's static type checks happen while binding, where CypherSemanticError comes from.
-    "TypeError": (CypherSemanticError,),
-    # A `$param` the query uses and `to_sql` did not receive is our `ParameterError`.
-    "ParameterMissing": (ParameterError,),
 }
 
 #: The TCK's ``Detail`` → a predicate on ``QueryError.reason``. A detail we cannot reproduce is
@@ -163,9 +159,6 @@ _ERROR_DETAILS: dict[str, re.Pattern[str]] = {
     # `_bind` rejects a name that no MATCH binds and no parameter supplies with
     # "unknown variable <name>", which is the UndefinedVariable assertion itself.
     "UndefinedVariable": re.compile(r"^unknown variable \S"),
-    # `_bind` raises `ParameterError("missing parameter $name")` for a `$param` `to_sql` did
-    # not receive, which is exactly the MissingParameter assertion.
-    "MissingParameter": re.compile(r"^missing parameter \$"),
 }
 
 
@@ -758,24 +751,25 @@ def test_expected_error_needs_the_mapped_class_and_the_detail_predicate() -> Non
     assert not _matches_expected_error(CypherSyntaxError("expected a value"), undefined)
     assert not _matches_expected_error(CypherSemanticError("expected a value"), undefined)
 
-    # The class alone must not pass: `MissingParameter` needs its reason predicate.
-    missing = CompileErrorExpectation(kind="ParameterMissing", detail="MissingParameter")
-    assert _matches_expected_error(ParameterError("missing parameter $p1"), missing)
-    assert not _matches_expected_error(ParameterError("parameter $p1 has the wrong type"), missing)
+    # The class alone must not pass: an unmapped detail never matches, whatever the reason.
+    unmapped = CompileErrorExpectation(kind="SyntaxError", detail="VariableTypeConflict")
+    assert not _matches_expected_error(CypherSemanticError("unknown variable foo"), unmapped)
 
 
-def test_every_in_scope_error_expectation_is_verifiable() -> None:
+def test_every_running_error_expectation_is_verifiable() -> None:
     unverifiable: list[str] = []
     for case in _CASES:
-        if case.category is not Category.IN:
-            continue
         expectation = _compile_error_expectation(case.scenario)
         if expectation is None:
             continue
         if expectation.kind not in _ERROR_CLASSES:
-            unverifiable.append(f"{case.key}: no class for {expectation.kind}")
+            unverifiable.append(
+                f"{case.key} ({case.category.value}): no class for {expectation.kind}"
+            )
         elif expectation.detail not in _ERROR_DETAILS:
-            unverifiable.append(f"{case.key}: no predicate for {expectation.detail}")
+            unverifiable.append(
+                f"{case.key} ({case.category.value}): no predicate for {expectation.detail}"
+            )
 
     assert unverifiable == []
 

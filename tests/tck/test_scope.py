@@ -376,6 +376,33 @@ def test_update_keeps_classifications_drops_stale_and_fixes_floor() -> None:
     assert updated.in_scope_floor == 1
 
 
+def test_update_refuses_to_lower_the_stored_floor() -> None:
+    demoted = parse_manifest(
+        '[ratchet]\nin_scope_floor = 2\n["demo/F.feature"]\n'
+        '"[1] Kept" = "in"\n"[2] Demoted" = "planned"\n'
+    )
+    demoted_features = _inventory({"demo/F.feature": ("[1] Kept", "[2] Demoted")})
+
+    with pytest.raises(ScopeError, match="in_scope_floor would drop from 2 to 1") as raised:
+        update_manifest(demoted, demoted_features)
+
+    assert str(raised.value).startswith("tests/tck/scope.toml: [ratchet] ")
+    assert "lowering it needs review, so edit in_scope_floor by hand" in str(raised.value)
+
+    # A hand-lowered floor must not let a demotion through either: the baseline is the larger
+    # of the stored floor and the existing manifest's `in` count.
+    hand_lowered = parse_manifest(
+        '[ratchet]\nin_scope_floor = 1\n["demo/F.feature"]\n'
+        '"[1] Kept" = "in"\n"[2] Dropped" = "in"\n'
+    )
+    shrunk_features = _inventory({"demo/F.feature": ("[1] Kept",)})
+
+    with pytest.raises(ScopeError, match="in_scope_floor would drop from 2 to 1") as raised:
+        update_manifest(hand_lowered, shrunk_features)
+
+    assert "lowering it needs review" in str(raised.value)
+
+
 # --- Classifier rule ladder ---------------------------------------------------------------
 
 
@@ -392,6 +419,8 @@ def _executing(cypher: str) -> str:
         (_executing("MATCH (n) RETURN count(n)"), Category.AGGREGATION),
         (_executing("MATCH (n:A:B) RETURN n"), Category.SCHEMALESS_ONLY),
         (_executing("UNWIND [1] AS x RETURN x"), Category.UNSUPPORTED_CLAUSE),
+        (_executing("MATCH p = (a)-->(b) RETURN p"), Category.UNSUPPORTED_CLAUSE),
+        (_executing("OPTIONAL MATCH p = (a)-->(b) RETURN p"), Category.UNSUPPORTED_CLAUSE),
         (_executing("CREATE (n) RETURN n"), Category.WRITE_QUERY),
         (
             _executing("MATCH (n) WHERE date(n.x) = 1 RETURN n"),
@@ -403,7 +432,19 @@ def _executing(cypher: str) -> str:
         ),
         ("    Given a graph with three nodes\n", Category.SETUP_UNSUPPORTED),
         (
+            "    Given the binary-tree-1 graph\n" + _executing("MATCH (n) RETURN n"),
+            Category.SETUP_UNSUPPORTED,
+        ),
+        (
             _executing("MATCH (n) WHERE n.name = 'CREATE' RETURN n // DELETE n"),
+            Category.PLANNED,
+        ),
+        (
+            _executing("MATCH (n) WHERE n.name = 'MATCH p = (' RETURN n"),
+            Category.PLANNED,
+        ),
+        (
+            _executing("MATCH (n) WHERE n.x = (1) RETURN n"),
             Category.PLANNED,
         ),
     ],

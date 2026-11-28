@@ -99,7 +99,7 @@ only by predicates are `CROSS JOIN`ed.
 - **Aliases** come from positions, never query text: `n<i>` = i-th node, `r<i>` = i-th edge needing its own
   alias; an edge stored in an end's own table reuses that end's alias, unless it is undirected between two
   different nodes and in a uniqueness check: either end's row may be the edge, so it gets its own `r<i>`.
-  `_emit.quote_ident` always quotes table/column names (`"` doubled), even `customer`; only `[nr][0-9]+` is bare.
+  `_schema.quote_ident` always quotes table/column names (`"` doubled), even `customer`; only `[nr][0-9]+` is bare.
 - **Values** are `%s::<pg_type>` placeholders appended while writing (textual order, `len(params) ==
   sql.count("%s")`). Cast = the compared property's pg_type, else api.md's Python-type table (lists:
   `%s::<type>[]`); unfit values raise `ParameterError` first, with the hint "pass an int in int64 range or a
@@ -181,8 +181,9 @@ The TCK assumes a schemaless graph and full projections; we return keys over a s
 a developer would declare and compares node identities.
 
 1. **Read** features with a purpose-built Gherkin reader; key = `features/` path + title (` #<row>` for outlines).
-2. **Build the graph** from setup `having executed:` `CREATE` (and named graphs) into nodes `(id, labels, props)` and
-   relationships `(id, type, src, dst, props)` via the parser's `Create` AST; anything else → `setup-unsupported`.
+2. **Build the graph** from setup `having executed:` plain `CREATE` into nodes `(id, labels, props)` and
+   relationships `(id, type, src, dst, props)` via the parser's `Create` AST; anything else (named graphs,
+   `MERGE`, parameters, a computed value) → `setup-unsupported`.
 3. **Derive the schema:** one node type per label (table = label, key `id`), `_Unlabeled` for label-less nodes; columns =
    property keys on the label or in the query, typed from values (none → `text`); one join-table edge (`id`, `src`, `dst` +
    properties, `key="id"`) per (type, source, target label); query-only names get empty tables; multi-label nodes or
@@ -211,22 +212,43 @@ in_scope_floor = 12   # must equal the number of "in" entries; lowering it needs
 | Category | Meaning | Ever in scope? |
 |---|---|---|
 | `in` | runs in `make check` and `make tck`, must pass | — |
-| `planned` | needs a feature promised for 0.1.0; runs, and **fails if it passes** (promote it); reported on its own line, never as out-of-scope | yes; none left at release |
+| `planned` | needs a feature promised for 0.1.0 and expects rows; runs, and **fails if it passes** (promote it); reported on its own line, never as out-of-scope | yes; none left at release |
 | `write-query` | the query mutates (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`) | no |
 | `projection` | returns anything but one node variable (properties, relationships, paths, several columns) | no |
 | `aggregation` | depends on aggregates (`count`, `collect`, …) | not in 0.1.0 |
 | `ordering-paging` | depends on `ORDER BY`, `SKIP`, `LIMIT` | no (keys are a set) |
-| `unsupported-clause` | `UNWIND`, `UNION`, `CALL`, `FOREACH`, procedures, named paths (`MATCH p = …`) | not in 0.1.0 |
+| `unsupported-clause` | `UNWIND`, `UNION`, `CALL`, `FOREACH`, procedures, a named path (`MATCH p = …`), a second `MATCH`, `WITH`, or a variable-length relationship; a query that returns something other than one node variable is `projection` even when it also has one of those, e.g. `MATCH (a)-[r*1..1]->(b) RETURN r` (13 rows) | not in 0.1.0 |
 | `unsupported-expression` | functions/operators outside our expression language (temporal, maps, `CASE`, comprehensions, type conversion), pattern predicates | not in 0.1.0 |
 | `schemaless-only` | the graph or query has no static-schema equivalent (multi-label nodes, mixed property types, ambiguous or untyped unlabeled matches, runtime `labels()`/`type()`) | no |
 | `runtime-error` | expects an error raised at run time | no |
 | `setup-unsupported` | setup is not plain `CREATE` | no |
+
+The classifier is a first-match ladder over one scenario, in this order: `runtime-error`,
+`setup-unsupported`, `write-query`, `unsupported-clause` (a clause keyword or a named path),
+`schemaless-only`, `aggregation`, `ordering-paging`, `projection`, `unsupported-expression`,
+`planned`. It reads the query with comments and string literals blanked, so `RETURN 'CREATE'`
+is not a write query. Its `unsupported-clause` rule sees the clause keywords listed above and a
+named path written directly after `MATCH`/`OPTIONAL MATCH` (`MATCH p = …`); a row whose query
+needs a second `MATCH` or `WITH`, or whose single returned identifier is not a node, is refined
+by hand in `scope.toml`, and the generator keeps a hand classification. The generator only ever
+emits `planned` and the never-categories; a human sets `in`.
+
+The 0.1.0 scope correction moved `planned` from 220 to 78 rows: 116 to `unsupported-clause`
+(named paths, and error scenarios whose detail the runner cannot verify), 17 to `projection`
+(a relationship or a computed value) and 9 to `unsupported-expression` (pattern predicates and
+expressions). Separately, dropping the named-graph setup moved 17 `projection` and 2
+`schemaless-only` rows to `setup-unsupported`. `in` stayed at 12 and `in_scope_floor` stayed at 12.
 
 **Ratchet:** `tests/tck/test_scope.py` fails on a missing scenario, stale key, unknown category, or
 `in_scope_floor` ≠ the `in` count, so a coverage decrease is a visible, reviewed diff; `make tck`
 prints `in-scope passing: N / N, out-of-scope: M (by category)` on its first line, then
 `planned: P (must not pass)` and one `category: count` line per category other than `planned`,
 which runs and so is not out of scope.
+
+A scenario that expects a compile-time error is `in` or `planned` only when both its `Type` and its
+`Detail` are in the two tables below (`test_every_running_error_expectation_is_verifiable` covers
+both categories). Anything else can never pass and is out of scope, in the category of what its
+query needs before the error check is even reached — never `planned`.
 
 ### Compile-error expectations
 
@@ -241,27 +263,37 @@ there would be lost on the next `tck_scope.py` run.
 | TCK `Type` | the class we raise | why it is the counterpart |
 |---|---|---|
 | `SyntaxError` | `CypherSyntaxError` or `CypherSemanticError` | the TCK's `SyntaxError` is every compile-time error that is not a type error; our finer split calls unparseable text a syntax error and unknown names a semantic one |
-| `TypeError` | `CypherSemanticError` | openCypher's static type checks are binding-time checks here |
-| `ParameterMissing` | `ParameterError` | a `$param` the query uses and `to_sql` did not receive |
 
 | TCK `Detail` | predicate on `reason` | why it is the counterpart |
 |---|---|---|
 | `UndefinedVariable` | starts with `unknown variable` | the binder's undefined-name rejection *is* that assertion |
-| `MissingParameter` | starts with `missing parameter $` | the binder's missing-`$param` rejection *is* that assertion; its only scenario needs procedure setup, so it stays `setup-unsupported` |
 
-The details we do not reproduce, and where their scenarios now live:
+Only what a running scenario asserts is mapped. `MissingParameter` (the binder's `missing
+parameter $name`) and the `TypeError` scenarios are kept out of scope by a procedure setup, a
+projection, or an error raised at run time, so their mappings would be unreachable; a type or
+detail we do map is one the runner can actually reach.
+
+A detail we do not reproduce keeps its scenarios out of `planned` as well as out of `in`: they could never
+pass, so the manifest records the category of the construct their query needs first. The `UndefinedVariable`
+predicate only covers a bare name; on a pattern predicate the compiler rejects the expression itself, so
+those scenarios are `unsupported-expression` even though the detail code is mapped.
+
+The details we do not reproduce, and where their scenarios live:
 
 | detail codes | category | why we cannot verify them |
 |---|---|---|
-| `VariableTypeConflict`, `VariableAlreadyBound` on a named path (`MATCH p = …`) | `unsupported-clause` | named paths are not parsed, so the assertion is never reached |
+| `VariableTypeConflict` when the query uses a named path, a second `MATCH`, `WITH` or a variable-length relationship; `VariableAlreadyBound` on a named path (including one written in a second `MATCH` or after `WITH`) | `unsupported-clause` | the clause construct is not compiled, so the type or reuse check is never reached: the compiler raises `UnsupportedCypherError` (second `MATCH`, `WITH`, variable-length) or `CypherSyntaxError` "expected '(', found 'p'" (the named path does not parse) |
+| Same-pattern reuse of one name as a node and a relationship (`MATCH ()-[r]-(r)`), `VariableTypeConflict` | `schemaless-only`; `unsupported-clause` when the pattern is variable-length | the unlabeled endpoints stop the binder at the derived schema (`CypherSemanticError` "no relationship connects :_Unlabeled and :_Unlabeled", or "cannot tell which node type …" when the graph has several labels); `MATCH ()-[r*]-(r)` raises `UnsupportedCypherError` first |
 | `InvalidArgumentType` on a property of a named path (`MATCH r = … WHERE r.name = …`) | `unsupported-clause` | named paths and path-typed values are not supported, so it is rejected while parsing `MATCH r = …` |
 | `VariableTypeConflict` on an untyped relationship between unlabeled nodes (directed ones included) | `schemaless-only` | the derived schema has no such edge; the binder rejects before the variable-reuse check |
 | `InvalidParameterUse` on a pattern predicate; `InvalidArgumentType`/`UndefinedVariable` on a pattern predicate or a bare-identifier operand | `unsupported-expression` | pattern predicates and bare-identifier operands are outside our expression language |
-| `InvalidArgumentType` on `RETURN NOT <literal>` | `projection` | the query projects a value, not the key of one node type |
-| every other code (`InvalidAggregation`, `UnexpectedSyntax`, `IntegerOverflow`, …) | its feature's category | the feature (aggregation, writes, ordering, …) is out of scope on its own |
+| `UnexpectedSyntax` on a pattern expression in a `WITH` projection | `unsupported-expression` | pattern expressions are outside our expression language |
+| `InvalidArgumentType` on `RETURN NOT <literal>`; `RelationshipUniquenessViolation` when the query projects a relationship; `ColumnNameConflict` when it projects a computed value | `projection` | the query projects something other than one node variable |
+| every other code (`InvalidAggregation`, `IntegerOverflow`, …) | its feature's category | the feature (aggregation, writes, ordering, …) is out of scope on its own |
 
-A `planned` scenario needing an unimplemented feature raises `UnsupportedCypherError`, which is not
-`CypherSyntaxError`, so it can never be mistaken for the expected error and promoted early.
+A scenario whose query needs an unimplemented construct fails loudly (`UnsupportedCypherError` for
+a second `MATCH`, `WITH` or a variable-length relationship, `CypherSyntaxError` for a named path),
+so it can never be mistaken for the expected error and promoted early.
 
 ## Decisions
 

@@ -10,9 +10,10 @@ never-categories. Classification is a deterministic rule ladder over one scenari
 matching rule wins, in this order:
 
 1. ``runtime-error`` — an expectation of an error raised at run time;
-2. ``setup-unsupported`` — setup steps beyond an empty/any/named graph, ``CREATE``, parameters;
+2. ``setup-unsupported`` — setup steps beyond an empty/any graph, plain ``CREATE``, parameters;
 3. ``write-query`` — the query creates, merges, sets, deletes or removes;
-4. ``unsupported-clause`` — ``UNWIND``, ``UNION``, ``CALL``, ``FOREACH``, ...
+4. ``unsupported-clause`` — ``UNWIND``, ``UNION``, ``CALL``, ``FOREACH``, ..., or a named path
+   (``MATCH <name> = <pattern>``, ``OPTIONAL MATCH <name> = <pattern>``)
 5. ``schemaless-only`` — multi-label/union-typed patterns or run-time ``labels()``/``type()``;
 6. ``aggregation`` — an aggregate function;
 7. ``ordering-paging`` — ``ORDER BY``, ``SKIP`` or ``LIMIT``;
@@ -21,7 +22,9 @@ matching rule wins, in this order:
 10. ``planned`` — otherwise: promised for 0.1.0 once its feature lands.
 
 Keyword checks run on query text with comments and string literals blanked out, so
-``RETURN 'CREATE'`` is not a write query.
+``RETURN 'CREATE'`` is not a write query. The ladder only reads that text: clause keywords and a
+named path written directly after ``MATCH``/``OPTIONAL MATCH``. A row whose query needs a second
+``MATCH`` or ``WITH`` is refined by hand in the manifest, which the generator keeps.
 
 Every diagnostic names the manifest file (``source=``, ``tests/tck/scope.toml`` by default) and,
 where the user can fix it, the command that does: ``uv run --no-project tools/tck_scope.py``.
@@ -136,19 +139,26 @@ _HEADER = (
     "# needs review. Categories are documented in docs/design.md#tck.\n"
     "#\n"
     "# Classification is the first matching rule of a 10-step ladder (documented in\n"
-    "# tests/tck/_scope.py): runtime-error, setup-unsupported, write-query, unsupported-clause,\n"
-    "# schemaless-only, aggregation, ordering-paging, projection, unsupported-expression,\n"
-    "# planned.\n"
+    "# tests/tck/_scope.py): runtime-error, setup-unsupported, write-query, unsupported-clause\n"
+    "# (a clause keyword, or a named path such as `MATCH p = ...`), schemaless-only,\n"
+    "# aggregation, ordering-paging, projection, unsupported-expression, planned.\n"
     "#\n"
     "# Only this header and the generated entries are maintained: comments written anywhere\n"
     "# else in this file are not preserved by the next run."
 )
 
 _RUNTIME_ERROR = re.compile(r"\braised at (?:runtime|any time)\b")
-_BINARY_TREE = re.compile(r"the binary-tree-\d+ graph")
 _WRITE = re.compile(r"(?<![\w.])(?:CREATE|MERGE|DELETE|REMOVE|DETACH|SET)\b", re.IGNORECASE)
 _CLAUSE = re.compile(
     r"(?<![\w.])(?:UNWIND|UNION|CALL|FOREACH|LOAD\s+CSV|USING\s+PERIODIC|PROFILE|EXPLAIN)\b",
+    re.IGNORECASE,
+)
+# A named path binds a name to a whole pattern, which 0.1.0 does not parse: `MATCH p = (a)`.
+# The loose form (`= (` anywhere) also matches parenthesised comparisons (`WHERE a = (1)`), so
+# only the definition directly after `MATCH` is recognised; the other spellings are classified
+# by hand in the manifest.
+_NAMED_PATH = re.compile(
+    r"(?<![\w.])(?:OPTIONAL\s{1,64})?MATCH\s{1,64}[A-Za-z_]\w*\s{0,64}=",
     re.IGNORECASE,
 )
 _MULTI_LABEL = re.compile(
@@ -250,7 +260,7 @@ def classify(scenario: Scenario) -> Category:
     query = _strip_query(_query_text(scenario))
     if _WRITE.search(query):
         return Category.WRITE_QUERY
-    if _CLAUSE.search(query):
+    if _CLAUSE.search(query) or _NAMED_PATH.search(query):
         return Category.UNSUPPORTED_CLAUSE
     if _SCHEMALESS.search(query):
         return Category.SCHEMALESS_ONLY
@@ -266,7 +276,11 @@ def classify(scenario: Scenario) -> Category:
 
 
 def update_manifest(existing: Manifest | None, features: Mapping[str, Feature]) -> Manifest:
-    """Add missing scenarios, keep known classifications, drop stale keys, fix the floor."""
+    """Add missing scenarios, keep known classifications, drop stale keys, raise the floor only.
+
+    Lowering ``in_scope_floor`` needs review, so a manifest whose ``in`` count has dropped is
+    refused instead of written: the floor is a hand edit, never a silent generator effect.
+    """
     previous: Mapping[str, Mapping[str, Category]] = (
         existing.scenarios if existing is not None else {}
     )
@@ -276,7 +290,18 @@ def update_manifest(existing: Manifest | None, features: Mapping[str, Feature]) 
         for scenario in features[path].scenarios:
             titles[scenario.title] = previous.get(path, {}).get(scenario.title, classify(scenario))
         scenarios[path] = titles
-    return _with_floor(Manifest(scenarios=scenarios, in_scope_floor=0))
+    updated = _with_floor(Manifest(scenarios=scenarios, in_scope_floor=0))
+    if existing is not None:
+        # A hand-lowered floor must not hide a demotion either: the ratchet is at least the
+        # stored floor *and* the `in` entries the existing manifest already had.
+        baseline = max(existing.in_scope_floor, existing.in_scope)
+        if updated.in_scope_floor < baseline:
+            raise ScopeError(
+                f"{SCOPE_LABEL}: [ratchet] in_scope_floor would drop from {baseline} to "
+                f"{updated.in_scope_floor}; lowering it needs review, so edit in_scope_floor "
+                "by hand"
+            )
+    return updated
 
 
 def diff_manifest(existing: Manifest | None, updated: Manifest) -> tuple[Change, ...]:
@@ -427,8 +452,6 @@ def _setup_unsupported(scenario: Scenario) -> bool:
         text = step.text.strip().lower()
         if text in {"an empty graph", "any graph", "parameters are:"}:
             continue
-        if _BINARY_TREE.fullmatch(text):
-            continue
         if text == "having executed:" and (step.doc_string or "").lstrip().upper().startswith(
             "CREATE"
         ):
@@ -451,7 +474,8 @@ def _calls_a_function(query: str) -> bool:
 
 def _strip_query(text: str) -> str:
     """Blank out string literals and comments, so keywords inside them do not count."""
-    # Deliberately tiny: replace with src/cypher2sql's lexer tokenizer when it lands.
+    # A purpose-built scanner, not the compiler's lexer: a query the lexer rejects must still
+    # classify instead of raising here, and only the blanks matter to the rules below.
     out: list[str] = []
     index = 0
     while index < len(text):

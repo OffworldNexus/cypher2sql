@@ -2,7 +2,7 @@
 
 Every scenario runs inside a transaction of a single session database. DDL is transactional in
 PostgreSQL, so the tables a scenario creates vanish when its transaction rolls back: the next
-scenario starts on an empty database without paying for a fresh one. That is what keeps 220
+scenario starts on an empty database without paying for a fresh one. That is what keeps 78
 planned promotion checks plus the in-scope suite in the seconds range.
 
 The report is printed once by :func:`pytest_terminal_summary`, and only when TCK scenarios ran.
