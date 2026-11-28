@@ -58,13 +58,13 @@ projections, while we compile against a static relational schema and return prim
 - The in-scope pass count is a ratchet: it may only go up. Moving a scenario out of scope needs a
   reason a reviewer accepts.
 
-## Milestones
+## Releases
 
-| Milestone | Outcome |
-|---|---|
-| **0.1.0 — The tutorial works** | Tutorial + API designed first; schema protocol + reference impl; MATCH patterns (labels, directions, multi-hop, property maps), WHERE (comparisons, boolean logic, null semantics, params), RETURN of one node; real-PG tests; TCK adapter + scope manifest. |
-| **0.2.0 — Real-world Cypher** | Multiple MATCH, OPTIONAL MATCH, WITH chaining, variable-length paths (recursive CTEs, bounded), pattern predicates / EXISTS subqueries, IN / lists / string predicates. TCK in-scope count grows. |
-| **0.3.0 — Ship it** | PyPI release workflow, published docs site, explicit resource limits, error-message polish, performance notes (indexes the generated SQL wants). |
+There is one release target at a time, and it must be genuinely usable: no demo or "foundation"
+releases. **0.1.0** is the working library: schema protocol, `MATCH`/`WHERE`/`RETURN`,
+`OPTIONAL MATCH`, `WITH`, bounded variable-length paths, `EXISTS`, lists and string predicates,
+TCK adapter with every scenario accounted for, hardening and limits, and PyPI packaging.
+Anything after that is driven by real usage and human-filed issues.
 
 ## Out of scope (for now)
 
