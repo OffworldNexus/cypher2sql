@@ -13,7 +13,6 @@ Everything public is importable from `cypher2sql`; anything else is private and 
 | `Cypher2SQLError` and subclasses | exceptions | See [Errors](#errors) |
 
 The examples below share this schema:
-<!-- pending: #11 -->
 ```python
 from cypher2sql import Edge, Node, Schema
 
@@ -157,7 +156,7 @@ longer path is a `LimitExceededError`). Before 0.1.0: variable-length/recursive 
 ## Errors
 ```text
 Cypher2SQLError                 base of everything raised on purpose
-├── SchemaError                 Schema(...) rejected a declaration
+├── SchemaError                 Schema(...) or a declaration (Node/Edge/Column/Limits) was rejected
 └── QueryError                  to_sql(...) rejected a query; .reason .line .column .span .hint
     ├── CypherSyntaxError       the text is not valid Cypher
     ├── CypherSemanticError     unknown label, type, property or variable; ambiguity; misuse
@@ -185,9 +184,8 @@ hint: pass it in params: to_sql(cypher, {"country": ...})
 `SchemaError` messages start with the declaration (`Schema`, `Node Customer`, `Edge PLACED (Customer -> Order)`, `Column price` or `Limits`).
 `Node`, `Edge`, `Column` raise it for: an edge naming neither side, both without `table`, or one plus `table`; column counts
 differing from the referenced key; an empty key, label or type; an unsupported property type; a table/column name that is empty,
-over 63 UTF-8 bytes, or has NUL or `%`. `Schema` re-checks it all and adds duplicate labels, a duplicate edge `type` between the
-same node types, an endpoint not in `nodes`, a non-positive limit, `open_path_length > max_path_length`.
-<!-- pending: #11 -->
+over 63 UTF-8 bytes, has NUL or `%`, or is not valid UTF-8 text (a surrogate). `Schema` re-checks it all and adds duplicate labels,
+a duplicate edge `type` between the same node types, an endpoint not in `nodes`, a non-positive limit, `open_path_length > max_path_length`.
 ```python
 from cypher2sql import SchemaError
 try:

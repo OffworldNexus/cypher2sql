@@ -24,7 +24,6 @@ def keys(q): return sorted(conn.execute(q.sql, q.params).fetchall())
 ## 2. Describe your schema once
 A `Node` maps a table to a label and names its primary key (a tuple when composite); `properties` maps property names to column types (`Column` renames). A key column is a property only if listed, like `sku` below.
 An `Edge` names the columns pointing at each end's key: a foreign key names one side (`source_columns="customer_id"` lives in the target's table, whose own side is its key); a join table names both sides and its `table`.
-<!-- pending: #11 -->
 ```python
 from cypher2sql import Column, Edge, Node, Schema
 customer = Node("Customer", table="customer", key="id", properties={"name": str, "country": str})
