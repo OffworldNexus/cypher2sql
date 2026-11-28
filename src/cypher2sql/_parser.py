@@ -17,6 +17,7 @@ from ._ast import (
     Cmp,
     Comparison,
     Create,
+    Direction,
     Expr,
     HasLabel,
     IsNull,
@@ -31,6 +32,7 @@ from ._ast import (
     Prop,
     PropEntry,
     Query,
+    RelPat,
     Return,
     Var,
     Where,
@@ -273,11 +275,62 @@ class _Parser:
         return paths
 
     def _path(self) -> Path:
-        node = self._node_pattern()
-        relationship = self._peek()
-        if relationship.kind in (TokenKind.MINUS, TokenKind.LT):
-            raise self._unsupported(relationship, "a relationship pattern")
-        return Path((node,), node.span)
+        elements: list[NodePat | RelPat] = [self._node_pattern()]
+        while self._peek().kind in (TokenKind.MINUS, TokenKind.LT):
+            elements.append(self._relationship())
+            elements.append(self._node_pattern())
+        return Path(tuple(elements), (elements[0].span[0], elements[-1].span[1]))
+
+    def _relationship(self) -> RelPat:
+        """`--`, `-->`, `<--`, `-[...]-`, `-[...]->` or `<-[...]-`."""
+        opening = self._peek()
+        left = opening.kind is TokenKind.LT
+        if left:
+            self._advance()
+            self._expect(TokenKind.MINUS)
+        else:
+            self._expect(TokenKind.MINUS)
+        var: Name | None = None
+        types: tuple[Name, ...] = ()
+        props: tuple[PropEntry, ...] = ()
+        length: tuple[int | None, int | None] | None = None
+        if self._peek().kind is TokenKind.LBRACKET:
+            self._advance()
+            if self._peek().kind in (TokenKind.IDENT, TokenKind.KEYWORD):
+                var = self._name("a relationship variable")
+            if self._peek().kind is TokenKind.COLON:
+                self._advance()
+                types = (self._name("a relationship type"),)
+                if self._peek().kind is TokenKind.PIPE:
+                    raise self._unsupported(self._peek(), "a relationship with several types")
+            if self._peek().kind is TokenKind.STAR:
+                raise self._unsupported(self._peek(), "a variable-length relationship")
+            if self._peek().kind is TokenKind.LBRACE:
+                props = self._property_map()
+            self._expect(TokenKind.RBRACKET)
+            self._expect(TokenKind.MINUS)
+        else:
+            self._expect(TokenKind.MINUS)
+        right = False
+        if self._peek().kind is TokenKind.GT:
+            self._advance()
+            right = True
+        if left and right:
+            raise self._syntax(
+                "a relationship cannot point both ways", (opening.span[0], opening.span[1])
+            )
+        if left:
+            direction = Direction.IN
+        elif right:
+            direction = Direction.OUT
+        else:
+            direction = Direction.BOTH
+        return RelPat(
+            var, types, direction, props, length, (opening.span[0], self._previous().span[1])
+        )
+
+    def _previous(self) -> Token:
+        return self._tokens[self._index - 1]
 
     def _node_pattern(self) -> NodePat:
         opening = self._expect(TokenKind.LPAREN)

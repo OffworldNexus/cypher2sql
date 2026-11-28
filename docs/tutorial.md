@@ -67,7 +67,6 @@ WHERE n1."stars" = %s::bigint
 ## 4. Let the schema find the path
 The schema has no Customer–Product edge, so the compiler searched the declared edges and found the shortest path through `Order`.
 An untyped, undirected `--` first tries any declared edge joining the two (either direction) — a deliberate extension of Cypher's single-relationship `--`; only when none joins them does it infer the shortest declared path up to `max_path_length`. No relationship at all gives a `CypherSemanticError` naming the foreign keys that would relate them; a shortest path beyond the limit gives a `LimitExceededError` naming it. Only the keys of `p` come back.
-<!-- pending: #13 -->
 ```python
 via = shop.to_sql("MATCH (c:Customer {country: 'FR'})--(p:Product {sku: 'MUG'}) RETURN p")
 print(via.sql)
@@ -89,7 +88,6 @@ WHERE n3."sku" = %s::text
 ```
 ## 5. Follow foreign keys
 Who bought a mug? `$sku` comes from the dict you pass, and unnamed nodes like `(:Order)` are fine; the rest of the pattern sits in one `EXISTS`, so each customer appears at most once.
-<!-- pending: #13 -->
 ```python
 buyers = shop.to_sql("MATCH (c:Customer)-[:PLACED]->(:Order)-[:CONTAINS]->(:Product {sku: $sku}) "
                      "RETURN c", {"sku": "MUG"})
@@ -164,7 +162,6 @@ rows = conn.execute(t"WITH b AS ({buyers.to_template():q}) SELECT name FROM cust
 print(rows)
 ```
 That prints `[('Ada',)]`. The portable form works on every version: splice `buyers.sql` whole as one CTE, then pass `buyers.params` in place.
-<!-- pending: #13 -->
 ```python
 sql = f"WITH b AS ({buyers.sql}) SELECT name FROM customer JOIN b USING (id) WHERE name <> %s"
 print(conn.execute(sql, (*buyers.params, "Grace")).fetchall())

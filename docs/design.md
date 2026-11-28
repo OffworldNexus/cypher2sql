@@ -49,13 +49,16 @@ Stages are pure functions over frozen, slotted dataclasses dispatched with `matc
 - **Type inference:** declared candidates are constrained by direction to a fixpoint (≤ pattern size
   rounds); one candidate per element, else `cannot tell which node type n is: :Customer or :Order` with
   `hint: add a label`.
-- **Reachability:** an untyped or undirected relationship between labeled endpoints asks the schema graph:
-  any single declared edge joining them (either direction) wins, a deliberate extension of Cypher's
-  single-relationship `--`; only when none joins them, BFS the declared edges. Tie-break shortest, then
-  declaration order, then lexical; symmetric paths deduped; bounded by `Limits.max_path_length`. Emit one
-  `EXISTS` per distinct inferred path and OR them (no `UNION`, no `DISTINCT`). No path at all →
-  `CypherSemanticError` whose hint lists the FKs that would relate them; a shortest path longer than the limit
-  → `LimitExceededError` naming `max_path_length`. An untyped directed `-[r]->` matches any declared edge that way; undirected either.
+- **Reachability:** a named type must resolve to exactly one declared edge between the endpoints
+  (either direction when undirected), else `CypherSemanticError`. An untyped relationship between
+  labeled endpoints asks the schema graph: a single declared edge joining them in the pattern's
+  direction (either direction when undirected) wins, a deliberate extension of Cypher's
+  single-relationship `--`; only when none joins them, BFS the declared edges the same way
+  (directed follows the arrow, undirected either). Tie-break shortest, then declaration order,
+  then lexical; symmetric paths deduped; bounded by `Limits.max_path_length`. Emit one `EXISTS`
+  per distinct inferred path and OR them (no `UNION`, no `DISTINCT`). No path at all →
+  `CypherSemanticError` whose hint lists the FKs that would relate them; a shortest path longer
+  than the limit → `LimitExceededError` naming `max_path_length`.
 
 ## SQL emission
 Two tiers. Hops `1..K` (K = `Limits.max_pattern_size`, the join budget) are a join/`EXISTS` expansion. Above
@@ -75,14 +78,16 @@ only by predicates are `CROSS JOIN`ed.
   property predicates in pattern order, then other conjuncts; target-only conjuncts stay in the outer
   `WHERE`, before `EXISTS`.
 - **Aliases** come from positions, never query text: `n<i>` = i-th node, `r<i>` = i-th edge needing its own
-  alias; an edge stored in an end's own table reuses that end's alias. `_emit.quote_ident` always quotes
-  table/column names (`"` doubled), even `customer`; only `[nr][0-9]+` is bare.
+  alias; an edge stored in an end's own table reuses that end's alias, unless it is undirected between two
+  different nodes and in a uniqueness check: either end's row may be the edge, so it gets its own `r<i>`.
+  `_emit.quote_ident` always quotes table/column names (`"` doubled), even `customer`; only `[nr][0-9]+` is bare.
 - **Values** are `%s::<pg_type>` placeholders appended while writing (textual order, `len(params) ==
   sql.count("%s")`). Cast = the compared property's pg_type, else api.md's Python-type table (lists:
   `%s::<type>[]`); unfit values raise `ParameterError` first. `true`/`false`/`null` are keywords.
 - **Semantics:** SQL's three-valued logic matches Cypher for `AND/OR/NOT`, `IS NULL` and comparisons (see
   folds, NaN); `XOR` is `<>`; strings order `COLLATE "C"`. An undirected same-type edge emits `(fwd) OR
-  (bwd)`; `(a)-[r]->(a)` links both ends; two patterns of one edge get `(keys of r1) <> (keys of r2)`.
+  (bwd)`; `(a)-[r]->(a)` links both ends; two patterns of one edge get `(keys of r1) <> (keys of r2)`, once, in the group
+  holding both rows (outer `WHERE` when both are the target's row).
 - **Folds** (no placeholder), with `N` = OR of `<col> IS NULL`: a literal of another type has `=` → `(N AND NULL)`
   (false on non-null rows, NULL on a NULL row), `<>` → `(NOT N OR NULL)`, ordering → plain `NULL`; a NaN value has
   `=`/ordering → `(N AND NULL)`, `<>` → `(NOT N OR NULL)`; a NUL/surrogate string has `=`/`<>` the same
@@ -102,7 +107,7 @@ only by predicates are `CROSS JOIN`ed.
 |---|---|---|
 | `max_query_length` | before lexing; for a Template, before AST assembly (joined text + interpolation slots) | bounds all later work |
 | `max_nesting` | parser (depth counter in every recursive rule) | stack safety for every stage |
-| `max_pattern_size` | binder | bounds joins, inference rounds and the join budget K |
+| `max_pattern_size` | binder | bounds joins, inference rounds and the join budget K; each inferred path alternative is counted and checked separately |
 | `max_path_length`, `open_path_length` | binder | longest inferred path and recursive depth; truncation at the bound is silent, a requested bound above it raises; open-ended `*` needs opt-in because truncation could make `NOT` patterns leak rows |
 
 ## Security model

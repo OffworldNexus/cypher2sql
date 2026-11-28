@@ -147,11 +147,13 @@ Frozen, keyword-only: `Schema(..., limits=Limits(max_pattern_size=8))`; see `Lim
 `MATCH` with comma-separated paths; nodes with zero or one label and a property map; relationships `-[r:TYPE {..}]->`, `<-`,
 undirected, untyped; `WHERE` over `n.prop` and `r.prop` with `= <> < <= > >=`, `AND OR XOR NOT`, `IS [NOT] NULL`, `n:Label`;
 literals; `$params`; t-string interpolations; `RETURN [DISTINCT] v`. Missing labels and types are inferred (ambiguity is an
-error). A single declared edge joining the endpoints (either direction) wins; otherwise an untyped or undirected relationship
-follows the shortest declared path (`A-C-B`) up to `max_path_length`, a deliberate extension of Cypher's single-relationship
-`--`, emitted as OR-of-`EXISTS`; no path at all is a `CypherSemanticError` naming the foreign keys that would relate them (a
-longer path is a `LimitExceededError`). Before 0.1.0: variable-length/recursive `-[*1..3]->`, `OPTIONAL MATCH`, `WITH`,
-`EXISTS`/pattern predicates, lists, `IN`, string predicates. Writes and other projections are not planned.
+error). A named relationship type must resolve to exactly one declared edge between the endpoints (either direction when
+undirected), else a `CypherSemanticError`. An untyped relationship first tries any declared edge joining the endpoints in the
+pattern's direction (either direction when the relationship is undirected); only when none joins them does it follow the
+shortest declared path (`A-C-B`) up to `max_path_length`, a deliberate extension of Cypher's single-relationship `--`, emitted
+as OR-of-`EXISTS`; no path at all is a `CypherSemanticError` naming the foreign keys that would relate them (a longer path is a
+`LimitExceededError`). Before 0.1.0: variable-length/recursive `-[*1..3]->`, `OPTIONAL MATCH`, `WITH`, `EXISTS`/pattern
+predicates, lists, `IN`, string predicates. Writes and other projections are not planned.
 ## Errors
 ```text
 Cypher2SQLError                 base of everything raised on purpose

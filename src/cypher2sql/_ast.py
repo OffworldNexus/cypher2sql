@@ -64,11 +64,19 @@ class Where:
     span: Span
 
 
+class Direction(StrEnum):
+    """Which way a relationship pattern points: `->`, `<-` or `--`."""
+
+    OUT = "->"
+    IN = "<-"
+    BOTH = "--"
+
+
 @dataclass(frozen=True, slots=True)
 class Path:
-    """A comma-separated pattern path; this slice parses single node patterns."""
+    """A comma-separated pattern path: nodes and relationships, alternating."""
 
-    elements: tuple[NodePat, ...]
+    elements: tuple[NodePat | RelPat, ...]
     span: Span
 
 
@@ -83,8 +91,20 @@ class NodePat:
 
 
 @dataclass(frozen=True, slots=True)
+class RelPat:
+    """`-[var:TYPE {key: value}]->`, every part optional; `length` is `*`-bounded."""
+
+    var: Name | None
+    types: tuple[Name, ...]
+    direction: Direction
+    props: tuple[PropEntry, ...]
+    length: tuple[int | None, int | None] | None
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
 class PropEntry:
-    """`key: value` inside a node's property map."""
+    """`key: value` inside a node's or relationship's property map."""
 
     key: Name
     value: Expr

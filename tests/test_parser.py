@@ -17,6 +17,7 @@ from cypher2sql._ast import (
     Cmp,
     Comparison,
     Create,
+    Direction,
     HasLabel,
     IsNull,
     Lit,
@@ -26,6 +27,7 @@ from cypher2sql._ast import (
     Or,
     Param,
     Query,
+    RelPat,
     Return,
     Where,
     Xor,
@@ -48,7 +50,9 @@ def match_of(text: str, limits: Limits | None = None) -> Match:
 
 
 def node_of(text: str, limits: Limits | None = None) -> NodePat:
-    return match_of(text, limits).paths[0].elements[0]
+    element = match_of(text, limits).paths[0].elements[0]
+    assert isinstance(element, NodePat)
+    return element
 
 
 def where_of(text: str, limits: Limits | None = None) -> Where:
@@ -223,14 +227,40 @@ def test_clauses_after_return_are_unsupported_with_their_span() -> None:
     assert caught.value.span == (28, 33)
 
 
-def test_a_relationship_pattern_is_unsupported_and_points_at_the_dash() -> None:
-    text = "MATCH (c:Customer)--(p:Order) RETURN p"
+def test_a_relationship_pattern_parses_its_direction_and_type() -> None:
+    path = match_of("MATCH (c:Customer)-[r:PLACED]->(o:Order) RETURN c").paths[0]
+    relationship = path.elements[1]
 
-    with pytest.raises(UnsupportedCypherError, match="a relationship pattern") as caught:
-        parse_query(text)
+    assert isinstance(relationship, RelPat)
+    assert relationship.var is not None
+    assert relationship.var.text == "r"
+    assert [edge.text for edge in relationship.types] == ["PLACED"]
+    assert relationship.direction is Direction.OUT
+    assert isinstance(path.elements[2], NodePat)
 
-    assert caught.value.span == (text.index("--"), text.index("--") + 1)
-    assert caught.value.column == 19
+
+def test_undirected_incoming_and_anonymous_relationships_parse() -> None:
+    undirected = match_of("MATCH (c:Customer)--(o:Order) RETURN c").paths[0].elements[1]
+    incoming = match_of("MATCH (c:Customer)<-[:PLACED]-(o:Order) RETURN c").paths[0].elements[1]
+    untyped = match_of("MATCH (c:Customer)-->(o:Order) RETURN c").paths[0].elements[1]
+
+    assert isinstance(undirected, RelPat)
+    assert isinstance(incoming, RelPat)
+    assert isinstance(untyped, RelPat)
+    assert undirected.direction is Direction.BOTH
+    assert undirected.types == ()
+    assert incoming.direction is Direction.IN
+    assert incoming.types[0].text == "PLACED"
+    assert untyped.direction is Direction.OUT
+
+
+def test_unsupported_relationship_forms_point_at_the_offending_token() -> None:
+    with pytest.raises(UnsupportedCypherError, match="a variable-length relationship"):
+        parse_query("MATCH (c:Customer)-[:PLACED*1..2]->(o:Order) RETURN c")
+    with pytest.raises(UnsupportedCypherError, match="a relationship with several types"):
+        parse_query("MATCH (c:Customer)-[:PLACED|WROTE]->(o:Order) RETURN c")
+    with pytest.raises(CypherSyntaxError, match="a relationship cannot point both ways"):
+        parse_query("MATCH (c:Customer)<-[:PLACED]->(o:Order) RETURN c")
 
 
 def test_create_is_parsed_into_its_own_clause() -> None:
@@ -239,7 +269,9 @@ def test_create_is_parsed_into_its_own_clause() -> None:
 
     assert isinstance(clause, Create)
     assert len(clause.paths) == 2
-    assert literal_values(clause.paths[0].elements[0]) == ["Ada"]
+    first = clause.paths[0].elements[0]
+    assert isinstance(first, NodePat)
+    assert literal_values(first) == ["Ada"]
     assert isinstance(parse_query("CREATE (c:Customer) RETURN c").clauses[0], Create)
 
 
@@ -396,8 +428,7 @@ def test_pattern_size_passes_at_the_limit_and_fails_one_over() -> None:
     text = "MATCH (c:Customer), (o:Order) RETURN c"
 
     at_limit = Schema(nodes=nodes, limits=Limits(max_pattern_size=2))
-    with pytest.raises(UnsupportedCypherError, match="more than one node pattern"):
-        at_limit.to_sql(text)
+    assert at_limit.to_sql(text).columns == ("id",)
 
     over_limit = Schema(nodes=nodes, limits=Limits(max_pattern_size=1))
     with pytest.raises(LimitExceededError, match="max_pattern_size is 1"):

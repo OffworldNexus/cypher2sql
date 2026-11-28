@@ -1,8 +1,21 @@
-"""IR → relational plan: aliases, the outer FROM and the placement of predicates.
+"""IR → relational plan: aliases, `EXISTS` groups, join order and predicate placement.
 
-The target's table is the only element in the outer `FROM`; each selected column is one of its key
-columns, in key order. Property predicates stay in the outer `WHERE`, in pattern order, so the
-emitted SQL reads like the question that produced it.
+The target's table is the only element in the outer `FROM`; every other connected piece is one
+`EXISTS` group (a semi-join), so the output is the target's keys and nothing else. Inside a group
+the first non-target element is the `FROM`, then every linked element is joined greedily, `ON` the
+link to what is already there; links to the outer alias become `WHERE` conjuncts, then property
+predicates in pattern order.
+
+Aliases come from pattern positions, never query text: `n<i>` is the i-th node, `r<i>` the i-th
+edge that needs a row of its own (a join table). An edge stored in an end's own table is that
+row, so it reuses the end's alias, except when that row depends on the orientation (an undirected
+foreign-key edge between two different nodes) and uniqueness must name it: then the row gets an
+`r<i>` alias of its own, pinned to the end by its key, so `(r1 keys) <> (r2 keys)` compares the
+rows the occurrences actually use.
+
+Uniqueness compares two rows, so it is evaluated exactly once, where both aliases are in scope:
+the two occurrences' elements share one group, and a pair whose rows are both the target's own
+row is an outer conjunct.
 """
 
 from __future__ import annotations
@@ -16,11 +29,18 @@ from ._ir import (
     BCol,
     BConst,
     BExpr,
+    BInferred,
     BIsNull,
+    BNodeRef,
     BNullFold,
     Bound,
+    BOwner,
+    BRel,
+    BRelRef,
     BValue,
+    Carrier,
     ConstValue,
+    Orientation,
     PgType,
 )
 
@@ -65,9 +85,65 @@ class Eq:
 
 @dataclass(frozen=True, slots=True)
 class And:
-    """A parenthesised conjunction, used by folded comparisons."""
+    """A parenthesised conjunction, used by folded comparisons and composite-key links."""
 
     items: tuple[SqlExpr, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Or:
+    """A parenthesised disjunction of alternative orientations or inferred paths."""
+
+    items: tuple[SqlExpr, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TupleNe:
+    """`(left keys) <> (right keys)`: two occurrences of one edge must not reuse a row."""
+
+    left: tuple[ColRef, ...]
+    right: tuple[ColRef, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Join:
+    """`JOIN table AS alias ON condition` inside an `EXISTS`."""
+
+    table: str
+    alias: str
+    on: SqlExpr
+
+
+@dataclass(frozen=True, slots=True)
+class CrossJoin:
+    """`CROSS JOIN table AS alias`, for pieces linked only by predicates."""
+
+    table: str
+    alias: str
+
+
+@dataclass(frozen=True, slots=True)
+class Group:
+    """One `EXISTS` body: its `FROM`, its joins and its `WHERE` conjuncts."""
+
+    table: str
+    alias: str
+    joins: tuple[Join | CrossJoin, ...]
+    where: tuple[Conjunct, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Exists:
+    """One correlated subquery: `EXISTS (SELECT 1 FROM ...)`."""
+
+    group: Group
+
+
+@dataclass(frozen=True, slots=True)
+class AnyOf:
+    """Alternative `EXISTS` bodies, ORed: one per distinct inferred path."""
+
+    items: tuple[Exists, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,23 +153,544 @@ class Select:
     columns: tuple[ColRef, ...]
     table: str
     alias: str
-    where: tuple[SqlExpr, ...]
+    where: tuple[SqlExpr | Exists | AnyOf, ...]
 
 
-type SqlExpr = ColRef | Placeholder | Bool | IsNull | Eq | And
+type SqlExpr = ColRef | Placeholder | Bool | IsNull | Eq | And | Or | TupleNe
+type Conjunct = SqlExpr | Exists | AnyOf
 
 
 def plan(bound: Bound) -> Select:
     """Build the relational plan for a bound query."""
-    alias = _alias(bound.target.id)
-    columns = tuple(ColRef(alias, column) for column in bound.target.node_type.key)
-    where = tuple(_predicate(expr) for expr in _conjuncts(bound.where))
-    return Select(columns, bound.target.node_type.table, alias, where)
+    return _Planner(bound).select()
 
 
-def _alias(node_id: int) -> str:
-    """The deterministic alias of the node at this pattern position: `n1`, `n2`, ..."""
-    return f"n{node_id + 1}"
+@dataclass(frozen=True, slots=True)
+class _Link:
+    """One equality of an edge's row column with an end's key column."""
+
+    rel: int
+    orientation: Orientation
+    index: int
+    row: ColRef
+    key: ColRef
+
+
+def _orientations(rel: BRel) -> tuple[Orientation, ...]:
+    return tuple(
+        orientation
+        for orientation in (Orientation.FORWARD, Orientation.BACKWARD)
+        if orientation in rel.orientations
+    )
+
+
+type _Element = tuple[str, int]
+
+
+class _Planner:
+    """One plan of one bound query: alias table, groups and outer predicates."""
+
+    def __init__(self, bound: Bound) -> None:
+        self._bound = bound
+        self._target = bound.target.id
+        self._nodes = {node.id: node for node in bound.nodes}
+        self._rels = {rel.id: rel for rel in bound.rels}
+        self._detached = frozenset(
+            rel.id for pair in self._uniqueness_pairs() for rel in pair if _row_varies(rel)
+        )
+        self._rel_alias: dict[int, str] = {}
+        index = 0
+        for rel in bound.rels:
+            if self.own_row(rel):
+                index += 1
+                self._rel_alias[rel.id] = f"r{index}"
+        for inferred in bound.inferred:
+            for path in inferred.alternatives:
+                for node in path.nodes:
+                    self._nodes[node.id] = node
+                for rel in path.rels:
+                    self._rels[rel.id] = rel
+                    if rel.carrier is Carrier.OWN:
+                        index += 1
+                        self._rel_alias[rel.id] = f"r{index}"
+
+    # ---------------------------------------------------------------- the outer SELECT
+
+    def select(self) -> Select:
+        alias = self.alias(self._target)
+        columns = tuple(ColRef(alias, column) for column in self._bound.target.node_type.key)
+        where: list[Conjunct] = []
+        where.extend(self._outer_properties())
+        where.extend(self._outer_links())
+        where.extend(self._group_predicates())
+        where.extend(self._outer_uniqueness())
+        return Select(columns, self._bound.target.node_type.table, alias, tuple(where))
+
+    def _outer_properties(self) -> list[SqlExpr]:
+        return [
+            self.predicate(expr)
+            for expr in _conjuncts(self._bound.where)
+            if _owner_of(expr) == BNodeRef(self._target)
+        ]
+
+    def _outer_links(self) -> list[SqlExpr]:
+        """Edges stored in the target's own row: a predicate, not an `EXISTS`."""
+        items: list[SqlExpr] = []
+        for rel in self._bound.rels:
+            if self._parts(rel):
+                continue
+            for orientation in _orientations(rel):
+                items.extend(Eq(link.row, link.key) for link in self.links(rel, orientation))
+        return items
+
+    def _outer_uniqueness(self) -> list[SqlExpr]:
+        """Pairs of occurrences that are both the target's own row: no group holds them."""
+        return [
+            self._uniqueness(first, second)
+            for first, second in self._uniqueness_pairs()
+            if not self._parts(first) and not self._parts(second)
+        ]
+
+    def own_row(self, rel: BRel) -> bool:
+        """Whether `rel` is planned as a row of its own, under an `r<i>` alias."""
+        return rel.carrier is Carrier.OWN or rel.id in self._detached
+
+    def _parts(self, rel: BRel) -> list[_Element]:
+        """The group elements `rel` needs: its non-target ends and its own row, if any."""
+        parts: list[_Element] = [
+            ("node", end) for end in dict.fromkeys((rel.left, rel.right)) if end != self._target
+        ]
+        if self.own_row(rel):
+            parts.append(("rel", rel.id))
+        return parts
+
+    # ---------------------------------------------------------------- groups
+
+    def _group_predicates(self) -> list[Conjunct]:
+        items: list[Conjunct] = []
+        for members, rels in self._components():
+            inferred = [
+                inferred
+                for inferred in self._bound.inferred
+                if inferred.left in members or inferred.right in members
+            ]
+            group = _GroupBuilder(
+                self,
+                members,
+                rels,
+                properties=self._group_properties(members, rels),
+                inferred=inferred,
+            ).build()
+            if group is not None:
+                items.append(Exists(group))
+        return items
+
+    def _group_properties(self, members: list[int], rels: list[BRel]) -> list[SqlExpr]:
+        """Property predicates belong inside the group that owns their alias."""
+        node_ids = set(members)
+        rel_ids = {rel.id for rel in rels}
+        return [
+            self.predicate(expr)
+            for expr in _conjuncts(self._bound.where)
+            if _in_group(_owner_of(expr), node_ids, rel_ids)
+        ]
+
+    def _components(self) -> list[tuple[list[int], list[BRel]]]:
+        """Elements linked other than through the target: each group's nodes and edges.
+
+        Both occurrences of a uniqueness pair join one group, so the comparison sees both rows;
+        an edge with no element of its own (it is the target's row) stays in the outer `WHERE`.
+        """
+        parent: dict[_Element, _Element] = {
+            ("node", node.id): ("node", node.id)
+            for node in self._bound.nodes
+            if node.id != self._target
+        }
+        for rel in self._bound.rels:
+            if self.own_row(rel):
+                parent[("rel", rel.id)] = ("rel", rel.id)
+
+        def find(element: _Element) -> _Element:
+            while parent[element] != element:
+                parent[element] = parent[parent[element]]
+                element = parent[element]
+            return element
+
+        def union(elements: list[_Element]) -> None:
+            for element in elements[1:]:
+                first, second = find(elements[0]), find(element)
+                if first != second:
+                    parent[max(first, second)] = min(first, second)
+
+        for rel in self._bound.rels:
+            union(self._parts(rel))
+        for inferred in self._bound.inferred:
+            union([("node", end) for end in (inferred.left, inferred.right) if end != self._target])
+        for first, second in self._uniqueness_pairs():
+            union([*self._parts(first), *self._parts(second)])
+        groups: dict[_Element, list[_Element]] = {}
+        for element in sorted(parent):
+            groups.setdefault(find(element), []).append(element)
+        components: list[tuple[list[int], list[BRel]]] = []
+        for _, elements in sorted(groups.items()):
+            members = [identifier for kind, identifier in elements if kind == "node"]
+            rels = [
+                rel
+                for rel in self._bound.rels
+                if any(part in elements for part in self._parts(rel))
+            ]
+            components.append((members, rels))
+        return components
+
+    # ---------------------------------------------------------------- uniqueness
+
+    def _uniqueness_pairs(self) -> list[tuple[BRel, BRel]]:
+        declared = [rel for rel in self._bound.rels if rel.declared]
+        pairs: list[tuple[BRel, BRel]] = []
+        for index, first in enumerate(declared):
+            for second in declared[index + 1 :]:
+                if _identity(first) == _identity(second):
+                    pairs.append((first, second))
+        return pairs
+
+    def _uniqueness(self, first: BRel, second: BRel) -> SqlExpr:
+        left = self._keys(first)
+        right = self._keys(second)
+        if left == right:
+            # Both occurrences can only bind the same row: Cypher forbids reusing a
+            # relationship, so no row can satisfy them both.
+            return Bool(ConstValue.FALSE)
+        return TupleNe(left, right)
+
+    def _keys(self, rel: BRel) -> tuple[ColRef, ...]:
+        """The columns identifying the row one occurrence binds."""
+        edge = rel.edge_type
+        if rel.carrier is Carrier.OWN:
+            return tuple(ColRef(self._rel_alias[rel.id], column) for column in edge.key)
+        node_type = edge.target if rel.carrier is Carrier.TARGET else edge.source
+        if rel.id in self._detached:
+            alias = self._rel_alias[rel.id]
+        else:
+            # One orientation, or both ends are one node: the row alias cannot vary.
+            alias = self._row_alias(rel, _orientations(rel)[0])
+        return tuple(ColRef(alias, column) for column in node_type.key)
+
+    def uniqueness_in(self, rels: list[BRel]) -> list[SqlExpr]:
+        """Uniqueness predicates of a group; `_components` put both rows of each pair in it."""
+        rel_ids = {rel.id for rel in rels}
+        return [
+            self._uniqueness(first, second)
+            for first, second in self._uniqueness_pairs()
+            if first.id in rel_ids or second.id in rel_ids
+        ]
+
+    # ---------------------------------------------------------------- aliases and links
+
+    def alias(self, node_id: int) -> str:
+        """The deterministic alias of the node at this pattern position: `n1`, `n2`, ..."""
+        return f"n{node_id + 1}"
+
+    def element_alias(self, element: tuple[str, int]) -> str:
+        kind, identifier = element
+        return self.alias(identifier) if kind == "node" else self._rel_alias[identifier]
+
+    def element_table(self, element: tuple[str, int]) -> tuple[str, str]:
+        kind, identifier = element
+        if kind == "node":
+            return self._nodes[identifier].node_type.table, self.alias(identifier)
+        return self._rels[identifier].edge_type.table, self._rel_alias[identifier]
+
+    def links(self, rel: BRel, orientation: Orientation) -> tuple[_Link, ...]:
+        """The equalities that make `rel` hold in one orientation, row side first."""
+        edge = rel.edge_type
+        row = self._row_alias(rel, orientation)
+        if orientation is Orientation.FORWARD:
+            source, target = rel.left, rel.right
+        else:
+            source, target = rel.right, rel.left
+        # A row of its own links both ends; an end's row is that end, so only the other links.
+        carrier = Carrier.OWN if self.own_row(rel) else rel.carrier
+        links: list[_Link] = []
+        if carrier is not Carrier.SOURCE:
+            for column, key in zip(edge.source_columns, edge.source.key, strict=True):
+                links.append(
+                    _Link(
+                        rel.id,
+                        orientation,
+                        len(links),
+                        ColRef(row, column),
+                        ColRef(self.alias(source), key),
+                    )
+                )
+        if carrier is not Carrier.TARGET:
+            for column, key in zip(edge.target_columns, edge.target.key, strict=True):
+                links.append(
+                    _Link(
+                        rel.id,
+                        orientation,
+                        len(links),
+                        ColRef(row, column),
+                        ColRef(self.alias(target), key),
+                    )
+                )
+        return tuple(links)
+
+    def _row_alias(self, rel: BRel, orientation: Orientation) -> str:
+        if self.own_row(rel):
+            return self._rel_alias[rel.id]
+        if rel.carrier is Carrier.SOURCE:
+            return self.alias(rel.left if orientation is Orientation.FORWARD else rel.right)
+        return self.alias(rel.right if orientation is Orientation.FORWARD else rel.left)
+
+    def target_alias(self) -> str:
+        return self.alias(self._target)
+
+    def inferred_expr(self, inferred: BInferred) -> AnyOf:
+        """One `EXISTS` per alternative path, ORed; each references the two endpoints."""
+        alternatives: list[Exists] = []
+        for path in inferred.alternatives:
+            group = _GroupBuilder(
+                self,
+                [node.id for node in path.nodes],
+                list(path.rels),
+                outer=(self.alias(inferred.left), self.alias(inferred.right)),
+            ).build()
+            if group is not None:
+                alternatives.append(Exists(group))
+        return AnyOf(tuple(alternatives))
+
+    # ---------------------------------------------------------------- IR → plan
+
+    def predicate(self, expr: BExpr) -> SqlExpr:
+        match expr:
+            case BCol(owner=owner, column=column):
+                return ColRef(self.owner_alias(owner), column)
+            case BValue(index=index, pg_type=pg_type):
+                return Placeholder(index, pg_type)
+            case BConst(value=value):
+                return Bool(value)
+            case BCmp(left=left, right=right):
+                return Eq(self.predicate(left), self.predicate(right))
+            case BAnd(items=items):
+                return And(tuple(self.predicate(item) for item in items))
+            case BIsNull(operand=operand):
+                return IsNull(self.predicate(operand))
+            case BNullFold(operand=operand):
+                return And((IsNull(self.predicate(operand)), Bool(ConstValue.NULL)))
+
+    def owner_alias(self, owner: BOwner) -> str:
+        match owner:
+            case BNodeRef(id=node_id):
+                return self.alias(node_id)
+            case BRelRef(id=rel_id):
+                return self._rel_alias[rel_id]
+
+
+class _GroupBuilder:
+    """One `EXISTS` body under construction: what is joined, and what is left to `WHERE`."""
+
+    def __init__(
+        self,
+        planner: _Planner,
+        node_ids: list[int],
+        rels: list[BRel],
+        outer: tuple[str, ...] | None = None,
+        properties: list[SqlExpr] | None = None,
+        inferred: list[BInferred] | None = None,
+    ) -> None:
+        self._planner = planner
+        self._node_ids = sorted(node_ids)
+        self._rels = sorted(rels, key=lambda rel: rel.id)
+        self._properties = properties or []
+        self._inferred = inferred or []
+        self._outer = frozenset(outer) if outer is not None else frozenset({planner.target_alias()})
+        self._present: set[tuple[str, int]] = set()
+        self._aliases: set[str] = set()
+        self._table = ""
+        self._alias = ""
+        self._joins: list[Join | CrossJoin] = []
+        self._where: list[Conjunct] = []
+        self._emitted: set[tuple[int, Orientation, int]] = set()
+        self._whole: set[int] = set()
+
+    def build(self) -> Group | None:
+        if self._node_ids:
+            self._start(("node", self._node_ids[0]))
+        else:
+            first = next((rel for rel in self._rels if self._planner.own_row(rel)), None)
+            if first is None:
+                return None
+            self._start(("rel", first.id))
+        for rel in self._rels:
+            self._consider(rel)
+        for node_id in self._node_ids:
+            if ("node", node_id) not in self._present:
+                self._cross(("node", node_id))
+        self._leftovers()
+        self._where.extend(self._properties)
+        self._where.extend(self._planner.inferred_expr(inferred) for inferred in self._inferred)
+        self._where.extend(self._planner.uniqueness_in(self._rels))
+        return Group(self._table, self._alias, tuple(self._joins), tuple(self._where))
+
+    # ---------------------------------------------------------------- joining
+
+    def _start(self, element: tuple[str, int]) -> None:
+        self._table, self._alias = self._planner.element_table(element)
+        self._present.add(element)
+        self._aliases.add(self._alias)
+
+    def _cross(self, element: tuple[str, int]) -> None:
+        table, alias = self._planner.element_table(element)
+        self._joins.append(CrossJoin(table, alias))
+        self._present.add(element)
+        self._aliases.add(alias)
+
+    def _consider(self, rel: BRel) -> None:
+        orientations = _orientations(rel)
+        own = self._planner.own_row(rel)
+        if own and len(orientations) > 1:
+            for node_id in self._endpoints(rel):
+                self._join_node(node_id, rel)
+            self._join_rel(rel)
+            return
+        if own:
+            self._join_rel(rel)
+        for node_id in self._endpoints(rel):
+            self._join_node(node_id, rel)
+
+    def _join_rel(self, rel: BRel) -> None:
+        element = ("rel", rel.id)
+        if element in self._present:
+            return
+        condition = self._condition(rel, self._planner.element_alias(element))
+        if condition is None:
+            self._cross(element)
+            return
+        table, alias = self._planner.element_table(element)
+        self._joins.append(Join(table, alias, condition))
+        self._present.add(element)
+        self._aliases.add(alias)
+
+    def _join_node(self, node_id: int, rel: BRel) -> None:
+        element = ("node", node_id)
+        if node_id not in self._node_ids or element in self._present:
+            return
+        condition = self._condition(rel, self._planner.alias(node_id))
+        if condition is None:
+            self._cross(element)
+            return
+        table, alias = self._planner.element_table(element)
+        self._joins.append(Join(table, alias, condition))
+        self._present.add(element)
+        self._aliases.add(alias)
+
+    def _endpoints(self, rel: BRel) -> list[int]:
+        ordered: list[int] = []
+        for orientation in _orientations(rel):
+            source, target = (
+                (rel.left, rel.right)
+                if orientation is Orientation.FORWARD
+                else (rel.right, rel.left)
+            )
+            for node_id in (source, target):
+                if node_id not in ordered:
+                    ordered.append(node_id)
+        return ordered
+
+    def _condition(self, rel: BRel, alias: str) -> SqlExpr | None:
+        orientations = _orientations(rel)
+        if len(orientations) > 1:
+            links = tuple(
+                link
+                for orientation in orientations
+                for link in self._planner.links(rel, orientation)
+            )
+            scope = self._aliases | self._outer
+            if any(self._other(link, alias) not in scope for link in links):
+                # An endpoint alias is not joined yet: leave the OR to the group's WHERE.
+                return None
+            branches = tuple(self._all(rel, orientation) for orientation in orientations)
+            self._whole.add(rel.id)
+            return Or(branches)
+        links = self._planner.links(rel, orientations[0])
+        candidates = [
+            link
+            for link in links
+            if alias in (link.row.alias, link.key.alias)
+            and (link.rel, link.orientation, link.index) not in self._emitted
+        ]
+        inside = [link for link in candidates if self._other(link, alias) in self._aliases]
+        chosen = inside or [link for link in candidates if self._other(link, alias) in self._outer]
+        if not chosen:
+            return None
+        for link in chosen:
+            self._emitted.add((link.rel, link.orientation, link.index))
+        return _and(tuple(self._join_eq(link, alias) for link in chosen))
+
+    def _join_eq(self, link: _Link, alias: str) -> SqlExpr:
+        """New alias on the left of `ON`, as in the tutorial."""
+        if link.key.alias == alias:
+            return Eq(link.key, link.row)
+        return Eq(link.row, link.key)
+
+    def _all(self, rel: BRel, orientation: Orientation) -> SqlExpr:
+        links = self._planner.links(rel, orientation)
+        for link in links:
+            self._emitted.add((link.rel, link.orientation, link.index))
+        return _and(tuple(Eq(link.row, link.key) for link in links))
+
+    def _other(self, link: _Link, alias: str) -> str:
+        return link.key.alias if link.row.alias == alias else link.row.alias
+
+    # ---------------------------------------------------------------- leftovers
+
+    def _leftovers(self) -> None:
+        for rel in self._rels:
+            if rel.id in self._whole:
+                continue
+            orientations = _orientations(rel)
+            if len(orientations) > 1:
+                # One undirected edge between two ends is (forward) OR (backward).
+                self._where.append(Or(tuple(self._all(rel, item) for item in orientations)))
+                continue
+            for link in self._planner.links(rel, orientations[0]):
+                if (link.rel, link.orientation, link.index) not in self._emitted:
+                    self._where.append(Eq(link.row, link.key))
+
+
+def _and(items: tuple[SqlExpr, ...]) -> SqlExpr:
+    return items[0] if len(items) == 1 else And(items)
+
+
+def _row_varies(rel: BRel) -> bool:
+    """An end-row edge that holds both ways between two nodes is one of two rows."""
+    return rel.carrier is not Carrier.OWN and len(rel.orientations) > 1 and rel.left != rel.right
+
+
+def _identity(rel: BRel) -> tuple[str, str, str]:
+    return (rel.edge_type.type, rel.edge_type.source.label, rel.edge_type.target.label)
+
+
+def _owner_of(expr: BExpr) -> BOwner | None:
+    match expr:
+        case BCmp(left=BCol(owner=owner)):
+            return owner
+        case BCol(owner=owner):
+            return owner
+        case BNullFold(operand=BCol(owner=owner)):
+            return owner
+        case _:
+            return None
+
+
+def _in_group(owner: BOwner | None, node_ids: set[int], rel_ids: set[int]) -> bool:
+    match owner:
+        case BNodeRef(id=node_id):
+            return node_id in node_ids
+        case BRelRef(id=rel_id):
+            return rel_id in rel_ids
+        case _:
+            return False
 
 
 def _conjuncts(expr: BExpr) -> Iterator[BExpr]:
@@ -106,21 +703,3 @@ def _conjuncts(expr: BExpr) -> Iterator[BExpr]:
             return
         case _:
             yield expr
-
-
-def _predicate(expr: BExpr) -> SqlExpr:
-    match expr:
-        case BCol(owner=owner, column=column):
-            return ColRef(_alias(owner), column)
-        case BValue(index=index, pg_type=pg_type):
-            return Placeholder(index, pg_type)
-        case BConst(value=value):
-            return Bool(value)
-        case BCmp(left=left, right=right):
-            return Eq(_predicate(left), _predicate(right))
-        case BAnd(items=items):
-            return And(tuple(_predicate(item) for item in items))
-        case BIsNull(operand=operand):
-            return IsNull(_predicate(operand))
-        case BNullFold(operand=operand):
-            return And((IsNull(_predicate(operand)), Bool(ConstValue.NULL)))

@@ -401,6 +401,11 @@ def _column_tuple(value: object, what: str, prefix: str) -> tuple[str, ...]:
     )
 
 
+def quote_ident(name: str) -> str:
+    """Quote a schema identifier: always double quoted, embedded `"` doubled."""
+    return '"' + name.replace('"', '""') + '"'
+
+
 def _require_identifier(value: str, what: str, prefix: str) -> None:
     """Reject text that cannot safely become a quoted PostgreSQL identifier."""
     if not isinstance(value, str):

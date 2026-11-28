@@ -7,7 +7,6 @@ the primary keys of the nodes you asked for.
 > **Status: in development towards 0.1.0.** The example below is the designed API; follow
 > progress in [issues](https://github.com/OffworldNexus/cypher2sql/issues).
 
-<!-- pending: #13 -->
 ```python
 from cypher2sql import Edge, Node, Schema
 

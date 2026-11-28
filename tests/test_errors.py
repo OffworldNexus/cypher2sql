@@ -142,9 +142,6 @@ def test_where_optional_and_extra_patterns_are_unsupported() -> None:
     assert str(error_of("MATCH (c:Customer) OPTIONAL MATCH (d:Order) RETURN c")).startswith(
         "OPTIONAL MATCH is not supported yet (line 1, column 20)"
     )
-    assert str(error_of("MATCH (c:Customer), (o:Order) RETURN c")).startswith(
-        "MATCH with more than one node pattern is not supported yet"
-    )
     assert str(error_of("MATCH (c:Customer) MATCH (o:Order) RETURN c")).startswith(
         "multiple MATCH clauses are not supported yet"
     )

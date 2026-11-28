@@ -5,6 +5,12 @@ Literals and `$param` values never stay in the tree: they are appended to `Bound
 are comparisons of a column with a value; anything PostgreSQL would not compare the Cypher way is
 folded into a three-valued null expression instead, so a value can never reach PostgreSQL as a
 mismatched cast.
+
+A relationship resolves to a declared edge plus the orientations that make it hold between its
+two nodes. A named type must resolve to exactly one declared edge between the endpoints (either
+direction when undirected), else binding fails. An untyped relationship whose endpoints no single
+edge joins becomes one or more *inferred* paths, kept as `BInferred`: each alternative is a chain
+of intermediate nodes and edges that a plan can compile into an `EXISTS` of its own.
 """
 
 from __future__ import annotations
@@ -15,7 +21,7 @@ from decimal import Decimal
 from enum import StrEnum
 from uuid import UUID
 
-from ._schema import NodeType, PropertyType
+from ._schema import EdgeType, NodeType, PropertyType
 
 
 class PgType(StrEnum):
@@ -57,6 +63,21 @@ class ConstValue(StrEnum):
     NAN = "NaN"
 
 
+class Orientation(StrEnum):
+    """Which way one declared edge holds between the two pattern nodes it joins."""
+
+    FORWARD = "forward"
+    BACKWARD = "backward"
+
+
+class Carrier(StrEnum):
+    """The row that stands for one declared edge: a join table's own row, or an end's row."""
+
+    OWN = "own"
+    SOURCE = "source"
+    TARGET = "target"
+
+
 @dataclass(frozen=True, slots=True)
 class BNode:
     """One pattern element resolved to a declared node type; `id` is its pattern position."""
@@ -66,10 +87,57 @@ class BNode:
 
 
 @dataclass(frozen=True, slots=True)
-class BCol:
-    """A column of a bound node; `owner` is the node's id."""
+class BRel:
+    """One relationship occurrence resolved to a declared edge and its orientations."""
 
-    owner: int
+    id: int
+    edge_type: EdgeType
+    left: int
+    right: int
+    orientations: frozenset[Orientation]
+    carrier: Carrier
+    declared: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class BPath:
+    """One inferred path: its intermediate nodes and the edges linking them, left to right."""
+
+    nodes: tuple[BNode, ...]
+    rels: tuple[BRel, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BInferred:
+    """An untyped/undirected relationship resolved to every shortest declared path."""
+
+    left: int
+    right: int
+    alternatives: tuple[BPath, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BNodeRef:
+    """A column owner: the node at this pattern position."""
+
+    id: int
+
+
+@dataclass(frozen=True, slots=True)
+class BRelRef:
+    """A column owner: the relationship occurrence, i.e. its join table's row."""
+
+    id: int
+
+
+type BOwner = BNodeRef | BRelRef
+
+
+@dataclass(frozen=True, slots=True)
+class BCol:
+    """A column of a bound node or relationship; `owner` names the alias that carries it."""
+
+    owner: BOwner
     column: str
     pg_type: PgType
 
@@ -120,10 +188,12 @@ class BNullFold:
 
 @dataclass(frozen=True, slots=True)
 class Bound:
-    """A fully resolved query: the target node, all nodes, the predicate and the values."""
+    """A fully resolved query: the target node, the whole pattern, predicates and values."""
 
     target: BNode
     nodes: tuple[BNode, ...]
+    rels: tuple[BRel, ...]
+    inferred: tuple[BInferred, ...]
     where: BExpr
     values: tuple[object, ...]
 
