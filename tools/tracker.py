@@ -336,9 +336,12 @@ def cmd_bump(args: argparse.Namespace) -> None:
 
 def cmd_show(args: argparse.Namespace) -> None:
     issue = Board.load().get(args.number)
-    origin = "tracker" if issue.is_tracker else "HUMAN-FILED"
-    meta = f"{issue.kind} {issue.status} owner={issue.owner} p{issue.priority}"
-    print(f"#{issue.number} [{origin}] {meta}")
+    if issue.is_tracker:
+        meta = f"[tracker] {issue.kind} {issue.status} owner={issue.owner} p{issue.priority}"
+    else:
+        triage = "triaged" if "triaged" in issue.labels else "untriaged"
+        meta = f"[HUMAN-FILED] {issue.state.lower()} {triage} (read-only: triage + comment only)"
+    print(f"#{issue.number} {meta}")
     print(f"title: {issue.title}")
     print(f"parent: {issue.parent or '-'}  blocked-by: {issue.blocked_by or '-'}")
     print(f"url: {issue.url}\n")
