@@ -4,25 +4,50 @@
 once as nodes and edges, write a Cypher pattern, and get back one plain SQL query that selects
 the primary keys of the nodes you asked for.
 
-> **Status: pre-alpha, nothing usable yet.** The public API and tutorial are being designed in
-> the open. Track progress in [issues](https://github.com/OffworldNexus/cypher2sql/issues).
+> **Status: in development towards 0.1.0.** The example below is the designed API; follow
+> progress in [issues](https://github.com/OffworldNexus/cypher2sql/issues).
 
-## The idea
+<!-- pending: #13 -->
+```python
+from cypher2sql import Edge, Node, Schema
 
-```text
-MATCH (c:Customer)-[:PLACED]->(:Order)-[:CONTAINS]->(p:Product {sku: $sku})
-RETURN c
+customer = Node("Customer", table="customer", key="id", properties={"country": str})
+order = Node("Order", table="order", key="id")
+shop = Schema(
+    nodes=[customer, order],
+    edges=[Edge("PLACED", customer, order, source_columns="customer_id")],
+)
+
+q = shop.to_sql(
+    "MATCH (c:Customer {country: $country})-[:PLACED]->(:Order) RETURN c",
+    {"country": "FR"},
+)
+print(q.sql)
+print(q.params)
+```
+```text output
+SELECT n1."id"
+FROM "customer" AS n1
+WHERE n1."country" = %s::text
+  AND EXISTS (
+    SELECT 1
+    FROM "order" AS n2
+    WHERE n2."customer_id" = n1."id"
+  )
+('FR',)
 ```
 
-becomes a single parameterized PostgreSQL `SELECT` over `customer`, `order`, `order_line` and
-`product` that returns the matching `customer` primary keys, ready to feed into your ORM,
-a `WHERE id IN (...)`, or a CTE.
+Run it with any driver: `conn.execute(q.sql, q.params)` (psycopg), or feed it to your ORM. A single-column
+key fits `WHERE id IN (...)`, a `psycopg.sql` wrapper still needs your own literal `%` as `%%`, and composite keys
+join a CTE. Compiling never touches the database; on Python ≥ 3.14 a [t-string](docs/api.md#t-string-queries) may carry the `$params`.
 
-- Your database stays relational: no graph extension, no data migration.
-- Values are always bound parameters, identifiers always come from your declared schema.
+- Your database stays relational: no graph extension, no data migration, no runtime dependencies.
+- Values are always bound parameters; identifiers always come from your declared schema.
 - Correctness is checked against the official
   [openCypher TCK](https://github.com/opencypher/openCypher/tree/main/tck) (vendored in
   `vendor/opencypher-tck/`) on a real PostgreSQL.
+
+Start with the [tutorial](docs/tutorial.md); every name is in the [API reference](docs/api.md).
 
 ## License
 

@@ -1,0 +1,199 @@
+# Tutorial: graph questions over your PostgreSQL schema
+In ten minutes you will describe a shop database as nodes and edges, ask it Cypher questions, and get back one plain SQL query selecting primary keys. You need Python ≥ 3.12, `pip install cypher2sql psycopg` and a scratch database (`createdb shop_tutorial`).
+**Status: pre-0.1.0** — this is the designed API; it runs as written once 0.1.0 ships.
+## 1. The database you already have
+Customers, orders, products (via a join table) and reviews; load it with `psql -d shop_tutorial`:
+```sql
+CREATE TABLE customer (id int PRIMARY KEY, name text NOT NULL, country text);
+CREATE TABLE product (sku text PRIMARY KEY, price_cents int NOT NULL);
+CREATE TABLE "order" (id int PRIMARY KEY, customer_id int NOT NULL REFERENCES customer);
+CREATE TABLE order_line (order_id int REFERENCES "order", product_sku text REFERENCES product, quantity int NOT NULL, PRIMARY KEY (order_id, product_sku));
+CREATE TABLE review (customer_id int REFERENCES customer, product_sku text REFERENCES product, stars int NOT NULL, PRIMARY KEY (customer_id, product_sku));
+INSERT INTO customer VALUES (1, 'Ada', 'FR'), (2, 'Grace', 'US'), (3, 'Alan', NULL);
+INSERT INTO product VALUES ('MUG', 900), ('LAMP', 4500), ('BOOK', 1500);
+INSERT INTO "order" VALUES (10, 1), (11, 2), (12, 3);
+INSERT INTO order_line VALUES (10, 'MUG', 2), (10, 'LAMP', 1), (11, 'MUG', 1), (12, 'BOOK', 3);
+INSERT INTO review VALUES (1, 'LAMP', 5), (2, 'MUG', 2), (3, 'BOOK', 4);
+```
+`export PGDATABASE=shop_tutorial` (plus `PGHOST`/`PGUSER` if needed), and a helper that runs a compiled query:
+```python
+import psycopg
+conn = psycopg.connect(autocommit=True)
+def keys(q): return sorted(conn.execute(q.sql, q.params).fetchall())
+```
+## 2. Describe your schema once
+A `Node` maps a table to a label and names its primary key (a tuple when composite); `properties` maps property names to column types (`Column` renames). A key column is a property only if listed, like `sku` below.
+An `Edge` names the columns pointing at each end's key: a foreign key names one side (`source_columns="customer_id"` lives in the target's table, whose own side is its key); a join table names both sides and its `table`.
+<!-- pending: #11 -->
+```python
+from cypher2sql import Column, Edge, Node, Schema
+customer = Node("Customer", table="customer", key="id", properties={"name": str, "country": str})
+product = Node("Product", table="product", key="sku",
+               properties={"sku": str, "price": Column("price_cents", int)})
+order = Node("Order", table="order", key="id")
+review = Node("Review", table="review", key=("customer_id", "product_sku"), properties={"stars": int})
+shop = Schema(nodes=[customer, product, order, review], edges=[
+    Edge("PLACED", customer, order, source_columns="customer_id"),
+    Edge("CONTAINS", order, product, source_columns="order_id", target_columns="product_sku",
+         table="order_line", properties={"quantity": int}),
+    Edge("WROTE", customer, review, source_columns="customer_id"),
+])
+```
+## 3. First query
+The variable in `RETURN` picks the table whose keys you get back; `'FR'` travels as a bound parameter, never SQL text.
+<!-- pending: #12 -->
+```python
+q = shop.to_sql("MATCH (c:Customer {country: 'FR'}) RETURN c")
+print(q.sql)
+print(q.params, keys(q))
+```
+```text output
+SELECT n1."id"
+FROM "customer" AS n1
+WHERE n1."country" = %s::text
+('FR',) [(1,)]
+```
+### Composite keys
+A review is identified by two columns, so its keys come back as pairs, in key order:
+<!-- pending: #12 -->
+```python
+top = shop.to_sql("MATCH (r:Review {stars: 5}) RETURN r")
+print(top.sql)
+print(top.columns, keys(top))
+```
+```text output
+SELECT n1."customer_id", n1."product_sku"
+FROM "review" AS n1
+WHERE n1."stars" = %s::bigint
+('customer_id', 'product_sku') [(1, 'LAMP')]
+```
+## 4. Let the schema find the path
+The schema has no Customer–Product edge, so the compiler searched the declared edges and found the shortest path through `Order`.
+An untyped, undirected `--` first tries any declared edge joining the two (either direction) — a deliberate extension of Cypher's single-relationship `--`; only when none joins them does it infer the shortest declared path up to `max_path_length`. No relationship at all gives a `CypherSemanticError` naming the foreign keys that would relate them; a shortest path beyond the limit gives a `LimitExceededError` naming it. Only the keys of `p` come back.
+<!-- pending: #13 -->
+```python
+via = shop.to_sql("MATCH (c:Customer {country: 'FR'})--(p:Product {sku: 'MUG'}) RETURN p")
+print(via.sql)
+print(via.params, keys(via))
+```
+```text output
+SELECT n3."sku"
+FROM "product" AS n3
+WHERE n3."sku" = %s::text
+  AND EXISTS (
+    SELECT 1
+    FROM "customer" AS n1
+    JOIN "order" AS n2 ON n2."customer_id" = n1."id"
+    JOIN "order_line" AS r1 ON r1."order_id" = n2."id"
+    WHERE r1."product_sku" = n3."sku"
+      AND n1."country" = %s::text
+  )
+('MUG', 'FR') [('MUG',)]
+```
+## 5. Follow foreign keys
+Who bought a mug? `$sku` comes from the dict you pass, and unnamed nodes like `(:Order)` are fine; the rest of the pattern sits in one `EXISTS`, so each customer appears at most once.
+<!-- pending: #13 -->
+```python
+buyers = shop.to_sql("MATCH (c:Customer)-[:PLACED]->(:Order)-[:CONTAINS]->(:Product {sku: $sku}) "
+                     "RETURN c", {"sku": "MUG"})
+print(buyers.sql)
+print(keys(buyers))
+```
+```text output
+SELECT n1."id"
+FROM "customer" AS n1
+WHERE EXISTS (
+  SELECT 1
+  FROM "order" AS n2
+  JOIN "order_line" AS r1 ON r1."order_id" = n2."id"
+  JOIN "product" AS n3 ON n3."sku" = r1."product_sku"
+  WHERE n2."customer_id" = n1."id"
+    AND n3."sku" = %s::text
+)
+[(1,), (2,)]
+```
+## 6. Filter with WHERE
+Any node can be the answer. Here: products French customers bought at least two of. The relationship variable `line` exposes the join table's `quantity`.
+<!-- pending: #14 -->
+```python
+bulk = shop.to_sql("MATCH (c:Customer)-[:PLACED]->(:Order)-[line:CONTAINS]->(p:Product) "
+                   "WHERE c.country = $country AND line.quantity >= 2 RETURN p", {"country": "FR"})
+print(bulk.sql)
+print(bulk.params, keys(bulk))
+```
+```text output
+SELECT n3."sku"
+FROM "product" AS n3
+WHERE EXISTS (
+  SELECT 1
+  FROM "customer" AS n1
+  JOIN "order" AS n2 ON n2."customer_id" = n1."id"
+  JOIN "order_line" AS r1 ON r1."order_id" = n2."id"
+  WHERE r1."product_sku" = n3."sku"
+    AND n1."country" = %s::text
+    AND r1."quantity" >= %s::bigint
+)
+('FR', 2) [('MUG',)]
+```
+### Missing values
+Missing values behave as in Cypher: Alan has no country, and comparing with a missing value is neither true nor false, so he is not "outside France" unless you ask with `IS NULL`.
+<!-- pending: #14 -->
+```python
+print(keys(shop.to_sql("MATCH (c:Customer) WHERE c.country <> 'FR' RETURN c")))
+print(keys(shop.to_sql("MATCH (c:Customer) WHERE c.country <> 'FR' OR c.country IS NULL RETURN c")))
+```
+```text output
+[(2,)]
+[(2,), (3,)]
+```
+On Python ≥ 3.14, `{country}` binds the value with no params dict; on < 3.14 use `str` + `$params`.
+<!-- pending: #18 -->
+```python requires: py3.14
+country = "FR"
+fr = shop.to_sql(t"MATCH (c:Customer) WHERE c.country = {country} RETURN c")
+print(fr.params, keys(fr))
+```
+```text output
+('FR',) [(1,)]
+```
+## 7. Use the keys in a bigger query
+Three ways, best first; only `q.sql`/`to_template()` is ever spliced, never a value. 1. t-string (Python ≥ 3.14, psycopg ≥ 3.3): a nested Template is the only value-carrying channel, and a `%s` string can never enter a t-string.
+2. `psycopg.sql` composition: splices `q.sql` unchanged, but the final statement still doubles your own literal `%` as `%%`; params in textual order.
+3. f-string splice (portable): params in textual order, your own `%` as `%%`, best as a parenthesised CTE.
+<!-- pending: #19 -->
+```python requires: py3.14
+name = "Grace"
+rows = conn.execute(t"WITH b AS ({buyers.to_template():q}) SELECT name FROM customer JOIN b USING (id) WHERE name <> {name}").fetchall()
+print(rows)
+```
+That prints `[('Ada',)]`. The portable form works on every version: splice `buyers.sql` whole as one CTE, then pass `buyers.params` in place.
+<!-- pending: #13 -->
+```python
+sql = f"WITH b AS ({buyers.sql}) SELECT name FROM customer JOIN b USING (id) WHERE name <> %s"
+print(conn.execute(sql, (*buyers.params, "Grace")).fetchall())
+```
+```text output
+[('Ada',)]
+```
+Django, single-column key: `filter(pk__in=RawSQL(q.sql, q.params))`; composite keys: join a CTE.
+## 8. When a query is wrong
+Errors point at the problem and suggest a fix; they never repeat your parameter values.
+<!-- pending: #12 -->
+```python
+from cypher2sql import QueryError
+try:
+    shop.to_sql("MATCH (c:Custmer) RETURN c")
+except QueryError as e:
+    print(e)
+```
+```text output
+unknown label :Custmer (line 1, column 10)
+  MATCH (c:Custmer) RETURN c
+           ^^^^^^^
+hint: did you mean :Customer?
+```
+Untrusted queries are fine: values are always bound; a value PostgreSQL cannot represent (a `$param` value such as a huge int, or a NUL in a string) is rejected at compile time with a `ParameterError` naming the declared type, never the value.
+Identifiers come only from your `Schema`; [`Limits`](api.md#limits) bound compilation. Errors name what your `Schema` declares, so give each audience its own `Schema`.
+Limits do not bound execution: set `statement_timeout` (and a row cap) where untrusted queries run.
+**Coming before 0.1.0:** variable-length and recursive paths, `OPTIONAL MATCH`, `WITH`, `EXISTS { ... }` and `NOT`
+patterns, `p.sku IN $skus`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`.

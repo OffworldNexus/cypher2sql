@@ -1,0 +1,200 @@
+# API reference
+Everything public is importable from `cypher2sql`; anything else is private and may change.
+**Status: pre-0.1.0** — this is the designed API; it runs as written once 0.1.0 ships.
+
+| Name | Kind | Purpose |
+|---|---|---|
+| `Schema` | class | Your validated graph view of the database; compiles queries with `to_sql` |
+| `Node`, `Edge`, `Column` | classes | Ready-made declarations of node types, edge types, renamed columns |
+| `PropertyType` | type alias | The eight Python types a property may have (see [`Node`](#node-and-column)) |
+| `NodeType`, `EdgeType` | protocols | What `Schema` accepts, if you prefer your own classes |
+| `Limits` | class | Resource limits for untrusted queries |
+| `SQLQuery` | frozen dataclass | The result: SQL text, parameters, key column names |
+| `Cypher2SQLError` and subclasses | exceptions | See [Errors](#errors) |
+
+The examples below share this schema:
+<!-- pending: #11 -->
+```python
+from cypher2sql import Edge, Node, Schema
+
+customer = Node("Customer", table="customer", key="id", properties={"country": str})
+order = Node("Order", table="order", key="id")
+shop = Schema(nodes=[customer, order], edges=[Edge("PLACED", customer, order, source_columns="customer_id")])
+```
+
+## `Schema`
+```text
+Schema(*, nodes: Iterable[NodeType], edges: Iterable[EdgeType] = (), limits: Limits = Limits())
+Schema.to_sql(cypher: str | Template, params: Mapping[str, object] | None = None) -> SQLQuery
+```
+`Schema(...)` validates every declaration, raising `SchemaError` on the first problem; it copies every declaration at construction, then is immutable and thread-safe.
+`to_sql` is pure (no database access; same input, byte-identical SQL) and raises a `QueryError` subclass when it cannot compile; the query ends in `RETURN [DISTINCT] v`, the keys of every matching row of `v`'s table, each once, unordered.
+
+`params` supplies `$name` values (extras ignored). A `$param` must fit the property's declared type
+([table](#node-and-column)), so PostgreSQL never rejects or echoes it; a missing one raises `ParameterError` naming
+`$name`, a misfit one naming `$name` and the declared type, never the value. A caller `$param` of another type is
+rejected (a silently empty result is a bug); `c.country = 5` is false (null when `country` is null), `<>` true on non-null
+and null on null, ordering with a different type is null, so `NOT` skips only the NULL row; NaN compares false (`<>`: true)
+whether the NaN is in the column or the value. Values never enter Cypher text: use `$param`.
+
+## t-string queries
+On Python ≥ 3.14 a query may be a t-string: stdlib `string.templatelib.Template`, or any object with `.strings`/`.interpolations`
+(structural, no import). A Template carries every value: each interpolation is bound as a parameter in template order, text comes
+from `.strings` (never re-parsed from values), and the query takes no `params` (that is only for `str`); a `$name` left in template
+text is a `ParameterError` whose hint says use `{name}`. On < 3.14 only `str` is accepted. Before parsing, the front-end checks
+`len(.strings) == len(.interpolations) + 1` (else `TypeError`) and `len("".join(.strings)) + len(.interpolations) <= max_query_length` (else `LimitExceededError`).
+
+- `to_sql(template, params)` raises `TypeError`: pass no `params`; `{x!r}` or `{x:>5}` → `CypherSyntaxError`. An interpolation in
+  a label, type, property-name or variable position → `CypherSyntaxError` ("interpolations are values; names come from the query text").
+- Double literal braces (`{{`/`}}`), property maps included; errors show `{expr}` and name it, never the value.
+
+<!-- pending: #12 -->
+```python
+q = shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c", {"country": "FR"})
+print(q.params, q.columns)
+```
+```text output
+('FR',) ('id',)
+```
+<!-- pending: #18 -->
+```python requires: py3.14
+country = "FR"
+q = shop.to_sql(t"MATCH (c:Customer {{country: {country}}}) RETURN c")
+print(q.params, q.columns)  # ('FR',) ('id',)
+```
+
+## `SQLQuery`
+```text
+SQLQuery.to_template() -> Template  # Python >= 3.14
+```
+| Attribute | Type | Meaning |
+|---|---|---|
+| `sql` | `LiteralString` | One `SELECT`, no trailing semicolon, positional `%s` placeholders |
+| `params` | `tuple[object, ...]` | One value per `%s` occurrence, in textual order |
+| `columns` | `tuple[str, ...]` | Output column names = the target node's key columns, in key order |
+
+`len(q.params) == q.sql.count("%s")`, with no other `%` and a cast on every placeholder; `sql` is our own generated text, never
+caller input. It runs with psycopg 3 `conn.execute`, psycopg 2 `cur.execute`, Django `RawSQL`, SQLAlchemy `exec_driver_sql`; pass `q.params` even when empty.
+
+To embed it, best first — only `q.sql`/`to_template()` is spliced, never a value:
+
+1. t-string (Python ≥ 3.14, psycopg ≥ 3.3): `{q.to_template():q}` nests the fragment and continues `$n`; only a nested Template composes — a `%s` string can never enter a t-string.
+2. `psycopg.sql` (or any wrapper): splices `q.sql` unchanged, but the final statement still doubles your own literal `%` as `%%`; params in textual order.
+3. f-string splice (portable): params in textual order, your own `%` as `%%`, best as a parenthesised CTE ([tutorial §7](tutorial.md#7-use-the-keys-in-a-bigger-query)).
+
+`to_template()` returns a Template: each `%s` becomes one `Interpolation` carrying `params[i]` in order and `%%` becomes `%`. Python ≥ 3.14 only (else `RuntimeError` naming it); psycopg ≥ 3.3 executes `{q.to_template():q}`; floor 3.12, zero dependencies.
+
+<!-- pending: #19 -->
+```python requires: py3.14
+q = shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c", {"country": "FR"})
+print(q.to_template().values, q.params)
+```
+```text output
+('FR',) ('FR',)
+```
+
+## `Node` and `Column`
+```text
+Node(label: str, *, table: str, key: str | tuple[str, ...],
+     properties: Mapping[str, PropertyType | Column] | None = None)
+Column(name: str, type: PropertyType)
+```
+One table whose rows are nodes with one label; `key` is its primary key (a tuple if composite). Key columns are properties only if
+listed; a property is a `PropertyType` (same-named column) or a `Column` (renamed: `{"price": Column("price_cents", int)}`). `PropertyType` is exactly:
+
+| Type | Cast | A `$param` fits if it is (`None` always fits) |
+|---|---|---|
+| `str` | `text` | a `str` with no NUL and no surrogate code point (it must `encode("utf-8")`) |
+| `int` | `bigint` | an `int`, not `bool`, in −2⁶³ … 2⁶³−1 (Cypher integers are 64-bit) |
+| `float` | `double precision` | a `float`, including ±inf and NaN as in Cypher, or a fitting `int` |
+| `bool` | `boolean` | a `bool` |
+| `decimal.Decimal` | `numeric` | a fitting `int`, NaN, or a finite `Decimal` with ≤ 131072 digits before the point and ≤ 16383 after (PostgreSQL's limits; no infinities: PostgreSQL < 14 lacks them) |
+| `datetime.date` | `date` | a `date` that is not a `datetime` |
+| `datetime.datetime` | `timestamptz` | a `datetime`, aware or naive (read in the session time zone) |
+| `uuid.UUID` | `uuid` | a `UUID` |
+
+## `Edge`
+```text
+Edge(type: str, source: NodeType, target: NodeType, *,
+     source_columns: str | tuple[str, ...] | None = None,
+     target_columns: str | tuple[str, ...] | None = None, table: str | None = None,
+     properties: Mapping[str, PropertyType | Column] | None = None,
+     key: str | tuple[str, ...] | None = None)
+```
+`(source)-[:type]->(target)`: `source_columns` hold the source's key, `target_columns` the target's. Only `source_columns` means a
+foreign key in the target's table (`table` is `target.table`, `target_columns` its key); only `target_columns` the reverse (`table` then implied and an error if given). A join table names both sides and `table`. A self-reference is a foreign key:
+`Edge("MANAGES", employee, employee, source_columns="manager_id")` is `(manager)-[:MANAGES]->(report)`; the named side sets
+direction. `properties` are columns of `table`. `key` names one edge row (default: distinct source then target columns, `WROTE` → `("customer_id", "product_sku")`), so no edge matches twice; a `type` may recur between labels (`[:TAGGED]` from `:Product` and
+from `:Order` are two edges, picked by the labels around them).
+
+## `NodeType` and `EdgeType`
+`Schema` accepts any objects with these read-only attributes (structural `typing.Protocol`s), e.g. ORM adapters; `Node`/`Edge` implement them; edge endpoints must be objects in `nodes`.
+
+| Protocol | Attributes |
+|---|---|
+| `NodeType` | `label: str`, `table: str`, `key: tuple[str, ...]`, `properties: Mapping[str, Column]` |
+| `EdgeType` | `type: str`, `source: NodeType`, `target: NodeType`, `table: str`, `source_columns: tuple[str, ...]`, `target_columns: tuple[str, ...]`, `key: tuple[str, ...]`, `properties: Mapping[str, Column]` |
+
+## `Limits`
+Frozen, keyword-only: `Schema(..., limits=Limits(max_pattern_size=8))`; see `LimitExceededError`.
+
+| Field | Default | Bounds |
+|---|---|---|
+| `max_query_length` | `10_000` | characters of Cypher text (for a Template: joined text plus interpolation slots, checked before parsing) |
+| `max_nesting` | `32` | depth of nested parentheses, `NOT`s, operators and subqueries (a flat `a AND b AND c` is one level) |
+| `max_pattern_size` | `32` | node + relationship patterns in the whole query (≈ joins) |
+| `max_path_length` | `8` | largest `-[*a..b]->` bound, the longest inferred untyped/undirected path, and the recursive depth cap |
+| `open_path_length` | `None` | if set, `[*]` and `[*a..]` mean `[*a..open_path_length]`; if `None` they raise `LimitExceededError` |
+## Supported Cypher
+`MATCH` with comma-separated paths; nodes with zero or one label and a property map; relationships `-[r:TYPE {..}]->`, `<-`,
+undirected, untyped; `WHERE` over `n.prop` and `r.prop` with `= <> < <= > >=`, `AND OR XOR NOT`, `IS [NOT] NULL`, `n:Label`;
+literals; `$params`; t-string interpolations; `RETURN [DISTINCT] v`. Missing labels and types are inferred (ambiguity is an
+error). A single declared edge joining the endpoints (either direction) wins; otherwise an untyped or undirected relationship
+follows the shortest declared path (`A-C-B`) up to `max_path_length`, a deliberate extension of Cypher's single-relationship
+`--`, emitted as OR-of-`EXISTS`; no path at all is a `CypherSemanticError` naming the foreign keys that would relate them (a
+longer path is a `LimitExceededError`). Before 0.1.0: variable-length/recursive `-[*1..3]->`, `OPTIONAL MATCH`, `WITH`,
+`EXISTS`/pattern predicates, lists, `IN`, string predicates. Writes and other projections are not planned.
+## Errors
+```text
+Cypher2SQLError                 base of everything raised on purpose
+├── SchemaError                 Schema(...) rejected a declaration
+└── QueryError                  to_sql(...) rejected a query; .reason .line .column .span .hint
+    ├── CypherSyntaxError       the text is not valid Cypher
+    ├── CypherSemanticError     unknown label, type, property or variable; ambiguity; misuse
+    ├── UnsupportedCypherError  valid Cypher that cypher2sql does not compile (writes, ...)
+    ├── ParameterError          a $param is missing, of an unsupported type, or misfits its property
+    └── LimitExceededError      a Limits field was exceeded
+```
+`QueryError` attributes: `reason: str` (one line), `line`/`column: int` (1-based), `span: tuple[int, int]` (0-based
+`[start, end)` offsets into the query), `hint: str | None`. `str(error)` is reason and position, the offending line (≤ 120
+chars) with carets under the span, and the hint (`` `id` is the primary key of Customer; add it to properties ``).
+<!-- pending: #12 -->
+```python
+from cypher2sql import ParameterError
+try:
+    shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c")
+except ParameterError as e:
+    print(e)
+```
+```text output
+missing parameter $country (line 1, column 29)
+  MATCH (c:Customer {country: $country}) RETURN c
+                              ^^^^^^^^
+hint: pass it in params: to_sql(cypher, {"country": ...})
+```
+`SchemaError` messages start with the declaration (`Schema`, `Node Customer`, `Edge PLACED (Customer -> Order)`, `Column price` or `Limits`).
+`Node`, `Edge`, `Column` raise it for: an edge naming neither side, both without `table`, or one plus `table`; column counts
+differing from the referenced key; an empty key, label or type; an unsupported property type; a table/column name that is empty,
+over 63 UTF-8 bytes, or has NUL or `%`. `Schema` re-checks it all and adds duplicate labels, a duplicate edge `type` between the
+same node types, an endpoint not in `nodes`, a non-positive limit, `open_path_length > max_path_length`.
+<!-- pending: #11 -->
+```python
+from cypher2sql import SchemaError
+try:
+    Edge("PLACED", customer, order)
+except SchemaError as e:
+    print(e)
+```
+```text output
+Edge PLACED (Customer -> Order): name source_columns (foreign key in Order's table), target_columns (foreign key in Customer's table), or both with table= (join table)
+```
