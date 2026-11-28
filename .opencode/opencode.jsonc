@@ -1,0 +1,124 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // cypher2sql: DX-first autonomous harness tracked in GitHub issues.
+  // DeepSeek V4.1 Flash does nearly everything; Claude Opus 5.5 (architect/expert) is a rare, budgeted escalation.
+  "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+  "default_agent": "conductor",
+  "formatter": true,
+  "worktree": {
+    "directory": ".worktrees"
+  },
+  "watcher": {
+    "ignore": [
+      ".venv/**",
+      ".cache/**",
+      ".worktrees/**",
+      ".harness/state/**",
+      "dist/**",
+      "**/__pycache__/**",
+      ".ruff_cache/**",
+      ".mypy_cache/**",
+      ".pytest_cache/**",
+      "vendor/**"
+    ]
+  },
+  "compaction": {
+    "auto": true,
+    "keep": { "tokens": 15000 },
+    "buffer": "15%"
+  },
+  "experimental": {
+    "todo": true,
+    "subagent_depth": 6,
+    "background_compaction": true,
+    "location_idle_timeout": false
+  },
+  "mcp": {
+    "servers": {
+      // Disable inherited workspace MCPs (~/offworld-nexus/opencode.json) so agent loops stay lean.
+      "linear-offworld": { "type": "remote", "url": "https://mcp.linear.app/mcp", "disabled": true },
+      "fastmail": { "type": "remote", "url": "https://api.fastmail.com/mcp", "disabled": true },
+      "sheets": { "type": "remote", "url": "https://sheetsmcp.googleapis.com/mcp/v1", "disabled": true },
+      "docs": { "type": "remote", "url": "https://docsmcp.googleapis.com/mcp/v1", "disabled": true },
+      "slides": { "type": "remote", "url": "https://slidesmcp.googleapis.com/mcp/v1", "disabled": true }
+    }
+  },
+  "agents": {
+    "build": { "hidden": true },
+    "plan": { "hidden": true }
+  },
+  "permissions": [
+    // 1. Secrets.
+    { "action": "read", "resource": "*.env", "effect": "deny" },
+    { "action": "read", "resource": "**/.env", "effect": "deny" },
+    { "action": "read", "resource": "**/.env.*", "effect": "deny" },
+    { "action": "shell", "resource": "cat *.env*", "effect": "deny" },
+    { "action": "shell", "resource": "gh auth token*", "effect": "deny" },
+
+    // 2. Autonomy: only the conductor may ask the human directly (overridden in conductor.md).
+    { "action": "question", "resource": "*", "effect": "deny" },
+
+    // 3. Git & GitHub safety. The tracker (tools/tracker.py) is the sanctioned way to mutate issues.
+    { "action": "shell", "resource": "git push *", "effect": "deny" },
+    { "action": "shell", "resource": "git push", "effect": "deny" },
+    { "action": "shell", "resource": "git tag *", "effect": "deny" },
+    { "action": "shell", "resource": "git reset --hard*", "effect": "deny" },
+    { "action": "shell", "resource": "git rebase *", "effect": "deny" },
+    { "action": "shell", "resource": "git commit --amend*", "effect": "deny" },
+    { "action": "shell", "resource": "git checkout -- *", "effect": "deny" },
+    { "action": "shell", "resource": "git clean *", "effect": "deny" },
+    { "action": "shell", "resource": "git branch -D *", "effect": "deny" },
+    { "action": "shell", "resource": "gh pr *", "effect": "deny" },
+    { "action": "shell", "resource": "gh release *", "effect": "deny" },
+    { "action": "shell", "resource": "gh repo *", "effect": "deny" },
+    { "action": "shell", "resource": "gh issue delete*", "effect": "deny" },
+    { "action": "shell", "resource": "gh issue transfer*", "effect": "deny" },
+    { "action": "shell", "resource": "gh issue lock*", "effect": "deny" },
+    { "action": "shell", "resource": "gh api *-X DELETE*", "effect": "deny" },
+    { "action": "shell", "resource": "gh api *--method DELETE*", "effect": "deny" },
+    { "action": "shell", "resource": "gh label delete*", "effect": "deny" },
+    { "action": "shell", "resource": "gh secret *", "effect": "deny" },
+    { "action": "shell", "resource": "gh workflow *", "effect": "deny" },
+
+    // 4. Filesystem & Python execution: always through uv.
+    { "action": "shell", "resource": "rm -rf /*", "effect": "deny" },
+    { "action": "shell", "resource": "rm -rf ~*", "effect": "deny" },
+    { "action": "shell", "resource": "sudo *", "effect": "deny" },
+    { "action": "shell", "resource": "pip *", "effect": "deny" },
+    { "action": "shell", "resource": "pip3 *", "effect": "deny" },
+    { "action": "shell", "resource": "python *", "effect": "deny" },
+    { "action": "shell", "resource": "python3 *", "effect": "deny" },
+    { "action": "edit", "resource": "vendor/**", "effect": "deny" },
+    { "action": "edit", "resource": ".opencode/**", "effect": "deny" },
+
+    // 5. External directory confinement.
+    { "action": "external_directory", "resource": "*", "effect": "deny" },
+    { "action": "external_directory", "resource": "/tmp/opencode/*", "effect": "allow" },
+    { "action": "external_directory", "resource": "~/.cache/*", "effect": "allow" },
+    { "action": "external_directory", "resource": "~/.local/share/uv/*", "effect": "allow" },
+    { "action": "external_directory", "resource": "~/.local/share/opencode/tool-output/*", "effect": "allow" },
+    { "action": "external_directory", "resource": "/usr/*", "effect": "allow" },
+    { "action": "edit", "resource": "/usr/*", "effect": "deny" },
+
+    // 6. Keep unrelated global MCPs/skills/subagents out of agent loops.
+    { "action": "execute", "resource": "*", "effect": "deny" },
+    { "action": "chrome-devtools_*", "resource": "*", "effect": "deny" },
+    { "action": "computer-use-linux_*", "resource": "*", "effect": "deny" },
+    { "action": "playwright_*", "resource": "*", "effect": "deny" },
+    { "action": "plaud_*", "resource": "*", "effect": "deny" },
+    { "action": "fastmail_*", "resource": "*", "effect": "deny" },
+    { "action": "linear-offworld_*", "resource": "*", "effect": "deny" },
+    { "action": "docs_*", "resource": "*", "effect": "deny" },
+    { "action": "sheets_*", "resource": "*", "effect": "deny" },
+    { "action": "slides_*", "resource": "*", "effect": "deny" },
+    { "action": "generate_image*", "resource": "*", "effect": "deny" },
+    { "action": "generate_video*", "resource": "*", "effect": "deny" },
+    { "action": "skill", "resource": "model-w*", "effect": "deny" },
+    { "action": "skill", "resource": "email-routine", "effect": "deny" },
+    { "action": "skill", "resource": "chrome-attach", "effect": "deny" },
+    { "action": "skill", "resource": "offworld-packaging", "effect": "deny" },
+    { "action": "subagent", "resource": "model-w*", "effect": "deny" },
+    { "action": "subagent", "resource": "doer", "effect": "deny" },
+    { "action": "subagent", "resource": "general", "effect": "deny" }
+  ]
+}
