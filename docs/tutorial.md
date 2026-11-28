@@ -222,5 +222,72 @@ Untrusted queries are fine: values are always bound; a value PostgreSQL cannot r
 A `float` property never compares with an `int` or `Decimal` one — see [Mixing property types](api.md#mixing-property-types).
 Identifiers come only from your `Schema`; [`Limits`](api.md#limits) bound compilation. Errors name what your `Schema` declares, so give each audience its own `Schema`.
 Limits do not bound execution: set `statement_timeout` (and a row cap) where untrusted queries run.
-**Coming before 0.1.0:** variable-length and recursive paths, `OPTIONAL MATCH`, `WITH`, `EXISTS { ... }` and `NOT`
+## 10. Any number of hops
+A product can be substituted by another, and that one by a third. "Which products can I serve if `MUG` is
+gone, allowing up to two substitutions?" is a variable-length pattern, `[:SUBSTITUTE*1..2]`. Add the table and
+declare just the node and edge this question needs — `product` is the node you already described:
+```sql
+CREATE TABLE substitute (
+    product_sku text REFERENCES product,
+    alternative_sku text REFERENCES product,
+    PRIMARY KEY (product_sku, alternative_sku)
+);
+INSERT INTO substitute VALUES ('MUG', 'LAMP'), ('LAMP', 'BOOK');
+```
+```python
+substitute = Edge("SUBSTITUTE", product, product, source_columns="product_sku",
+                  target_columns="alternative_sku", table="substitute")
+shelf = Schema(nodes=[product], edges=[substitute])
+subs = shelf.to_sql("MATCH (p:Product {sku: 'MUG'})-[:SUBSTITUTE*1..2]->(alt:Product) RETURN alt")
+print(subs.sql)
+print(keys(subs))
+```
+```text output
+SELECT n2."sku"
+FROM "product" AS n2
+WHERE EXISTS (
+  SELECT 1
+  FROM "product" AS n1
+  WHERE n1."sku" = %s::text
+    AND (
+      EXISTS (
+        SELECT 1
+        FROM "substitute" AS r1
+        WHERE r1."product_sku" = n1."sku"
+          AND r1."alternative_sku" = n2."sku"
+      )
+      OR EXISTS (
+        SELECT 1
+        FROM "product" AS n3
+        JOIN "substitute" AS r2 ON r2."alternative_sku" = n3."sku"
+        JOIN "substitute" AS r3 ON r3."product_sku" = n3."sku"
+        WHERE r2."product_sku" = n1."sku"
+          AND r3."alternative_sku" = n2."sku"
+          AND (r2."product_sku", r2."alternative_sku") <> (r3."product_sku", r3."alternative_sku")
+      )
+    )
+)
+[('BOOK',), ('LAMP',)]
+```
+Each length in the bound is one alternative — one hop through the `substitute` rows, or two through an
+intermediate product — and only the keys of `alt` come back, once each. The `<>` line is row uniqueness: one
+path may not walk the same `substitute` row twice, so the two hops must read different rows. The lower end may be omitted
+(`*..2` is `*1..2`), `*2` is `*2..2`, and `*0..0` is the identity: zero hops means both sides are the same node,
+so no edge row is read. A bound that can take a hop must name its relationship type.
+Hops are joins, so every length the bound allows counts against [`max_pattern_size`](api.md#limits) (each hop
+of the one-hop and of the two-hop alternative), and the upper bound against
+`max_path_length`. The join budget is checked first: a query past either raises `LimitExceededError`, never
+partial SQL.
+An open-ended `*` (or `*1..`) has no fixed number of joins, so it waits for the recursive tier; until then it raises
+`UnsupportedCypherError` rather than silently stopping at some depth. The block below is that case, and shows the
+answer it will return:
+<!-- pending: #17 -->
+```python
+reaches = shelf.to_sql("MATCH (p:Product {sku: 'MUG'})-[:SUBSTITUTE*]->(alt:Product) RETURN alt")
+print(keys(reaches))
+```
+```text output
+[('BOOK',), ('LAMP',)]
+```
+**Coming before 0.1.0:** recursive and open-ended paths, `OPTIONAL MATCH`, `WITH`, `EXISTS { ... }` and `NOT`
 patterns, `p.sku IN $skus`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`.

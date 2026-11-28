@@ -20,11 +20,21 @@ rows the occurrences actually use.
 Uniqueness compares two rows, so it is evaluated exactly once, where both aliases are in scope:
 the two occurrences' elements share one group, and a pair whose rows are both the target's own
 row is an outer conjunct.
+
+Relationship uniqueness is per path: no occurrence in one trail (`_ir.BTrail`) may bind a row
+another occurrence of the same declared edge binds. The declared occurrences are compared in their
+group; an expansion's hop is compared against the path's declared occurrences inside each
+alternative's `EXISTS`, because those outer aliases are visible there. Two expansions of one edge
+type in one path cannot share a scope without the recursive tier, so the binder refuses them.
+
+A bounded variable-length relationship is a `BInferred` whose alternatives are its lengths: each
+non-empty alternative is an `EXISTS` over that many joins, an empty one is the zero-hop equality
+of the two endpoints, and the alternatives are ORed.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
 from ._ir import (
@@ -44,6 +54,7 @@ from ._ir import (
     BOwner,
     BRel,
     BRelRef,
+    BTrail,
     BValue,
     BXor,
     Carrier,
@@ -188,9 +199,9 @@ class Exists:
 
 @dataclass(frozen=True, slots=True)
 class AnyOf:
-    """Alternative `EXISTS` bodies, ORed: one per distinct inferred path."""
+    """Alternative `EXISTS` bodies or a zero-hop equality, ORed: one per path length."""
 
-    items: tuple[Exists, ...]
+    items: tuple[SqlExpr | Exists, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,24 +269,34 @@ class _Planner:
         self._target = bound.target.id
         self._nodes = {node.id: node for node in bound.nodes}
         self._rels = {rel.id: rel for rel in bound.rels}
-        self._detached = frozenset(
-            rel.id for pair in self._uniqueness_pairs() for rel in pair if _row_varies(rel)
-        )
-        self._rel_alias: dict[int, str] = {}
-        index = 0
-        for rel in bound.rels:
-            if self.own_row(rel):
-                index += 1
-                self._rel_alias[rel.id] = f"r{index}"
         for inferred in bound.inferred:
             for path in inferred.alternatives:
                 for node in path.nodes:
                     self._nodes[node.id] = node
                 for rel in path.rels:
                     self._rels[rel.id] = rel
-                    if rel.carrier is Carrier.OWN:
-                        index += 1
-                        self._rel_alias[rel.id] = f"r{index}"
+        self._inferred_trail: dict[int, BTrail] = {}
+        for trail in bound.trails:
+            for index in trail.expansions:
+                self._inferred_trail[index] = trail
+        scopes: list[list[BRel]] = [list(bound.rels)]
+        for trail in bound.trails:
+            for index in trail.expansions:
+                for path in bound.inferred[index].alternatives:
+                    scopes.append([*trail.rels, *path.rels])
+        self._detached = frozenset(
+            rel.id
+            for scope in scopes
+            for pair in _identity_pairs(scope)
+            for rel in pair
+            if _row_varies(rel)
+        )
+        self._rel_alias: dict[int, str] = {}
+        index = 0
+        for rel in self._rels.values():
+            if self.own_row(rel):
+                index += 1
+                self._rel_alias[rel.id] = f"r{index}"
 
     # ---------------------------------------------------------------- the outer SELECT
 
@@ -287,6 +308,7 @@ class _Planner:
         where.extend(self._outer_where())
         where.extend(self._outer_links())
         where.extend(self._group_predicates())
+        where.extend(self._outer_paths())
         where.extend(self._outer_uniqueness())
         return Select(columns, self._bound.target.node_type.table, alias, tuple(where))
 
@@ -318,11 +340,19 @@ class _Planner:
 
     def _outer_uniqueness(self) -> list[SqlExpr]:
         """Pairs of occurrences that are both the target's own row: no group holds them."""
-        return [
-            self._uniqueness(first, second)
+        pairs = [
+            (first, second)
             for first, second in self._uniqueness_pairs()
             if not self._parts(first) and not self._parts(second)
         ]
+        pairs.extend(
+            (first, second)
+            for trail in self._bound.trails
+            for first, second in _identity_pairs(trail.rels)
+            if not (first.declared and second.declared)
+            if not self._parts(first) and not self._parts(second)
+        )
+        return [self._uniqueness(first, second) for first, second in pairs]
 
     def own_row(self, rel: BRel) -> bool:
         """Whether `rel` is planned as a row of its own, under an `r<i>` alias."""
@@ -342,12 +372,13 @@ class _Planner:
     def _group_predicates(self) -> list[Conjunct]:
         items: list[Conjunct] = []
         for members, rels in self._components():
-            inferred = [
-                inferred
-                for inferred in self._bound.inferred
-                if inferred.left in members or inferred.right in members
-            ]
+            trails = self._component_trails(members, rels)
             elements = _element_set(members, rels)
+            inferred = [
+                (index, self._bound.inferred[index])
+                for trail in trails
+                for index in trail.expansions
+            ]
             group = _GroupBuilder(
                 self,
                 members,
@@ -355,10 +386,50 @@ class _Planner:
                 properties=self._group_expressions(self._bound.properties, elements),
                 predicates=self._group_expressions(tuple(_conjuncts(self._bound.where)), elements),
                 inferred=inferred,
+                uniqueness=self.trail_uniqueness(trails) + self.uniqueness_in(rels),
             ).build()
             if group is not None:
                 items.append(Exists(group))
         return items
+
+    def _component_trails(self, members: list[int], rels: list[BRel]) -> list[BTrail]:
+        """The trails that meet in one group: a declared rel or an expansion endpoint is in it."""
+        rel_ids = {rel.id for rel in rels}
+        member_ids = set(members)
+        return [
+            trail
+            for trail in self._bound.trails
+            if any(rel.id in rel_ids for rel in trail.rels)
+            or any(
+                end in member_ids
+                for index in trail.expansions
+                for end in (
+                    self._bound.inferred[index].left,
+                    self._bound.inferred[index].right,
+                )
+            )
+        ]
+
+    def _outer_paths(self) -> list[Conjunct]:
+        """Expansions whose whole trail is the target's own row: no group can hold them."""
+        items: list[Conjunct] = []
+        for index, inferred in enumerate(self._bound.inferred):
+            trail = self._inferred_trail[index]
+            if not self._trail_is_outer(trail):
+                continue
+            rendered = self.inferred_expr(inferred, trail.rels)
+            if rendered is not None:
+                items.append(rendered)
+        return items
+
+    def _trail_is_outer(self, trail: BTrail) -> bool:
+        """Whether every occurrence in this trail is the target's own row (so no group holds it)."""
+        if any(self._parts(rel) for rel in trail.rels):
+            return False
+        return all(
+            inferred.left == self._target and inferred.right == self._target
+            for inferred in (self._bound.inferred[index] for index in trail.expansions)
+        )
 
     def _group_expressions(
         self, expressions: tuple[BExpr, ...], elements: set[_Element]
@@ -429,13 +500,8 @@ class _Planner:
     # ---------------------------------------------------------------- uniqueness
 
     def _uniqueness_pairs(self) -> list[tuple[BRel, BRel]]:
-        declared = [rel for rel in self._bound.rels if rel.declared]
-        pairs: list[tuple[BRel, BRel]] = []
-        for index, first in enumerate(declared):
-            for second in declared[index + 1 :]:
-                if _identity(first) == _identity(second):
-                    pairs.append((first, second))
-        return pairs
+        """Pairs of declared occurrences that stand for the same edge: none may share a row."""
+        return _identity_pairs([rel for rel in self._bound.rels if rel.declared])
 
     def _uniqueness(self, first: BRel, second: BRel) -> SqlExpr:
         left = self._keys(first)
@@ -529,19 +595,103 @@ class _Planner:
     def target_alias(self) -> str:
         return self.alias(self._target)
 
-    def inferred_expr(self, inferred: BInferred) -> AnyOf:
-        """One `EXISTS` per alternative path, ORed; each references the two endpoints."""
-        alternatives: list[Exists] = []
+    def inferred_rels(self, index: int) -> tuple[BRel, ...]:
+        """The path's other relationship occurrences: declared rels and inlined chains."""
+        return self._inferred_trail[index].rels
+
+    def inferred_expr(self, inferred: BInferred, trail_rels: tuple[BRel, ...]) -> Conjunct | None:
+        """One `EXISTS` per alternative path, ORed; each references the two endpoints.
+
+        An empty alternative is the zero-hop case: the two endpoints are the same row, so it
+        becomes their key equality, or nothing at all when they are already one pattern node.
+        Every non-empty alternative also compares its hops with `trail_rels`, whose aliases the
+        enclosing scope makes visible here.
+        """
+        branches: list[SqlExpr | Exists] = []
         for path in inferred.alternatives:
+            if not path.rels:
+                same = self.same_row(inferred.left, inferred.right)
+                if same is None:
+                    # Zero hops always hold: the zero-length alternative satisfies the whole
+                    # expansion, so longer alternatives add nothing.
+                    return None
+                branches.append(same)
+                continue
+            uniqueness = self.path_uniqueness(list(path.rels), trail_rels)
             group = _GroupBuilder(
                 self,
                 [node.id for node in path.nodes],
                 list(path.rels),
                 outer=(self.alias(inferred.left), self.alias(inferred.right)),
+                uniqueness=uniqueness,
             ).build()
             if group is not None:
-                alternatives.append(Exists(group))
-        return AnyOf(tuple(alternatives))
+                branches.append(Exists(group))
+            else:
+                branches.append(_and((self.chain_predicate(path.rels), *uniqueness)))
+        if not branches:
+            return Bool(ConstValue.FALSE)
+        return branches[0] if len(branches) == 1 else AnyOf(tuple(branches))
+
+    def chain_predicate(self, rels: tuple[BRel, ...]) -> SqlExpr:
+        """A path with no element to join: just its equalities, one disjunction per hop."""
+        return _and(
+            tuple(
+                Or(tuple(self._chain_branch(rel, item) for item in _orientations(rel)))
+                if len(rel.orientations) > 1
+                else self._chain_branch(rel, _orientations(rel)[0])
+                for rel in rels
+            )
+        )
+
+    def _chain_branch(self, rel: BRel, orientation: Orientation) -> SqlExpr:
+        links = self.links(rel, orientation)
+        return _and(tuple(Eq(link.row, link.key) for link in links))
+
+    def path_uniqueness(self, rels: list[BRel], trail_rels: tuple[BRel, ...]) -> list[SqlExpr]:
+        """One path never reads the same edge row twice: an alternative's hops and its trail.
+
+        Every pair of occurrences that stands for the same declared edge must bind two rows: a
+        join table's row compares through its own alias, an edge stored in an end's row through
+        that end's alias, and a hop that may traverse either way through a detached row alias of
+        its own. A hop is compared with the path's declared and inlined occurrences too, whose
+        aliases are visible here; pairs among those are emitted once, by their own group.
+        """
+        hop_ids = {rel.id for rel in rels}
+        pairs: list[tuple[BRel, BRel]] = []
+        seen: set[tuple[int, int]] = set()
+        for first, second in _identity_pairs([*trail_rels, *rels]):
+            if first.id not in hop_ids and second.id not in hop_ids:
+                continue
+            key = (first.id, second.id)
+            if key in seen:
+                continue
+            seen.add(key)
+            pairs.append((first, second))
+        return [self._uniqueness(first, second) for first, second in pairs]
+
+    def trail_uniqueness(self, trails: list[BTrail]) -> list[SqlExpr]:
+        """Pairs of non-hop occurrences in one path; both of their rows are visible here.
+
+        Pairs of two declared occurrences are emitted once, by `uniqueness_in`; an inlined
+        inferred chain has no group of its own, so its pairs with a declared occurrence live here.
+        """
+        return [
+            self._uniqueness(first, second)
+            for trail in trails
+            for first, second in _identity_pairs(trail.rels)
+            if not (first.declared and second.declared)
+        ]
+
+    def same_row(self, left: int, right: int) -> SqlExpr | None:
+        """`left` and `right` are the same node row; `None` when that is already true."""
+        if left == right:
+            return None
+        pairs = tuple(
+            Eq(ColRef(self.alias(left), column), ColRef(self.alias(right), column))
+            for column in self._nodes[left].node_type.key
+        )
+        return pairs[0] if len(pairs) == 1 else And(pairs)
 
     # ---------------------------------------------------------------- IR → plan
 
@@ -611,7 +761,8 @@ class _GroupBuilder:
         outer: tuple[str, ...] | None = None,
         properties: list[SqlExpr] | None = None,
         predicates: list[SqlExpr] | None = None,
-        inferred: list[BInferred] | None = None,
+        inferred: list[tuple[int, BInferred]] | None = None,
+        uniqueness: list[SqlExpr] | None = None,
     ) -> None:
         self._planner = planner
         self._node_ids = sorted(node_ids)
@@ -619,6 +770,7 @@ class _GroupBuilder:
         self._properties = properties or []
         self._predicates = predicates or []
         self._inferred = inferred or []
+        self._uniqueness = uniqueness or []
         self._outer = frozenset(outer) if outer is not None else frozenset({planner.target_alias()})
         self._present: set[tuple[str, int]] = set()
         self._aliases: set[str] = set()
@@ -645,8 +797,11 @@ class _GroupBuilder:
         self._leftovers()
         self._where.extend(self._properties)
         self._where.extend(self._predicates)
-        self._where.extend(self._planner.inferred_expr(inferred) for inferred in self._inferred)
-        self._where.extend(self._planner.uniqueness_in(self._rels))
+        for index, inferred in self._inferred:
+            rendered = self._planner.inferred_expr(inferred, self._planner.inferred_rels(index))
+            if rendered is not None:
+                self._where.append(rendered)
+        self._where.extend(self._uniqueness)
         return Group(self._table, self._alias, tuple(self._joins), tuple(self._where))
 
     # ---------------------------------------------------------------- joining
@@ -786,6 +941,17 @@ def _row_varies(rel: BRel) -> bool:
 
 def _identity(rel: BRel) -> tuple[str, str, str]:
     return (rel.edge_type.type, rel.edge_type.source.label, rel.edge_type.target.label)
+
+
+def _identity_pairs(rels: Iterable[BRel]) -> list[tuple[BRel, BRel]]:
+    """Every pair of occurrences that stand for the same declared edge, in written order."""
+    items = list(rels)
+    return [
+        (first, second)
+        for index, first in enumerate(items)
+        for second in items[index + 1 :]
+        if _identity(first) == _identity(second)
+    ]
 
 
 def _element_set(members: list[int], rels: list[BRel]) -> set[_Element]:

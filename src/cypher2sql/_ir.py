@@ -147,11 +147,30 @@ class BPath:
 
 @dataclass(frozen=True, slots=True)
 class BInferred:
-    """An untyped/undirected relationship resolved to every shortest declared path."""
+    """A relationship with no single edge of its own: one alternative per way it can hold.
+
+    An untyped/undirected `--` resolved to every shortest declared path, or a typed bounded
+    expansion `[*a..b]` resolved to one chain per length whose label walk lands on the right
+    endpoint (an empty chain is the zero-hop alternative: both ends are one node).
+    """
 
     left: int
     right: int
     alternatives: tuple[BPath, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BTrail:
+    """One path's relationship occurrences: its declared rels, its inlined chains, its expansions.
+
+    Relationship uniqueness is per path: no two occurrences in one trail may bind the same row.
+    `rels` are the occurrences planned in the path's own scope (declared relationships and the
+    hops of a single inferred path, inlined), `expansions` index `Bound.inferred`; an expansion's
+    hops live in its alternatives, each its own `EXISTS`.
+    """
+
+    rels: tuple[BRel, ...]
+    expansions: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,6 +286,7 @@ class Bound:
     nodes: tuple[BNode, ...]
     rels: tuple[BRel, ...]
     inferred: tuple[BInferred, ...]
+    trails: tuple[BTrail, ...]
     properties: tuple[BExpr, ...]
     where: BExpr
     values: tuple[object, ...]

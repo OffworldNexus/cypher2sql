@@ -255,12 +255,20 @@ def test_undirected_incoming_and_anonymous_relationships_parse() -> None:
 
 
 def test_unsupported_relationship_forms_point_at_the_offending_token() -> None:
-    with pytest.raises(UnsupportedCypherError, match="a variable-length relationship"):
-        parse_query("MATCH (c:Customer)-[:PLACED*1..2]->(o:Order) RETURN c")
     with pytest.raises(UnsupportedCypherError, match="a relationship with several types"):
         parse_query("MATCH (c:Customer)-[:PLACED|WROTE]->(o:Order) RETURN c")
     with pytest.raises(CypherSyntaxError, match="a relationship cannot point both ways"):
         parse_query("MATCH (c:Customer)<-[:PLACED]->(o:Order) RETURN c")
+
+
+def test_a_bounded_length_is_parsed_into_hop_bounds() -> None:
+    path = match_of("MATCH (c:Customer)-[:PLACED*1..2]->(o:Order) RETURN c").paths[0]
+    relationship = path.elements[1]
+
+    assert isinstance(relationship, RelPat)
+    assert relationship.length is not None
+    assert (relationship.length.min, relationship.length.max) == (1, 2)
+    assert relationship.length.span == (27, 32)
 
 
 def test_create_is_parsed_into_its_own_clause() -> None:

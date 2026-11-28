@@ -37,6 +37,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import cast
 
 from ._ast import (
     And,
@@ -48,6 +49,7 @@ from ._ast import (
     HasLabel,
     IsNull,
     LabelRef,
+    Length,
     Lit,
     Match,
     Name,
@@ -109,6 +111,7 @@ from ._ir import (
     BPath,
     BRel,
     BRelRef,
+    BTrail,
     BValue,
     BXor,
     Carrier,
@@ -173,9 +176,15 @@ class _RelSlot:
 
     pattern: RelPat
     type_name: Name | None
+    path: int
     left: int
     right: int
     candidates: tuple[EdgeType, ...]
+    unsat: bool = False
+
+
+#: One expansion path: each hop as the declared edge plus the orientations that traverse it.
+type _Chain = tuple[tuple[EdgeType, frozenset[Orientation]], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,7 +202,18 @@ class _PathResolution:
     alternatives: tuple[tuple[tuple[EdgeType, Orientation], ...], ...]
 
 
-type _Resolution = _EdgeResolution | _PathResolution
+@dataclass(frozen=True, slots=True)
+class _ExpansionResolution:
+    """Every path length a bounded `[*a..b]` stands for, left to right.
+
+    One chain per length that lands on the right endpoint; an empty chain is the zero-hop
+    alternative, where the two endpoints are the same node and no edge row is read.
+    """
+
+    alternatives: tuple[_Chain, ...]
+
+
+type _Resolution = _EdgeResolution | _PathResolution | _ExpansionResolution
 
 
 class _Binder:
@@ -217,6 +237,7 @@ class _Binder:
         self._resolutions: list[_Resolution] = []
         self._variables: dict[str, BNode] = {}
         self._rel_vars: dict[str, tuple[BRel | None, RelPat]] = {}
+        self._inferred_slot: dict[int, int] = {}
         self._inline = True
 
     # ---------------------------------------------------------------- the query
@@ -252,7 +273,7 @@ class _Binder:
                 "a query must end with RETURN", query=self._text, span=query.span
             )
         pattern = matches[0] if matches else None
-        nodes, rels, inferred, properties, variables = self._pattern(pattern)
+        nodes, rels, inferred, trails, properties, variables, unsat = self._pattern(pattern)
         target = variables.get(target_return.var.text)
         if target is None:
             raise CypherSemanticError(
@@ -261,12 +282,16 @@ class _Binder:
                 span=target_return.var.span,
                 hint=_DECLARE_IN_MATCH,
             )
+        if unsat:
+            # An empty interval cannot match: `WHERE FALSE`, with no `EXISTS` and no parameter
+            # left behind (every value bound while validating the pattern is dropped with it).
+            return Bound(target, (), (), (), (), (), BConst(ConstValue.FALSE), ())
         where = (
             self._condition(pattern.where.expr)
             if pattern is not None and pattern.where is not None
             else BConst(ConstValue.TRUE)
         )
-        return Bound(target, nodes, rels, inferred, properties, where, tuple(self._values))
+        return Bound(target, nodes, rels, inferred, trails, properties, where, tuple(self._values))
 
     def _pattern(
         self, clause: Match | None
@@ -274,12 +299,14 @@ class _Binder:
         tuple[BNode, ...],
         tuple[BRel, ...],
         tuple[BInferred, ...],
+        tuple[BTrail, ...],
         tuple[BExpr, ...],
         dict[str, BNode],
+        bool,
     ]:
-        """Flatten, resolve and build the pattern; returns the bound parts and named nodes."""
+        """Flatten, resolve and build the pattern; the parts, names, trails and satisfiability."""
         if clause is None:
-            return (), (), (), (), {}
+            return (), (), (), (), (), {}, True
         elements = sum(len(path.elements) for path in clause.paths)
         limit = self._schema.limits.max_pattern_size
         if elements > limit:
@@ -289,8 +316,18 @@ class _Binder:
                 span=clause.span,
             )
         self._flatten(clause)
+        charged = self._check_expansions(elements, clause)
         self._infer()
-        return self._build(clause, limit)
+        nodes, rels, inferred, trails, properties, variables = self._build(clause, limit, charged)
+        return (
+            nodes,
+            rels,
+            inferred,
+            trails,
+            properties,
+            variables,
+            any(slot.unsat for slot in self._rel_slots),
+        )
 
     # ---------------------------------------------------------------- flattening
 
@@ -298,14 +335,21 @@ class _Binder:
         """Turn the paths into node and relationship slots, reusing a variable's slot.
 
         Every label and type position is resolved here, before inference, so a `$param` selector
-        is already the declared name the rest of the binder reasons about.
+        is already the declared name the rest of the binder reasons about. A relationship whose
+        length is exactly `*0..0` adds no slot: its right node *is* its left node.
         """
         variables: dict[str, int] = {}
+        zero_relationships: set[tuple[int, int]] = set()
         for path_index, path in enumerate(clause.paths):
             for index, element in enumerate(path.elements):
                 if not isinstance(element, NodePat):
                     continue
                 key = (path_index, index)
+                left_key = _zero_left_key(path.elements, path_index, index)
+                if left_key is not None:
+                    zero_relationships.add((path_index, index - 1))
+                    self._unify_zero_node(key, left_key, element, variables)
+                    continue
                 reused = element.var.text if element.var is not None else None
                 slot = _NodeSlot(element, self._node_label(element))
                 if reused is not None and reused in variables:
@@ -330,17 +374,143 @@ class _Binder:
                             span=element.var.span,
                         )
                     relation_variables.add(element.var.text)
+                if (path_index, index) in zero_relationships:
+                    self._zero_relationship(element)
+                    continue
                 type_name = self._rel_type(element)
+                unsat = self._check_length(element, type_name)
                 self._rel_slot_by_key[(path_index, index)] = len(self._rel_slots)
                 self._rel_slots.append(
                     _RelSlot(
                         element,
                         type_name,
+                        path_index,
                         self._node_slot_by_key[(path_index, index - 1)],
                         self._node_slot_by_key[(path_index, index + 1)],
                         self._candidate_edges(type_name),
+                        unsat,
                     )
                 )
+
+    def _unify_zero_node(
+        self,
+        key: tuple[int, int],
+        left_key: tuple[int, int],
+        element: NodePat,
+        variables: dict[str, int],
+    ) -> None:
+        """`*0..0` between two node patterns: the right one is the left node's occurrence."""
+        first = self._node_slot_by_key[left_key]
+        slot = self._node_slots[first]
+        label = self._node_label(element)
+        if label is not None:
+            if slot.label is not None and slot.label.text != label.text:
+                raise CypherSemanticError(
+                    "a zero-length path makes both ends one node, but "
+                    f":{slot.label.text} and :{label.text} are different node types",
+                    query=self._text,
+                    span=label.span,
+                    hint="give both ends the same label, or use a bound of at least one hop",
+                )
+            if slot.label is None:
+                slot.label = label
+        self._node_slot_by_key[key] = first
+        if element.var is not None:
+            bound = variables.get(element.var.text)
+            if bound is not None and bound != first:
+                raise UnsupportedCypherError(
+                    "a zero-length relationship cannot join a variable already bound elsewhere",
+                    query=self._text,
+                    span=element.var.span,
+                    hint="write the same node position on both sides",
+                )
+            variables[element.var.text] = first
+
+    def _zero_relationship(self, element: RelPat) -> None:
+        """A `*0..0` relationship reads no row; a written type must still be declared."""
+        self._reject_length_properties(element)
+        self._rel_type(element)
+
+    def _reject_length_properties(self, element: RelPat) -> None:
+        if element.props:
+            raise UnsupportedCypherError(
+                "a property map on a variable-length relationship is not supported yet",
+                query=self._text,
+                span=element.span,
+                hint="write one relationship per hop, or filter the nodes at either end",
+            )
+
+    def _check_length(self, element: RelPat, type_name: Name | None) -> bool:
+        """Validate a bounded expansion; return whether its interval is empty."""
+        length = element.length
+        if length is None:
+            return False
+        self._reject_length_properties(element)
+        if type_name is None:
+            raise UnsupportedCypherError(
+                "a variable-length relationship needs a relationship type",
+                query=self._text,
+                span=element.span,
+                hint="write -[:TYPE*1..2]- so every hop is one declared edge",
+            )
+        if length.max is None:
+            raise UnsupportedCypherError(
+                "an open-ended variable-length relationship is not supported yet",
+                query=self._text,
+                span=length.span,
+                hint="open-ended paths need the recursive tier, which is not built yet; "
+                "write a bound such as *1..3",
+            )
+        return length.min > length.max
+
+    def _check_expansions(self, elements: int, clause: Match) -> int:
+        """Bound every expansion's emitted hops before any alternative is built.
+
+        The plan writes one `EXISTS` per length in `min..max`, and a `k`-hop chain is `2k-1`
+        elements (k edges and k-1 intermediate nodes; zero hops emit nothing). An expansion
+        therefore stands for `sum(2k-1)` over the lengths it allows — every alternative, not just
+        the longest — and the join budget is the declared pattern plus that sum over every
+        expansion of every path. Returns that charged total, so the late re-check adds only what
+        the untyped relationships' inferred alternatives can still contribute.
+        Checked once here, before the path length, so a query past both names `max_pattern_size`;
+        its span is the bound that pushes the running total over, not the whole `MATCH`.
+        """
+        limit = self._schema.limits.max_pattern_size
+        path_limit = self._schema.limits.max_path_length
+        contributions: list[tuple[Length, int]] = []
+        for path_index in range(len(clause.paths)):
+            for slot in self._rel_slots:
+                length = slot.pattern.length
+                if slot.path != path_index or length is None or slot.unsat or not length.max:
+                    continue
+                contributions.append((length, _expansion_size(length)))
+        total = elements + sum(size for _, size in contributions)
+        running = elements
+        crossing: tuple[Length, int] | None = None
+        for length, size in contributions:
+            running += size
+            if crossing is None and running > limit:
+                crossing = (length, size)
+        if crossing is not None:
+            length, size = crossing
+            raise LimitExceededError(
+                f"pattern has {total} elements; max_pattern_size is {limit}",
+                query=self._text,
+                span=length.span,
+                hint=f"this bound stands for {size} elements; write a shorter bound, "
+                "or raise Limits(max_pattern_size=...)",
+            )
+        for length, _ in contributions:
+            reach = cast(int, length.max)
+            if reach > path_limit:
+                raise LimitExceededError(
+                    f"variable-length path reaches {reach} relationships; "
+                    f"max_path_length is {path_limit}",
+                    query=self._text,
+                    span=length.span,
+                    hint=f"raise Limits(max_path_length={reach}) or write a shorter bound",
+                )
+        return total
 
     def _check_reused_label(self, first: Name | None, second: _NodeSlot) -> None:
         label = second.label
@@ -483,16 +653,32 @@ class _Binder:
     def _narrow(self) -> bool:
         changed = False
         for index, slot in enumerate(self._rel_slots):
-            narrowed = tuple(
-                edge
-                for edge in slot.candidates
-                if _connects(
-                    edge,
-                    self._node_candidates[slot.left],
-                    self._node_candidates[slot.right],
-                    slot.pattern.direction,
+            if slot.unsat:
+                continue
+            length_variants = _lengths(slot.pattern.length)
+            if length_variants is None:
+                narrowed = tuple(
+                    edge
+                    for edge in slot.candidates
+                    if _connects(
+                        edge,
+                        self._node_candidates[slot.left],
+                        self._node_candidates[slot.right],
+                        slot.pattern.direction,
+                    )
                 )
-            )
+            else:
+                narrowed = tuple(
+                    edge
+                    for edge in slot.candidates
+                    if _expansion_connects(
+                        edge,
+                        slot.pattern.direction,
+                        length_variants,
+                        self._node_candidates[slot.left],
+                        self._node_candidates[slot.right],
+                    )
+                )
             if narrowed != self._rel_allowed[index]:
                 self._rel_allowed[index] = narrowed
                 changed = True
@@ -505,13 +691,33 @@ class _Binder:
                 if (
                     index not in (relation.left, relation.right)
                     or not self._rel_allowed[slot_index]
+                    or relation.unsat
                 ):
                     continue
                 constrained = True
+                length_variants = _lengths(relation.pattern.length)
                 for edge in self._rel_allowed[slot_index]:
-                    allowed.extend(
-                        _endpoint_types(edge, index == relation.left, relation.pattern.direction)
+                    if length_variants is None:
+                        allowed.extend(
+                            _endpoint_types(
+                                edge, index == relation.left, relation.pattern.direction
+                            )
+                        )
+                        continue
+                    starts, ends = _expansion_ends(
+                        edge,
+                        relation.pattern.direction,
+                        length_variants,
+                        self._node_candidates[relation.left],
+                        self._node_candidates[relation.right],
                     )
+                    if index == relation.left and index == relation.right:
+                        end_labels = {node.label for node in ends}
+                        allowed.extend(node for node in starts if node.label in end_labels)
+                    elif index == relation.left:
+                        allowed.extend(starts)
+                    else:
+                        allowed.extend(ends)
             if not constrained:
                 continue
             narrowed_nodes = _only(self._node_candidates[index], allowed)
@@ -526,6 +732,8 @@ class _Binder:
         return self._schema.nodes
 
     def _resolve(self, slot: _RelSlot, index: int) -> _Resolution:
+        if slot.unsat:
+            return _PathResolution(())
         allowed = self._rel_allowed[index]
         if len(allowed) > 1:
             subject = (
@@ -542,10 +750,27 @@ class _Binder:
             )
         if len(allowed) == 1:
             edge = allowed[0]
+            if slot.pattern.length is not None:
+                return _ExpansionResolution(
+                    self._expansion_alternatives(edge, slot.pattern.length, slot)
+                )
             return _EdgeResolution(edge, self._orientations(edge, slot))
         left = self._node_candidates[slot.left][0]
         right = self._node_candidates[slot.right][0]
         return _PathResolution(self._paths.paths(left, right, slot.pattern))
+
+    def _expansion_alternatives(
+        self, edge: EdgeType, length: Length, slot: _RelSlot
+    ) -> tuple[_Chain, ...]:
+        """One chain per length whose label walk lands on the resolved right endpoint."""
+        left = self._node_candidates[slot.left][0].label
+        right = self._node_candidates[slot.right][0].label
+        chains: list[_Chain] = []
+        for depth in range(length.min, cast(int, length.max) + 1):
+            walked = _walk(edge, slot.pattern.direction, left, depth)
+            if walked is not None and walked[1] == right:
+                chains.append(walked[0])
+        return tuple(chains)
 
     def _orientations(self, edge: EdgeType, slot: _RelSlot) -> frozenset[Orientation]:
         left = self._node_candidates[slot.left][0].label
@@ -597,11 +822,12 @@ class _Binder:
     # ---------------------------------------------------------------- building
 
     def _build(
-        self, clause: Match, limit: int
+        self, clause: Match, limit: int, charged: int
     ) -> tuple[
         tuple[BNode, ...],
         tuple[BRel, ...],
         tuple[BInferred, ...],
+        tuple[BTrail, ...],
         tuple[BExpr, ...],
         dict[str, BNode],
     ]:
@@ -612,6 +838,7 @@ class _Binder:
         nodes: list[BNode] = []
         rels: list[BRel] = []
         inferred: list[BInferred] = []
+        trails: list[BTrail] = []
         properties: list[BExpr] = []
         variables: dict[str, BNode] = {}
         built: dict[int, BNode] = {}
@@ -619,6 +846,8 @@ class _Binder:
         next_node = 0
         next_rel = 0
         for path_index, path in enumerate(clause.paths):
+            trail_rels: list[BRel] = []
+            trail_expansions: list[int] = []
             for index, element in enumerate(path.elements):
                 match element:
                     case NodePat():
@@ -635,7 +864,14 @@ class _Binder:
                             self._declare(element.var, element.var.text in self._rel_vars)
                             variables[element.var.text] = node
                     case RelPat():
-                        slot_index = self._rel_slot_by_key[(path_index, index)]
+                        slot_index = self._rel_slot_by_key.get((path_index, index))
+                        if slot_index is None:
+                            # `*0..0`: the right node is already the left node, no row read.
+                            if element.var is not None:
+                                self._declare(element.var, element.var.text in variables)
+                                self._rel_vars[element.var.text] = (None, element)
+                            continue
+                        rels_before, inferred_before = len(rels), len(inferred)
                         next_node, next_rel = self._relationship(
                             path_index,
                             index,
@@ -648,29 +884,99 @@ class _Binder:
                             next_node,
                             next_rel,
                         )
+                        trail_rels.extend(rels[rels_before:])
+                        for created_index in range(inferred_before, len(inferred)):
+                            trail_expansions.append(created_index)
+                            self._inferred_slot[created_index] = slot_index
                         if element.var is not None:
                             self._declare(element.var, element.var.text in variables)
                             resolution = self._resolutions[slot_index]
                             created = rels[-1] if isinstance(resolution, _EdgeResolution) else None
                             self._rel_vars[element.var.text] = (created, element)
-        if len(nodes) + len(rels) > limit:
+            trails.append(BTrail(tuple(trail_rels), tuple(trail_expansions)))
+        self._reject_shared_inferred_rows(trails, inferred)
+        # Expansions were charged exactly by `_check_expansions`; what can still grow here is an
+        # untyped relationship's inferred alternatives, each emitting its own `EXISTS`.
+        total = charged + sum(
+            len(alternative.nodes) + len(alternative.rels)
+            for index, relation in enumerate(inferred)
+            if not self._expanding(index)
+            for alternative in relation.alternatives
+        )
+        if total > limit:
             raise LimitExceededError(
-                f"pattern has {len(nodes) + len(rels)} elements; max_pattern_size is {limit}",
+                f"pattern has {total} elements; max_pattern_size is {limit}",
                 query=self._text,
                 span=clause.span,
             )
-        for relation in inferred:
-            for alternative in relation.alternatives:
-                total = len(nodes) + len(rels) + len(alternative.nodes) + len(alternative.rels)
-                if total > limit:
-                    raise LimitExceededError(
-                        f"pattern has {total} elements; max_pattern_size is {limit}",
-                        query=self._text,
-                        span=clause.span,
-                    )
         nodes.sort(key=lambda node: node.id)
         self._variables = variables
-        return tuple(nodes), tuple(rels), tuple(inferred), tuple(properties), variables
+        return (
+            tuple(nodes),
+            tuple(rels),
+            tuple(inferred),
+            tuple(trails),
+            tuple(properties),
+            variables,
+        )
+
+    def _reject_shared_inferred_rows(self, trails: list[BTrail], inferred: list[BInferred]) -> None:
+        """Refuse two inferred occurrences of one edge type in one path.
+
+        Each inferred occurrence's alternatives are separate `EXISTS` bodies, so their hop rows
+        cannot be compared: two of them could both read the same row and return it. The recursive
+        tier (#17) is what makes one row stream for a whole path; until then the pattern is
+        refused rather than compiled with a missing uniqueness check.
+        """
+        for trail in trails:
+            occurrences: list[tuple[int, tuple[tuple[str, str, str], ...]]] = [
+                (
+                    index,
+                    tuple(
+                        dict.fromkeys(
+                            _edge_identity(rel.edge_type)
+                            for path in inferred[index].alternatives
+                            for rel in path.rels
+                        )
+                    ),
+                )
+                for index in trail.expansions
+            ]
+            for position, (first, left) in enumerate(occurrences):
+                for second, right in occurrences[position + 1 :]:
+                    shared = set(left) & set(right)
+                    if not shared:
+                        continue
+                    # Written order, never set order: the same query names the same type.
+                    name = next(identity[0] for identity in left if identity in shared)
+                    first_expanding = self._expanding(first)
+                    second_expanding = self._expanding(second)
+                    if first_expanding and second_expanding:
+                        what = f"two variable-length [:{name}] relationships"
+                        culprit = first
+                    elif first_expanding or second_expanding:
+                        what = (
+                            f"a variable-length [:{name}] relationship and another inferred "
+                            f"[:{name}] path"
+                        )
+                        culprit = first if first_expanding else second
+                    else:
+                        what = f"two inferred [:{name}] relationships"
+                        culprit = second
+                    slot = self._rel_slots[self._inferred_slot[culprit]]
+                    length = slot.pattern.length
+                    raise UnsupportedCypherError(
+                        f"a path with {what} is not supported yet",
+                        query=self._text,
+                        span=length.span if length is not None else slot.pattern.span,
+                        hint="every relationship in one path must bind a different row, and two "
+                        "inferred relationships cannot share that check yet; this needs the "
+                        "recursive tier, which is not built yet",
+                    )
+
+    def _expanding(self, index: int) -> bool:
+        """Whether these inferred alternatives are the lengths of a `[*a..b]`."""
+        return self._rel_slots[self._inferred_slot[index]].pattern.length is not None
 
     def _declare(self, name: Name, clash: bool) -> None:
         """A node may be named twice in one pattern; a node and a relationship may not share."""
@@ -698,12 +1004,20 @@ class _Binder:
     ) -> tuple[int, int]:
         """Build the nodes and edges one relationship element stands for."""
         slot_index = self._rel_slot_by_key[(path_index, index)]
-        resolution = self._resolutions[slot_index]
-        pattern = self._rel_slots[slot_index].pattern
+        slot = self._rel_slots[slot_index]
         right_slot = self._node_slot_by_key[(path_index, index + 1)]
         right_key = (path_index, index + 1)
         previous = built[self._node_slot_by_key[(path_index, index - 1)]]
         right_id = built[right_slot].id if right_slot in built else None
+        if slot.unsat:
+            # An empty interval matches nothing: reserve the right node so later elements keep
+            # their pattern positions; `bind` turns the whole query into `WHERE FALSE`.
+            if right_id is None:
+                reserved[right_key] = next_node
+                next_node += 1
+            return next_node, next_rel
+        resolution = self._resolutions[slot_index]
+        pattern = slot.pattern
         match resolution:
             case _EdgeResolution(edge=edge, orientations=orientations):
                 if right_id is None:
@@ -730,7 +1044,9 @@ class _Binder:
                     for steps in alternatives:
                         ids = list(range(next_node, next_node + len(steps) - 1))
                         next_node += len(steps) - 1
-                        paths.append(self._chain([previous.id, *ids, right_id], steps, next_rel))
+                        paths.append(
+                            self._chain([previous.id, *ids, right_id], _as_chain(steps), next_rel)
+                        )
                         next_rel += len(steps)
                     inferred.append(BInferred(previous.id, right_id, tuple(paths)))
                 else:
@@ -741,34 +1057,42 @@ class _Binder:
                         right_id = next_node
                         reserved[right_key] = right_id
                         next_node += 1
-                    built_path = self._chain([previous.id, *ids, right_id], steps, next_rel)
+                    built_path = self._chain(
+                        [previous.id, *ids, right_id], _as_chain(steps), next_rel
+                    )
                     next_rel += len(steps)
                     nodes.extend(built_path.nodes)
                     rels.extend(built_path.rels)
+            case _ExpansionResolution(alternatives=chains):
+                if right_id is None:
+                    right_id = next_node
+                    reserved[right_key] = right_id
+                    next_node += 1
+                paths = []
+                for chain in chains:
+                    ids = list(range(next_node, next_node + len(chain) - 1))
+                    next_node += max(len(chain) - 1, 0)
+                    paths.append(self._chain([previous.id, *ids, right_id], chain, next_rel))
+                    next_rel += len(chain)
+                inferred.append(BInferred(previous.id, right_id, tuple(paths)))
         return next_node, next_rel
 
-    def _chain(
-        self, chain: list[int], steps: tuple[tuple[EdgeType, Orientation], ...], first: int
-    ) -> BPath:
+    def _chain(self, chain: list[int], steps: _Chain, first: int) -> BPath:
         """Build the intermediate nodes and edges of one path; `chain` ends at the right node."""
         intermediate: list[BNode] = []
         rels: list[BRel] = []
-        for step_index, (edge, orientation) in enumerate(steps):
+        for step_index, (edge, orientations) in enumerate(steps):
             node_id = chain[step_index + 1]
             if step_index < len(steps) - 1:
-                intermediate.append(
-                    BNode(
-                        node_id,
-                        edge.target if orientation is Orientation.FORWARD else edge.source,
-                    )
-                )
+                edge_end = edge.target if Orientation.FORWARD in orientations else edge.source
+                intermediate.append(BNode(node_id, edge_end))
             rels.append(
                 BRel(
                     first + step_index,
                     edge,
                     chain[step_index],
                     node_id,
-                    frozenset({orientation}),
+                    orientations,
                     carrier(edge),
                     declared=False,
                 )
@@ -1334,6 +1658,116 @@ def _property_name_hint(key: str, properties: Mapping[str, Column]) -> str | Non
     if over is not None:
         return over
     return did_you_mean(key, properties) or _declared_properties_hint(properties)
+
+
+def _zero_left_key(
+    elements: tuple[NodePat | RelPat, ...], path_index: int, index: int
+) -> tuple[int, int] | None:
+    """The node position a `*0..0` relationship makes this node identical to, if any."""
+    if index < 2:
+        return None
+    previous = elements[index - 1]
+    if not isinstance(previous, RelPat) or previous.length is None:
+        return None
+    if previous.length.min != 0 or previous.length.max != 0:
+        return None
+    return (path_index, index - 2)
+
+
+def _lengths(length: Length | None) -> tuple[int, ...] | None:
+    """Every hop count an expansion stands for; `None` when the relationship is one hop.
+
+    The binder refuses an open-ended bound before inference and never resolves an empty interval,
+    so `max` is a real bound wherever this returns lengths.
+    """
+    if length is None:
+        return None
+    return tuple(range(length.min, cast(int, length.max) + 1))
+
+
+def _expansion_size(length: Length) -> int:
+    """The elements one expansion emits: every hop of every length it stands for.
+
+    A `k`-hop chain is `k` edges and `k-1` intermediate nodes. The zero-hop alternative reads no
+    row and emits no element; a bound whose upper end is zero is skipped by the caller.
+    """
+    return sum(2 * depth - 1 for depth in range(max(length.min, 1), cast(int, length.max) + 1))
+
+
+def _edge_identity(edge: EdgeType) -> tuple[str, str, str]:
+    """What makes two occurrences of a relationship stand for the same declared rows."""
+    return (edge.type, edge.source.label, edge.target.label)
+
+
+def _as_chain(steps: tuple[tuple[EdgeType, Orientation], ...]) -> _Chain:
+    """An inferred path's single-orientation hops as an expansion chain."""
+    return tuple((edge, frozenset({orientation})) for edge, orientation in steps)
+
+
+def _hop(
+    edge: EdgeType, direction: Direction, label: str
+) -> tuple[str, frozenset[Orientation]] | None:
+    """One hop of `edge` out of `label`, with the orientations that make it: or `None`."""
+    forward = direction is not Direction.IN and label == edge.source.label
+    backward = direction is not Direction.OUT and label == edge.target.label
+    if forward and backward:
+        return edge.target.label, frozenset({Orientation.FORWARD, Orientation.BACKWARD})
+    if forward:
+        return edge.target.label, frozenset({Orientation.FORWARD})
+    if backward:
+        return edge.source.label, frozenset({Orientation.BACKWARD})
+    return None
+
+
+def _walk(
+    edge: EdgeType, direction: Direction, start: str, depth: int
+) -> tuple[_Chain, str] | None:
+    """Walk `depth` hops of one declared edge from `start`; the chain and the label it lands on."""
+    steps: list[tuple[EdgeType, frozenset[Orientation]]] = []
+    current = start
+    for _ in range(depth):
+        hop = _hop(edge, direction, current)
+        if hop is None:
+            return None
+        current, orientations = hop
+        steps.append((edge, orientations))
+    return tuple(steps), current
+
+
+def _expansion_connects(
+    edge: EdgeType,
+    direction: Direction,
+    lengths: tuple[int, ...],
+    left: tuple[NodeType, ...],
+    right: tuple[NodeType, ...],
+) -> bool:
+    """Whether some length of `edge` leads from a candidate left type to a candidate right one."""
+    starts, _ = _expansion_ends(edge, direction, lengths, left, right)
+    return bool(starts)
+
+
+def _expansion_ends(
+    edge: EdgeType,
+    direction: Direction,
+    lengths: tuple[int, ...],
+    left: tuple[NodeType, ...],
+    right: tuple[NodeType, ...],
+) -> tuple[tuple[NodeType, ...], tuple[NodeType, ...]]:
+    """The candidate start and end types of the chains of `edge` between these endpoints."""
+    starts: list[NodeType] = []
+    ends: list[NodeType] = []
+    right_labels = {node.label for node in right}
+    for depth in lengths:
+        for start in left:
+            walked = _walk(edge, direction, start.label, depth)
+            if walked is None or walked[1] not in right_labels:
+                continue
+            if start not in starts:
+                starts.append(start)
+            end = edge.source if walked[1] == edge.source.label else edge.target
+            if end not in ends:
+                ends.append(end)
+    return tuple(starts), tuple(ends)
 
 
 def _flip(op: Op) -> Op:

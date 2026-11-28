@@ -23,6 +23,7 @@ from ._ast import (
     HasLabel,
     IsNull,
     LabelRef,
+    Length,
     Lit,
     Match,
     Name,
@@ -41,7 +42,13 @@ from ._ast import (
     Where,
     Xor,
 )
-from ._errors import CypherSyntaxError, LimitExceededError, Span, UnsupportedCypherError
+from ._errors import (
+    CypherSyntaxError,
+    LimitExceededError,
+    Span,
+    UnsupportedCypherError,
+    bounded_text,
+)
 from ._lexer import Token, TokenKind, describe
 from ._limits import Limits
 
@@ -299,7 +306,7 @@ class _Parser:
         return Path(tuple(elements), (elements[0].span[0], elements[-1].span[1]))
 
     def _relationship(self) -> RelPat:
-        """`--`, `-->`, `<--`, `-[...]-`, `-[...]->` or `<-[...]-`."""
+        """`--`, `-->`, `<--`, `-[...]-`, `-[...]->`, `<-...]-` or a bounded `*a..b` length."""
         opening = self._peek()
         left = opening.kind is TokenKind.LT
         if left:
@@ -309,6 +316,7 @@ class _Parser:
             self._expect(TokenKind.MINUS)
         var: Name | None = None
         types: tuple[LabelRef, ...] = ()
+        length: Length | None = None
         props: tuple[PropEntry, ...] = ()
         if self._peek().kind is TokenKind.LBRACKET:
             self._advance()
@@ -322,7 +330,7 @@ class _Parser:
                 if self._peek().kind is TokenKind.PIPE:
                     raise self._unsupported(self._peek(), "a relationship with several types")
             if self._peek().kind is TokenKind.STAR:
-                raise self._unsupported(self._peek(), "a variable-length relationship")
+                length = self._length()
             if self._peek().kind is TokenKind.LBRACE:
                 props = self._property_map()
             self._expect(TokenKind.RBRACKET)
@@ -343,7 +351,60 @@ class _Parser:
             direction = Direction.OUT
         else:
             direction = Direction.BOTH
-        return RelPat(var, types, direction, props, (opening.span[0], self._previous().span[1]))
+        return RelPat(
+            var, types, direction, length, props, (opening.span[0], self._previous().span[1])
+        )
+
+    def _length(self) -> Length:
+        """`*`, `*a`, `*a..b`, `*..b`, `*a..`, parsed into two hop bounds.
+
+        A bound is structure, never a value: it must be integer text, so a `$param` or an
+        interpolation here is a syntax error, and an integer outside int64 is refused by name.
+        """
+        star = self._advance()
+        minimum = 1
+        maximum: int | None = None
+        last = star
+        if self._peek().kind is TokenKind.INTEGER:
+            token = self._advance()
+            minimum = self._length_int(token)
+            maximum = minimum
+            last = token
+        else:
+            self._reject_length_token()
+        if self._peek().kind is TokenKind.DOT and self._peek(1).kind is TokenKind.DOT:
+            self._advance()
+            last = self._advance()
+            maximum = None
+            if self._peek().kind is TokenKind.INTEGER:
+                token = self._advance()
+                maximum = self._length_int(token)
+                last = token
+            else:
+                self._reject_length_token()
+        return Length(minimum, maximum, (star.span[0], last.span[1]))
+
+    def _reject_length_token(self) -> None:
+        """Whatever is not an integer bound is a syntax error with its own reason."""
+        token = self._peek()
+        if token.kind in (TokenKind.PARAM, TokenKind.INTERPOLATION):
+            raise self._syntax(
+                "a path length must be written as a number; a $parameter cannot supply it",
+                token.span,
+            )
+        if token.kind is TokenKind.MINUS:
+            raise self._syntax("a path length must be a non-negative integer", token.span)
+        if token.kind is TokenKind.FLOAT:
+            raise self._syntax("a path length must be an integer", token.span)
+
+    def _length_int(self, token: Token) -> int:
+        """A hop bound is a real int64; an out-of-range literal is named, never echoed whole."""
+        value = cast(int, token.value)
+        if not 0 <= value <= _INT64_MAX:
+            raise self._syntax(
+                f"path length {bounded_text(token.text)} is out of range", token.span
+            )
+        return value
 
     def _previous(self) -> Token:
         return self._tokens[self._index - 1]

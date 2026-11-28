@@ -102,13 +102,14 @@ class _Emitter:
         body.extend(self.where(group.where, body_indent))
         return "EXISTS (\n" + "\n".join(body) + "\n" + " " * indent + ")"
 
-    def any_of(self, items: tuple[Exists, ...], indent: int) -> str:
+    def any_of(self, items: tuple[SqlExpr | Exists, ...], indent: int) -> str:
+        body_indent = indent + 2
         lines: list[str] = []
         for index, item in enumerate(items):
-            first, *rest = self.exists(item.group, indent + 2).split("\n")
-            prefix = " " * (indent + 2) + ("OR " if index else "")
-            lines.append(prefix + first)
-            lines.extend(rest)
+            rendered = self.conjunct(item, body_indent).split("\n")
+            prefix = " " * body_indent + ("OR " if index else "")
+            lines.append(prefix + rendered[0])
+            lines.extend(rendered[1:])
         lines.append(" " * indent + ")")
         return "(\n" + "\n".join(lines)
 

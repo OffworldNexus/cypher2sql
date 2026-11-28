@@ -115,8 +115,21 @@ class NodePat:
 
 
 @dataclass(frozen=True, slots=True)
+class Length:
+    """The hop bound of a variable-length relationship, `*min..max`.
+
+    `max` is `None` for an open-ended bound (`*`, `*a..`); the parser always writes at least one
+    of the two numbers, and the binder refuses an open-ended one until the recursive tier exists.
+    """
+
+    min: int
+    max: int | None
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
 class RelPat:
-    """`-[var:TYPE {key: value}]->`, every part optional.
+    """`-[var:TYPE {key: value}]->`, every part optional; `*a..b` adds a `Length`.
 
     A type may be a `$param` selector.
     """
@@ -124,6 +137,7 @@ class RelPat:
     var: Name | None
     types: tuple[LabelRef, ...]
     direction: Direction
+    length: Length | None
     props: tuple[PropEntry, ...]
     span: Span
 
