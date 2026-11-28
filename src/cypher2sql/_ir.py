@@ -100,6 +100,22 @@ class Carrier(StrEnum):
     TARGET = "target"
 
 
+def carrier(edge: EdgeType) -> Carrier:
+    """Which row stands for one declared edge: a join table's row, or one end's own row."""
+    if edge.table == edge.target.table and edge.table != edge.source.table:
+        return Carrier.TARGET
+    if edge.table == edge.source.table and edge.table != edge.target.table:
+        return Carrier.SOURCE
+    if edge.source.table == edge.target.table:
+        source_is_key = edge.source_columns == edge.source.key
+        target_is_key = edge.target_columns == edge.target.key
+        if target_is_key and not source_is_key:
+            return Carrier.TARGET
+        if source_is_key and not target_is_key:
+            return Carrier.SOURCE
+    return Carrier.OWN
+
+
 @dataclass(frozen=True, slots=True)
 class BNode:
     """One pattern element resolved to a declared node type; `id` is its pattern position."""

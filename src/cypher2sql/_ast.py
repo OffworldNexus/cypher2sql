@@ -116,7 +116,7 @@ class NodePat:
 
 @dataclass(frozen=True, slots=True)
 class RelPat:
-    """`-[var:TYPE {key: value}]->`, every part optional; `length` is `*`-bounded.
+    """`-[var:TYPE {key: value}]->`, every part optional.
 
     A type may be a `$param` selector.
     """
@@ -125,7 +125,6 @@ class RelPat:
     types: tuple[LabelRef, ...]
     direction: Direction
     props: tuple[PropEntry, ...]
-    length: tuple[int | None, int | None] | None
     span: Span
 
 

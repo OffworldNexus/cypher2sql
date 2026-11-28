@@ -475,7 +475,6 @@ def test_schema_revalidates_the_limits_object() -> None:
         max_nesting=0,
         max_pattern_size=32,
         max_path_length=8,
-        open_path_length=None,
     )
     with _schema_error("Limits: max_nesting must be a positive integer, got 0"):
         Schema(nodes=[CUSTOMER], limits=bad)  # type: ignore[arg-type]  # duck-typed limits
@@ -485,7 +484,7 @@ def test_schema_rejects_limits_objects_with_missing_fields() -> None:
     partial = SimpleNamespace(
         max_query_length=10_000, max_nesting=32, max_pattern_size=32, max_path_length=8
     )
-    with _schema_error("Limits: missing open_path_length"):
+    with _schema_error("Limits: missing max_inferred_paths"):
         Schema(nodes=[CUSTOMER], limits=partial)  # type: ignore[arg-type]  # duck-typed limits
 
 
@@ -497,7 +496,6 @@ class MutableLimits:
         self.max_nesting = 32
         self.max_pattern_size = 32
         self.max_path_length = 8
-        self.open_path_length: int | None = None
         self.max_inferred_paths = 32
 
 
@@ -506,10 +504,10 @@ def test_schema_snapshots_the_limits_it_is_given() -> None:
     schema = Schema(nodes=[CUSTOMER], limits=limits)  # type: ignore[arg-type]  # duck-typed limits
 
     limits.max_nesting = 1
-    limits.open_path_length = 1
+    limits.max_inferred_paths = 1
 
     assert isinstance(schema.limits, Limits)
-    assert (schema.limits.max_nesting, schema.limits.open_path_length) == (32, None)
+    assert (schema.limits.max_nesting, schema.limits.max_inferred_paths) == (32, 32)
 
 
 class PlainNode:
@@ -706,9 +704,8 @@ def test_limits_defaults_are_the_documented_ones() -> None:
         limits.max_nesting,
         limits.max_pattern_size,
         limits.max_path_length,
-        limits.open_path_length,
         limits.max_inferred_paths,
-    ) == (10_000, 32, 32, 8, None, 32)
+    ) == (10_000, 32, 32, 8, 32)
 
 
 @pytest.mark.parametrize(
@@ -728,10 +725,6 @@ def test_limits_defaults_are_the_documented_ones() -> None:
             "Limits: max_path_length must be a positive integer, got 0",
         ),
         (
-            lambda: Limits(open_path_length=0),
-            "Limits: open_path_length must be a positive integer, got 0",
-        ),
-        (
             lambda: Limits(max_inferred_paths=0),
             "Limits: max_inferred_paths must be a positive integer, got 0",
         ),
@@ -746,19 +739,14 @@ def test_limits_rejects_non_positive_bounds(make: Callable[[], Limits], message:
 def test_limits_rejects_bounds_that_are_not_real_ints(value: object) -> None:
     with _schema_error(f"Limits: max_pattern_size must be a positive integer, got {value!r}"):
         Limits(max_pattern_size=value)  # type: ignore[arg-type]  # a non-int must not disable the cap
-    with _schema_error(f"Limits: open_path_length must be a positive integer, got {value!r}"):
-        Limits(open_path_length=value)  # type: ignore[arg-type]  # a non-int must not disable the cap
+    with _schema_error(f"Limits: max_path_length must be a positive integer, got {value!r}"):
+        Limits(max_path_length=value)  # type: ignore[arg-type]  # a non-int must not disable the cap
 
 
 def test_limits_is_keyword_only_and_frozen() -> None:
     with pytest.raises(TypeError, match="takes 1 positional argument"):
         Limits(1)  # type: ignore[call-arg]  # keyword-only is the documented signature
-    limits = Limits(open_path_length=8)
-    assert limits.open_path_length == 8
+    limits = Limits(max_inferred_paths=8)
+    assert limits.max_inferred_paths == 8
     with pytest.raises(FrozenInstanceError, match="cannot assign to field 'max_nesting'"):
         limits.max_nesting = 1  # type: ignore[misc]  # a validated limit cannot change
-
-
-def test_open_path_length_must_not_exceed_max_path_length() -> None:
-    with _schema_error("Limits: open_path_length (9) exceeds max_path_length (8)"):
-        Limits(max_path_length=8, open_path_length=9)

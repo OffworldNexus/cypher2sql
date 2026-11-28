@@ -25,7 +25,7 @@ from cypher2sql import (
     SQLQuery,
     UnsupportedCypherError,
 )
-from cypher2sql._bind import _count_text, _path_limit_hint
+from cypher2sql._infer import _count_text, _path_limit_hint
 
 REPO = Path(__file__).resolve().parent.parent
 SNAPSHOTS = REPO / "tests" / "snapshots"

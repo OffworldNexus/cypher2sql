@@ -172,8 +172,7 @@ Frozen, keyword-only: `Schema(..., limits=Limits(max_pattern_size=8))`; see `Lim
 | `max_query_length` | `10_000` | characters of Cypher text (for a Template: joined text plus interpolation slots, checked before parsing) |
 | `max_nesting` | `32` | depth of nested parentheses, `NOT`s, operators and subqueries (a flat `a AND b AND c` is one level) |
 | `max_pattern_size` | `32` | node + relationship patterns in the whole query (≈ joins); each inferred path alternative is counted and checked separately |
-| `max_path_length` | `8` | largest `-[*a..b]->` bound, the longest inferred untyped path (either arrow), and the recursive depth cap |
-| `open_path_length` | `None` | if set, `[*]` and `[*a..]` mean `[*a..open_path_length]`; if `None` they raise `LimitExceededError` |
+| `max_path_length` | `8` | longest inferred untyped path between two labels (either arrow); it bounds nothing else today — the parser rejects a `*` (variable-length) relationship with `UnsupportedCypherError`, so no path limit applies |
 | `max_inferred_paths` | `32` | shortest relationship paths inferred for one untyped relationship (either arrow; a typed relationship never infers); more raise `LimitExceededError` naming this limit and the count — a `10**N` bound once CPython's int-to-string cap is reached (declare an `Edge` instead) |
 
 ## Supported Cypher
@@ -224,7 +223,7 @@ hint: pass it in params: to_sql(cypher, {"country": ...})
 `Node`, `Edge`, `Column` raise it for: an edge naming neither side, both without `table`, or one plus `table`; column counts
 differing from the referenced key; an empty key, label or type; an unsupported property type; a table/column name that is empty,
 over 63 UTF-8 bytes, has NUL or `%`, or is not valid UTF-8 text (a surrogate). `Schema` re-checks it all and adds duplicate labels,
-a duplicate edge `type` between the same node types, an endpoint not in `nodes`, a non-positive limit, `open_path_length > max_path_length`.
+a duplicate edge `type` between the same node types, an endpoint not in `nodes`, a non-positive or missing limit.
 ```python
 from cypher2sql import SchemaError
 try:

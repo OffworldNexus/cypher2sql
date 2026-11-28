@@ -310,7 +310,6 @@ class _Parser:
         var: Name | None = None
         types: tuple[LabelRef, ...] = ()
         props: tuple[PropEntry, ...] = ()
-        length: tuple[int | None, int | None] | None = None
         if self._peek().kind is TokenKind.LBRACKET:
             self._advance()
             if self._peek().kind is TokenKind.INTERPOLATION:
@@ -344,9 +343,7 @@ class _Parser:
             direction = Direction.OUT
         else:
             direction = Direction.BOTH
-        return RelPat(
-            var, types, direction, props, length, (opening.span[0], self._previous().span[1])
-        )
+        return RelPat(var, types, direction, props, (opening.span[0], self._previous().span[1]))
 
     def _previous(self) -> Token:
         return self._tokens[self._index - 1]

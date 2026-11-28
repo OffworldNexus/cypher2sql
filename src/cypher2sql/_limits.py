@@ -16,7 +16,6 @@ class Limits:
     max_nesting: int = 32
     max_pattern_size: int = 32
     max_path_length: int = 8
-    open_path_length: int | None = None
     max_inferred_paths: int = 32
 
     def __post_init__(self) -> None:
@@ -25,16 +24,14 @@ class Limits:
 
 def _validate_limits(limits: object) -> None:
     """Reject a limits object that cannot bound anything; `Schema` re-checks what it is given."""
-    for name in ("max_query_length", "max_nesting", "max_pattern_size"):
+    for name in (
+        "max_query_length",
+        "max_nesting",
+        "max_pattern_size",
+        "max_path_length",
+        "max_inferred_paths",
+    ):
         _positive_int(limits, name)
-    max_path_length = _positive_int(limits, "max_path_length")
-    open_path_length = _optional_int(limits, "open_path_length")
-    if open_path_length is not None and open_path_length > max_path_length:
-        raise SchemaError(
-            f"Limits: open_path_length ({open_path_length}) exceeds max_path_length "
-            f"({max_path_length})"
-        )
-    _positive_int(limits, "max_inferred_paths")
 
 
 def _copy_limits(limits: object) -> Limits:
@@ -45,7 +42,6 @@ def _copy_limits(limits: object) -> Limits:
         max_nesting=cast(int, _field(limits, "max_nesting")),
         max_pattern_size=cast(int, _field(limits, "max_pattern_size")),
         max_path_length=cast(int, _field(limits, "max_path_length")),
-        open_path_length=cast(int | None, _field(limits, "open_path_length")),
         max_inferred_paths=cast(int, _field(limits, "max_inferred_paths")),
     )
 
@@ -57,17 +53,7 @@ def _field(limits: object, name: str) -> object:
         raise SchemaError(f"Limits: missing {name}") from None
 
 
-def _positive_int(limits: object, name: str) -> int:
+def _positive_int(limits: object, name: str) -> None:
     value = _field(limits, name)
     if type(value) is not int or value < 1:
         raise SchemaError(f"Limits: {name} must be a positive integer, got {value!r}")
-    return value
-
-
-def _optional_int(limits: object, name: str) -> int | None:
-    value = _field(limits, name)
-    if value is None:
-        return None
-    if type(value) is not int or value < 1:
-        raise SchemaError(f"Limits: {name} must be a positive integer, got {value!r}")
-    return value

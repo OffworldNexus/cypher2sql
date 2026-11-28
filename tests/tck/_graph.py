@@ -169,10 +169,6 @@ class _Builder:
         return node.id
 
     def _relationship(self, pattern: RelPat, left: int, right: int) -> None:
-        if pattern.length is not None:
-            raise GraphError(
-                "setup creates a variable-length relationship", Category.SETUP_UNSUPPORTED
-            )
         if len(pattern.types) != 1:
             raise GraphError(
                 "setup creates a relationship without exactly one type", Category.SETUP_UNSUPPORTED

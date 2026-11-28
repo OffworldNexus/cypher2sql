@@ -20,24 +20,27 @@ Before the AST, the front-end checks `len(.strings) == len(.interpolations) + 1`
 | `_schema.py`, `_limits.py` | `Node`, `Edge`, `Column`, `Schema`, protocols, `Limits`, validation, `to_sql` orchestration | SQL text |
 | `_errors.py` | exceptions, caret formatting, "did you mean" (edit distance ≤ 3, ties by name; suggested names within 63 bytes), escaped query line | — |
 | `_lexer.py`, `_parser.py`, `_ast.py` | text → AST, syntax errors, `max_query_length`, `max_nesting` | schema lookups |
-| `_bind.py`, `_ir.py` | name resolution, type inference, param typing, semantic errors, `max_pattern_size`, path limits | SQL text |
-| `_plan.py` | IR → relational plan: aliases, `EXISTS` groups, join order, predicate placement, recursion tier | SQL text |
+| `_bind.py`, `_ir.py` | name resolution, type inference, param typing, semantic errors, `max_pattern_size` | SQL text |
+| `_infer.py` | inferred untyped paths: label BFS distance, shortest-path DAG count and walk, `max_path_length`/`max_inferred_paths` diagnostics | SQL text |
+| `_compare.py` | value-vs-value numeric comparison, fitting and folds | SQL text |
+| `_plan.py` | IR → relational plan: aliases, `EXISTS` groups, join order, predicate placement (the recursion tier is not built, #5) | SQL text |
 | `_emit.py` | plan → text + params; the **only** identifier quoting and `%s` producer | decisions |
 
 Stages are pure functions over frozen, slotted dataclasses dispatched with `match`; `a AND b AND c` parses to n-ary nodes and every recursive descent is counted, so tree depth is ≤ `max_nesting`.
 
 - **AST** (`_ast.py`), each node has `span: Span` (0-based `[start, end)`): `Query(clauses)`; `Match(paths, where, optional)`,
   `Return(var, distinct)`, `Create(paths)` (TCK fixtures only; binder rejects; later `With`); `Path(elements)` of `NodePat(var,
-  labels, props)` / `RelPat(var, types, direction, props, length)`; expressions `Lit`, `Param`, `Var`, `Prop`, `Cmp`, `And`,
+  labels, props)` / `RelPat(var, types, direction, props)`; expressions `Lit`, `Param`, `Var`, `Prop`, `Cmp`, `And`,
   `Or`, `Xor`, `Not`, `IsNull`, `HasLabel`; other keywords → `UnsupportedCypherError`.
 - **Bound IR** (`_ir.py`): `Bound(target, nodes, rels, where: BExpr, values: tuple[object, ...])`; `BNode(id, node_type)`;
   `BRel(id, edge_type, left, right, orientations ⊆ {forward, backward})`; `BExpr` = `Col(owner, column, pg_type)`,
   `Value(index, pg_type)`, `Const(TRUE | FALSE | NULL | NAN)`, `Cmp`, `And`, `Or`, `Xor`, `Not`, `IsNull`; literals and
   `$params` are `Value`s, `n:Label` is already `Const`, `And`/`Or` n-ary.
 - **Plan** (`_plan.py`): `Select(columns, table, alias, where)`; `where` = conjunction of `SqlExpr` and
-  `Exists(from_, joins, where)`; `Join(table, alias, on)`, `CrossJoin`, `Recursive(...)`; `SqlExpr` =
+  `Exists(from_, joins, where)`; `Join(table, alias, on)`, `CrossJoin`; `SqlExpr` =
   `ColRef(alias, column)`, `Placeholder(value_index, pg_type)`, operators, `Bool`; grows (`Optional`, `With`,
-  `Exists`) with no public change.
+  `Exists`) with no public change. The `WITH RECURSIVE` tier (see [SQL emission](#sql-emission)) has no plan
+  node yet: it is not built (#5), and the parser rejects `*`, so no query reaches it.
 
 ## Schema model
 - **Label ↔ node type ↔ one table.** Zero or one label; `(n:A:B)` is a `CypherSemanticError`; labels, types and property
@@ -73,12 +76,16 @@ Stages are pure functions over frozen, slotted dataclasses dispatched with `matc
   shortest path longer than the limit → `LimitExceededError` naming `max_path_length`.
 
 ## SQL emission
-Two tiers. Hops `1..K` (K = `Limits.max_pattern_size`, the join budget) are a join/`EXISTS` expansion. Above
-K, a self-referencing/transitive edge or an open-ended `*` use `WITH RECURSIVE` bounded by `max_path_length`
-(`open_path_length` resolves `*` first; without it `*` raises `LimitExceededError`). Cycle safety is a depth
-counter, never row revisiting; depth integers are validated ints, clamped and INLINED, never strings from
-query text. Output is the pks of exactly one target type; SQL stays byte-identical for identical input.
-Truncation at the bound is silent because a rewrite would change results; a requested bound above `max_path_length` raises.
+Two tiers are designed; only the first is built. Hops `1..K` (K = `Limits.max_pattern_size`,
+the join budget) are a join/`EXISTS` expansion, and that is all the compiler emits today: the parser
+rejects `*` (a variable-length relationship) with `UnsupportedCypherError`, so no query ever asks for more.
+**Not built yet (#5):** above K, a self-referencing/transitive edge or an
+open-ended `*` would use `WITH RECURSIVE` bounded by `max_path_length`, with a new `Limits` field resolving an
+open-ended `*` first (and `LimitExceededError` when it is unset). Cycle safety there is a depth counter, never
+row revisiting; depth integers are validated ints, clamped and INLINED, never strings from query text.
+Truncation at that bound would be silent because a rewrite would change results; a requested bound above the
+configured one raises. Output is the pks of exactly one target type; SQL stays byte-identical for identical
+input.
 
 Shape: the target's table is the only outer `FROM`, selecting its key columns; every other element is an
 `EXISTS` group (each key once, no `DISTINCT`, a semi-join). Elements linked other than through the target
@@ -133,7 +140,7 @@ only by predicates are `CROSS JOIN`ed.
 | `max_query_length` | before lexing; for a Template, before AST assembly (joined text + interpolation slots) | bounds all later work |
 | `max_nesting` | parser (depth counter in every recursive rule) | stack safety for every stage |
 | `max_pattern_size` | binder | bounds joins, inference rounds and the join budget K; each inferred path alternative is counted and checked separately |
-| `max_path_length`, `open_path_length` | binder | longest inferred path and recursive depth; truncation at the bound is silent, a requested bound above it raises; open-ended `*` needs opt-in because truncation could make `NOT` patterns leak rows |
+| `max_path_length` | binder (`_infer.py`) | longest inferred untyped path between two labels (either arrow); a shortest path above it raises, naming the distance. It bounds no `*` today: the parser rejects a variable-length relationship |
 | `max_inferred_paths` | binder | one untyped relationship's alternative cap (either arrow); the layer DP counts it exactly before any path is walked, and exceeding it raises because keeping only the first N would drop rows |
 
 ## Security model
@@ -263,8 +270,9 @@ A `planned` scenario needing an unimplemented feature raises `UnsupportedCypherE
 3. **Parameters:** positional `%s::type`; not `%(name)s` (breaks `RawSQL`, collides when composed).
 4. **Limits** are declared once on `Schema`, beside what they protect; rejected: per-call overrides (a
    second way).
-5. **Emission:** target in `FROM` + `EXISTS` groups, positional aliases; hops `1..K` join/`EXISTS`, above K
-   or a transitive/open `*` `WITH RECURSIVE` bounded by `max_path_length`, depth validated and inlined.
+5. **Emission:** target in `FROM` + `EXISTS` groups, positional aliases; hops `1..K` join/`EXISTS`. The
+   `WITH RECURSIVE` tier above K and for a transitive/open `*` is not built yet (#5), so it is not
+   reachable today (the parser rejects `*`); there, depth is validated and inlined.
    Rejected: flat joins + `DISTINCT` (duplicate work, composes badly with `OPTIONAL`/`NOT`). Inferred paths
    use a label-level BFS distance plus a deterministic layered-DAG walk; symmetry no longer arises
    structurally (the DAG fixes each label's layer, and the old reversal dedupe is gone), so pks-only output

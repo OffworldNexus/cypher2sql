@@ -1,4 +1,4 @@
-"""AST + Schema → bound IR: name resolution, edge inference, parameter typing.
+"""AST + Schema → bound IR: name resolution, pattern/type inference, parameter typing.
 
 Every lookup key is a name from the query; every answer comes from the declared schema. Unknown
 names are compile errors that suggest declared names only, and a `$param` value must fit the
@@ -10,8 +10,9 @@ name is bounded by the schema and is named as declared.
 
 Relationships are resolved here, not in the planner: a typed relationship must name one declared
 edge, an untyped or undirected one may instead follow the shortest declared path between its
-endpoints, and a node without a label is narrowed by the edges around it to a fixpoint. A single
-inferred path is inlined into the pattern; several stay `BInferred` so the planner can OR them.
+endpoints (`_infer.py`), and a node without a label is narrowed by the edges around it to a
+fixpoint. A single inferred path is inlined into the pattern; several stay `BInferred` so the
+planner can OR them.
 
 Comparisons are decided against the declared types: a literal that cannot fit folds per Cypher
 (`=` false/null, `<>` true/null, ordering null) and a `$param` that cannot fit raises instead, so
@@ -31,13 +32,9 @@ comparison.
 from __future__ import annotations
 
 import math
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
 from decimal import Decimal
-from typing import Any
-from uuid import UUID
 
 from ._ast import (
     And,
@@ -64,6 +61,20 @@ from ._ast import (
     Var,
     Xor,
 )
+from ._compare import (
+    _INT64_MAX,
+    _INT64_MIN,
+    _NAN_TYPES,
+    _fits,
+    _fold_values,
+    _is_nan,
+    _mismatch,
+    _nan_cast,
+    _nan_fold,
+    _property_type_hint,
+    _str_fits,
+    _ValueSource,
+)
 from ._errors import (
     _MAX_SUGGESTION_BYTES,
     CypherSemanticError,
@@ -76,6 +87,7 @@ from ._errors import (
     bounded_text,
     did_you_mean,
 )
+from ._infer import _columns, _PathFinder
 from ._ir import (
     BAnd,
     BCmp,
@@ -102,6 +114,7 @@ from ._ir import (
     Op,
     Orientation,
     PgType,
+    carrier,
     pg_type,
     property_type,
 )
@@ -110,22 +123,12 @@ from ._schema import (
     Column,
     EdgeType,
     NodeType,
-    PropertyType,
     Schema,
     _property_type_label,
-    quote_ident,
 )
 
-_INT64_MIN = -(2**63)
-_INT64_MAX = 2**63 - 1
-_DECIMAL_PRECISION = 131072
-_DECIMAL_SCALE = 16383
 _DECLARE_IN_MATCH = "declare it in MATCH"
-_NO_EDGE = "declare an Edge between :{} and :{}"
 _NOT_A_CONDITION = "a WHERE clause filters with a condition, e.g. n.prop = $value"
-_NAN_TYPES = frozenset({PgType.DOUBLE_PRECISION, PgType.NUMERIC})
-_NUMERIC_TYPES = frozenset({int, float, Decimal})
-_UNORDERED = frozenset({bool})
 _OPS: dict[Comparison, Op] = {
     Comparison.EQ: Op.EQ,
     Comparison.NE: Op.NE,
@@ -134,49 +137,14 @@ _OPS: dict[Comparison, Op] = {
     Comparison.GT: Op.GT,
     Comparison.GE: Op.GE,
 }
+# Cypher has one numeric domain for a *value*, and no ordering for booleans.
+_NUMERIC_TYPES = frozenset({int, float, Decimal})
+_UNORDERED = frozenset({bool})
 
 
 def bind(query: Query, source: QuerySource, schema: Schema) -> Bound:
     """Resolve one parsed query against `schema`, `source` supplying the value tokens."""
     return _Binder(source, schema).bind(query)
-
-
-def carrier(edge: EdgeType) -> Carrier:
-    """Which row stands for one declared edge: a join table's row, or one end's own row."""
-    if edge.table == edge.target.table and edge.table != edge.source.table:
-        return Carrier.TARGET
-    if edge.table == edge.source.table and edge.table != edge.target.table:
-        return Carrier.SOURCE
-    if edge.source.table == edge.target.table:
-        source_is_key = edge.source_columns == edge.source.key
-        target_is_key = edge.target_columns == edge.target.key
-        if target_is_key and not source_is_key:
-            return Carrier.TARGET
-        if source_is_key and not target_is_key:
-            return Carrier.SOURCE
-    return Carrier.OWN
-
-
-@dataclass(frozen=True, slots=True)
-class _ValueSource:
-    """A literal or a value token, before it is cast to whatever it is compared with.
-
-    `label` is how the query wrote it (`$name` or `{expression}`), so a message never shows the
-    internal index a template interpolation is addressed by, and never its value.
-    """
-
-    value: object
-    param: str | None
-    span: Span
-    label: str | None = None
-
-    @property
-    def shown(self) -> str:
-        """How a message names this token; `_param_value` sets it together with `param`."""
-        if self.param is None or self.label is None:
-            # Unreachable by construction: only a value token is ever named in a message.
-            raise RuntimeError("a literal has no written name to show in a message")
-        return self.label
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +200,7 @@ class _Binder:
     def __init__(self, source: QuerySource, schema: Schema) -> None:
         self._text = source.text
         self._schema = schema
+        self._paths = _PathFinder(schema, source.text)
         self._params = source.values
         self._labels = source.labels
         self._interpolations = source.interpolations
@@ -574,7 +543,7 @@ class _Binder:
             return _EdgeResolution(edge, self._orientations(edge, slot))
         left = self._node_candidates[slot.left][0]
         right = self._node_candidates[slot.right][0]
-        return _PathResolution(self._paths(left, right, slot.pattern))
+        return _PathResolution(self._paths.paths(left, right, slot.pattern))
 
     def _orientations(self, edge: EdgeType, slot: _RelSlot) -> frozenset[Orientation]:
         left = self._node_candidates[slot.left][0].label
@@ -622,208 +591,6 @@ class _Binder:
             span=slot.pattern.span,
             hint=hint,
         )
-
-    # ---------------------------------------------------------------- inferred paths
-
-    def _paths(
-        self, start: NodeType, goal: NodeType, pattern: RelPat
-    ) -> tuple[tuple[tuple[EdgeType, Orientation], ...], ...]:
-        """Every shortest declared path from `start` to `goal`, or the documented error.
-
-        Two label-level BFS runs, forward from the start and backward from the goal, give the
-        answers that need no path: the shortest distance (so "path too long" is diagnosed without
-        enumerating anything) and the layered DAG every shortest path runs through. Paths are only
-        walked once their exact number is inside `max_inferred_paths`, so a branching schema can
-        never explode the frontier or the SQL.
-        """
-        limits = self._schema.limits
-        direction = pattern.direction
-        if goal.label == start.label:
-            # The label-level model keeps one representative per label, so a pattern whose two
-            # ends are the same node type has no inferred path to walk.
-            raise self._no_path(start, goal, pattern)
-        steps = self._adjacency(direction)
-        forward = self._layers(start, steps, until=goal.label)
-        distance = forward.get(goal.label)
-        if distance is None:
-            raise self._no_path(start, goal, pattern)
-        if distance > limits.max_path_length:
-            raise LimitExceededError(
-                f"shortest path from :{start.label} to :{goal.label} is {distance} "
-                f"relationships; max_path_length is {limits.max_path_length}",
-                query=self._text,
-                span=pattern.span,
-                hint=f"raise Limits(max_path_length={distance}) or declare an Edge between "
-                f":{start.label} and :{goal.label}",
-            )
-        backwards = _backwards(direction)
-        backward_steps = steps if backwards is direction else self._adjacency(backwards)
-        on_shortest = self._on_shortest(forward, goal, distance, backward_steps)
-        cap = limits.max_inferred_paths
-        count = self._count(start, goal, on_shortest, steps)
-        if count > cap:
-            raise LimitExceededError(
-                f"{_count_text(count)} shortest paths from :{start.label} to :{goal.label}; "
-                f"max_inferred_paths is {cap}",
-                query=self._text,
-                span=pattern.span,
-                hint=_path_limit_hint(start.label, goal.label, count),
-            )
-        return self._alternatives(start, on_shortest, steps, distance)
-
-    def _no_path(self, start: NodeType, goal: NodeType, pattern: RelPat) -> CypherSemanticError:
-        return CypherSemanticError(
-            f"no relationship connects :{start.label} and :{goal.label}",
-            query=self._text,
-            span=pattern.span,
-            hint=self._fk_hint(start, goal),
-        )
-
-    def _adjacency(
-        self, direction: Direction
-    ) -> dict[str, tuple[tuple[EdgeType, Orientation, NodeType], ...]]:
-        """`label -> steps` over every declared edge, in one schema pass, in declaration order.
-
-        One scan of the edges replaces a per-label scan, so a walk costs `labels + edges` instead
-        of a scan per label; forward then backward per edge keeps each label's steps in the same
-        order the emitted paths always had.
-        """
-        adjacency: dict[str, list[tuple[EdgeType, Orientation, NodeType]]] = {}
-        for edge in self._schema.edges:
-            if direction is not Direction.IN:
-                adjacency.setdefault(edge.source.label, []).append(
-                    (edge, Orientation.FORWARD, edge.target)
-                )
-            if direction is not Direction.OUT:
-                adjacency.setdefault(edge.target.label, []).append(
-                    (edge, Orientation.BACKWARD, edge.source)
-                )
-        return {label: tuple(steps) for label, steps in adjacency.items()}
-
-    def _layers(
-        self,
-        start: NodeType,
-        steps: dict[str, tuple[tuple[EdgeType, Orientation, NodeType], ...]],
-        *,
-        until: str | None = None,
-        max_depth: int | None = None,
-    ) -> dict[str, int]:
-        """Distances from `start` over the label graph, stopping once the answer is complete.
-
-        `until` ends the walk after the layer holding that label is fully expanded; `max_depth`
-        ends it after that many layers. Every label returned holds its true distance, so a caller
-        that only needs those layers pays for them and for nothing beyond them.
-        """
-        layers = {start.label: 0}
-        frontier: tuple[NodeType, ...] = (start,)
-        depth = 0
-        while frontier and (max_depth is None or depth < max_depth):
-            depth += 1
-            reached: list[NodeType] = []
-            for node in frontier:
-                for _edge, _orientation, other in steps.get(node.label, ()):
-                    if other.label not in layers:
-                        layers[other.label] = depth
-                        reached.append(other)
-            if until is not None and until in layers:
-                break
-            frontier = tuple(reached)
-        return layers
-
-    def _on_shortest(
-        self,
-        forward: dict[str, int],
-        goal: NodeType,
-        distance: int,
-        backward_steps: dict[str, tuple[tuple[EdgeType, Orientation, NodeType], ...]],
-    ) -> dict[str, int]:
-        """The labels on a shortest `start`→`goal` path, each at its distance from `start`.
-
-        A label is kept when its distance from the start plus its distance to the goal is exactly
-        the shortest distance; every other label lies off every shortest path. The backward run
-        only needs `distance` layers, so deeper labels are never visited.
-        """
-        backward = self._layers(goal, backward_steps, max_depth=distance)
-        return {
-            label: at
-            for label, at in forward.items()
-            if label in backward and at + backward[label] == distance
-        }
-
-    def _count(
-        self,
-        start: NodeType,
-        goal: NodeType,
-        on_shortest: dict[str, int],
-        steps: dict[str, tuple[tuple[EdgeType, Orientation, NodeType], ...]],
-    ) -> int:
-        """The exact number of shortest simple paths from `start` to `goal`.
-
-        A shortest path uses each label exactly at its BFS distance, so the layered DAG counts
-        them exactly in one pass over the layers; labels off those paths are skipped, so a dense
-        region that reaches no goal cannot inflate the count or the work. Python big ints keep
-        the answer exact however many paths there are; the layer scan itself stays linear.
-        """
-        counts = {start.label: 1}
-        for label in sorted(on_shortest, key=lambda label: on_shortest[label]):
-            total = counts.get(label, 0)
-            for _edge, _orientation, other in steps.get(label, ()):
-                if on_shortest.get(other.label) == on_shortest[label] + 1:
-                    counts[other.label] = counts.get(other.label, 0) + total
-        return counts.get(goal.label, 0)
-
-    def _alternatives(
-        self,
-        start: NodeType,
-        on_shortest: dict[str, int],
-        steps: dict[str, tuple[tuple[EdgeType, Orientation, NodeType], ...]],
-        distance: int,
-    ) -> tuple[tuple[tuple[EdgeType, Orientation], ...], ...]:
-        """Walk the layered DAG for every shortest path, in the documented order.
-
-        Only labels on a shortest path are entered, so every step extends to a full alternative:
-        the walk visits at most one prefix of each emitted path per step. Steps stay in declaration
-        order (forward before backward per edge), which keeps the emitted order shortest, then
-        declaration order.
-        """
-        found: list[tuple[tuple[EdgeType, Orientation], ...]] = []
-        stack: list[tuple[NodeType, tuple[tuple[EdgeType, Orientation], ...], int]] = [
-            (start, (), 0)
-        ]
-        while stack:
-            node, path, offset = stack.pop()
-            if len(path) == distance:
-                found.append(path)
-                continue
-            node_steps = steps.get(node.label, ())
-            if offset == len(node_steps):
-                continue
-            stack.append((node, path, offset + 1))
-            edge, orientation, other = node_steps[offset]
-            if on_shortest.get(other.label) == len(path) + 1:
-                stack.append((other, (*path, (edge, orientation)), 0))
-        return tuple(found)
-
-    def _fk_hint(self, start: NodeType, goal: NodeType) -> str:
-        joins = self._joins(start)
-        if goal.label != start.label:
-            joins = "; ".join(part for part in (joins, self._joins(goal)) if part)
-        return joins or _NO_EDGE.format(start.label, goal.label)
-
-    def _joins(self, node: NodeType) -> str:
-        parts: list[str] = []
-        for edge in self._schema.edges:
-            if edge.source.label == node.label:
-                parts.append(
-                    f":{edge.source.label} joins :{edge.target.label} on "
-                    f"{_columns(edge, edge.source)}"
-                )
-            elif edge.target.label == node.label:
-                parts.append(
-                    f":{edge.target.label} joins :{edge.source.label} on "
-                    f"{_columns(edge, edge.target)}"
-                )
-        return "; ".join(parts)
 
     # ---------------------------------------------------------------- building
 
@@ -1547,161 +1314,10 @@ def _flip(op: Op) -> Op:
             return op
 
 
-def _mismatch(op: Op, columns: tuple[BCol, ...]) -> BExpr:
-    """A comparison Cypher decides alone, keeping its null-ness: false/true on a value row."""
-    guard: BExpr = (
-        BIsNull(columns[0])
-        if len(columns) == 1
-        else BOr(tuple(BIsNull(column) for column in columns))
-    )
-    match op:
-        case Op.EQ:
-            return BFold(guard)
-        case Op.NE:
-            return BFold(guard, negated=True)
-        case _:
-            return BConst(ConstValue.NULL)
-
-
-def _nan_fold(op: Op, column: BCol) -> BExpr:
-    """A NaN value against a column: false (`<>` true) on a value row, NULL on a NULL row."""
-    return _mismatch(Op.NE if op is Op.NE else Op.EQ, (column,))
-
-
-def _property_type_hint(declared: PropertyType) -> str | None:
-    """The one static hint an unfit numeric `$param` gets, per declared property type."""
-    if declared in (int, float):
-        return "pass an int in int64 range or a float"
-    if declared is Decimal:
-        return "pass an int or Decimal"
-    return None
-
-
-def _nan_cast(column: BCol, other: BCol) -> PgType:
-    """The NaN literal's type: the column's own if PostgreSQL has NaN for it, else its peer's."""
-    return column.pg_type if column.pg_type in _NAN_TYPES else other.pg_type
-
-
-def _fold_values(
-    op: Op, left: _ValueSource, right: _ValueSource, text: str, span: Span
-) -> ConstValue:
-    """Compare two values Cypher decides alone (two literals, or two `$parameters`)."""
-    if left.value is None or right.value is None:
-        return ConstValue.NULL
-    for side in (left, right):
-        if side.param is not None and _category(side.value) is None:
-            raise ParameterError(
-                f"parameter {bounded_text(side.shown)} has unsupported type "
-                f"{type(side.value).__name__}",
-                query=text,
-                span=side.span,
-            )
-    if _is_nan(left.value) or _is_nan(right.value):
-        return ConstValue.TRUE if op is Op.NE else ConstValue.FALSE
-    left_category = _category(left.value)
-    if left_category is None or left_category != _category(right.value):
-        match op:
-            case Op.EQ:
-                return ConstValue.FALSE
-            case Op.NE:
-                return ConstValue.TRUE
-            case _:
-                return ConstValue.NULL
-    if isinstance(left.value, bool) and op not in (Op.EQ, Op.NE):
-        # Booleans are not ordered in Cypher, whatever PostgreSQL says about false < true.
-        return ConstValue.NULL
-    if left_category == "str" and op not in (Op.EQ, Op.NE):
-        unstorable = next(
-            (
-                side
-                for side in (left, right)
-                if isinstance(side.value, str) and not _str_fits(side.value)
-            ),
-            None,
-        )
-        if unstorable is not None:
-            raise UnsupportedCypherError(
-                "a string PostgreSQL cannot store cannot be ordered",
-                query=text,
-                span=unstorable.span,
-                hint="compare it with = or <> instead",
-            )
-    try:
-        answer = _compare(op, left.value, right.value)
-    except TypeError:
-        # Two values of one kind can still be incomparable in Python (naive vs aware datetimes).
-        raise CypherSemanticError(
-            "values cannot be compared",
-            query=text,
-            span=span,
-            hint=_incomparable_hint(left, right),
-        ) from None
-    return ConstValue.TRUE if answer else ConstValue.FALSE
-
-
-def _incomparable_hint(left: _ValueSource, right: _ValueSource) -> str | None:
-    """Name the value tokens only; their values never enter a message."""
-    names: list[str] = []
-    for side in (left, right):
-        if side.label is not None:
-            names.append(bounded_text(side.label))
-    if not names:
-        return None
-    return f"{' and '.join(names)} must hold values of the same kind"
-
-
-def _compare(op: Op, left: Any, right: Any) -> bool:  # Any: both sides share one _category
-    if op is Op.EQ:
-        return bool(left == right)
-    if op is Op.NE:
-        return bool(left != right)
-    if op is Op.LT:
-        return bool(left < right)
-    if op is Op.LE:
-        return bool(left <= right)
-    if op is Op.GT:
-        return bool(left > right)
-    return bool(left >= right)
-
-
-def _category(value: object) -> str | None:
-    if isinstance(value, bool):
-        return "bool"
-    if isinstance(value, (int, float, Decimal)):
-        return "number"
-    if isinstance(value, str):
-        return "str"
-    if isinstance(value, datetime):
-        return "datetime"
-    if isinstance(value, date):
-        return "date"
-    if isinstance(value, UUID):
-        return "uuid"
-    return None
-
-
 def _labels(candidates: tuple[NodeType, ...], slot: _NodeSlot) -> str:
     if len(candidates) == 1:
         return f":{candidates[0].label}"
     return bounded_text(slot.pattern.var.text) if slot.pattern.var is not None else "the node"
-
-
-def _columns(edge: EdgeType, side: NodeType) -> str:
-    """The foreign-key columns that relate the two labels, for the error hint.
-
-    A join table has a column pointing at each end, so the answer depends on the side asked
-    about; a foreign key lives in one end's row, so that column set is the answer either way.
-    """
-    match carrier(edge):
-        case Carrier.TARGET:
-            columns = edge.source_columns
-        case Carrier.SOURCE:
-            columns = edge.target_columns
-        case _:
-            columns = (
-                edge.source_columns if side.label == edge.source.label else edge.target_columns
-            )
-    return ", ".join(f"{quote_ident(edge.table)}.{quote_ident(column)}" for column in columns)
 
 
 def _only(candidates: tuple[NodeType, ...], allowed: list[NodeType]) -> tuple[NodeType, ...]:
@@ -1745,110 +1361,3 @@ def _connects(
             return backward
         case _:
             return forward or backward
-
-
-def _backwards(direction: Direction) -> Direction:
-    """The direction that walks the same declared edges the other way around."""
-    match direction:
-        case Direction.OUT:
-            return Direction.IN
-        case Direction.IN:
-            return Direction.OUT
-        case _:
-            return Direction.BOTH
-
-
-# CPython's `str(int)` digit cap is a runtime setting (`PYTHONINTMAXSTRDIGITS`); 0 means none.
-def _count_prints(count: int) -> bool:
-    """Whether this interpreter will let the count be printed."""
-    digits = sys.get_int_max_str_digits()
-    return digits == 0 or count < 10**digits
-
-
-def _count_text(count: int) -> str:
-    """`count` in decimal, or a truthful lower bound when CPython would refuse to print it."""
-    if _count_prints(count):
-        return str(count)
-    return f"at least 10**{sys.get_int_max_str_digits()}"
-
-
-def _path_limit_hint(start: str, goal: str, count: int) -> str:
-    """The fix for `max_inferred_paths`, naming a runnable limit whenever the count prints."""
-    if not _count_prints(count):
-        return (
-            f"declare an Edge between :{start} and :{goal}; {_count_text(count)} alternatives "
-            "make a raised max_inferred_paths impractical"
-        )
-    return (
-        f"declare an Edge between :{start} and :{goal}, or raise "
-        f"Limits(max_inferred_paths={count}); each alternative adds one OR EXISTS branch"
-    )
-
-
-def _is_nan(value: object) -> bool:
-    if isinstance(value, float):
-        return math.isnan(value)
-    if isinstance(value, Decimal):
-        return value.is_nan()
-    return False
-
-
-def _fits(value: object, property_type: PropertyType) -> bool:
-    """Whether `value` is stored as the declared property type, per the api.md table.
-
-    A numeric value of the other kind is not stored: `_value_comparison` compares the `float`/`int`
-    pair in Cypher's one numeric domain before this check.
-    """
-    if value is None:
-        return True
-    if property_type is str:
-        return isinstance(value, str) and _str_fits(value)
-    if property_type is bool:
-        return isinstance(value, bool)
-    if property_type is int:
-        return _int_fits(value)
-    if property_type is float:
-        return isinstance(value, float) or _int_fits(value)
-    if property_type is Decimal:
-        return _decimal_fits(value)
-    if property_type is date:
-        return isinstance(value, date) and not isinstance(value, datetime)
-    if property_type is datetime:
-        return isinstance(value, datetime)
-    if property_type is UUID:
-        return isinstance(value, UUID)
-    return False
-
-
-def _str_fits(value: str) -> bool:
-    if "\x00" in value:
-        return False
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
-def _int_fits(value: object) -> bool:
-    return (
-        isinstance(value, int) and not isinstance(value, bool) and _INT64_MIN <= value <= _INT64_MAX
-    )
-
-
-def _decimal_fits(value: object) -> bool:
-    if _int_fits(value):
-        return True
-    if not isinstance(value, Decimal):
-        return False
-    if value.is_nan():
-        return True
-    if value.is_infinite():
-        return False
-    digits = value.as_tuple().digits
-    exponent = value.as_tuple().exponent
-    if not isinstance(exponent, int):
-        return False
-    whole = max(len(digits) + exponent, 0)
-    fraction = max(-exponent, 0)
-    return whole <= _DECIMAL_PRECISION and fraction <= _DECIMAL_SCALE
