@@ -52,10 +52,11 @@ Start with the [tutorial](docs/tutorial.md); every name is in the [API reference
 Correctness is checked on a real PostgreSQL against the official
 [openCypher TCK](https://github.com/opencypher/openCypher/tree/main/tck), vendored in
 `vendor/opencypher-tck/`: 220 features, 3,897 scenario instances (1,615 declarations; outlines expand to 3,897).
-12 are in scope today, 78 are planned (they run, and must keep failing until promoted), and the other
-3,807 are out of scope; `tests/tck/scope.toml` classifies every instance and
-[the design](docs/design.md#tck) records why. `make tck` prints
-`in-scope passing: N / N, out-of-scope: M (by category)` and, below it, `planned: 78 (must not pass)`.
+`tests/tck/scope.toml` classifies every instance and [the design](docs/design.md#tck) records why.
+`make tck` prints the live split: its first line is
+`in-scope passing: N / N, out-of-scope: M (by category)`, then `planned: P (must not pass)` and one
+count line per category, including `in`; N, M and P are the live counts.
+[The vision](docs/VISION.md#correctness-bar-the-opencypher-tck) states that split.
 
 ## License
 

@@ -56,7 +56,8 @@ architect, issue-tracked):
 - `tests/tck/scope.toml` accounts for **every** scenario: `in` (must pass), `planned` (runs and
   must not pass until promoted), or `out-of-scope` with a named reason category (e.g. `write-query`,
   `projection`, `aggregation`, `schemaless-only`). Silent skips and `xfail` on in-scope scenarios
-  are forbidden.
+  are forbidden. The live split is 12 `in`, 78 `planned` and 3,807 out of scope, and `make tck`
+  prints it.
 - The in-scope pass count is a ratchet: it may only go up. It has moved down once, as a reviewed
   correction (172 → 12, see
   [compile-error expectations](design.md#compile-error-expectations)), never silently; moving a

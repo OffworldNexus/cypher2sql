@@ -181,7 +181,9 @@ Python namespace per document, one pytest item per block in order.
 
 The TCK assumes a schemaless graph and full projections; we return keys over a static schema. The corpus is
 220 features, 3,897 scenario instances (1,615 declarations; outlines expand to 3,897);
-`tests/tck/scope.toml` answers for every instance. The adapter (`tests/tck/`) derives per scenario the schema
+`tests/tck/scope.toml` answers for every instance. [VISION](VISION.md#correctness-bar-the-opencypher-tck)
+records the live split of `in`, `planned` and out-of-scope instances — the one place those numbers are
+written — and `make tck` prints it. The adapter (`tests/tck/`) derives per scenario the schema
 a developer would declare and compares node identities.
 
 1. **Read** features with a purpose-built Gherkin reader; key = `features/` path + title (` #<row>` for outlines).
@@ -221,11 +223,17 @@ in_scope_floor = 12   # must equal the number of "in" entries; lowering it needs
 | `projection` | returns anything but one node variable (properties, relationships, paths, several columns) | no |
 | `aggregation` | depends on aggregates (`count`, `collect`, …) | not in 0.1.0 |
 | `ordering-paging` | depends on `ORDER BY`, `SKIP`, `LIMIT` | no (keys are a set) |
-| `unsupported-clause` | `UNWIND`, `UNION`, `CALL`, `FOREACH`, procedures, a named path (`MATCH p = …`), a second `MATCH`, `WITH`, or a variable-length relationship; a query that returns something other than one node variable is `projection` even when it also has one of those, e.g. `MATCH (a)-[r*1..1]->(b) RETURN r` (13 rows) | not in 0.1.0 |
-| `unsupported-expression` | functions/operators outside our expression language (temporal, maps, `CASE`, comprehensions, type conversion), pattern predicates | not in 0.1.0 |
+| `unsupported-clause` | `UNWIND`, `UNION`, `CALL`, `FOREACH`, procedures and a named path (`MATCH p = …`) are not in 0.1.0. A second `MATCH`, `WITH` and a variable-length relationship are promised: a row-returning query using one is `planned`, while an *error-expecting* one is here because its construct is not compiled and the expected error is never reached. A query that returns something other than one node variable is `projection` even when it also has one of those, e.g. `MATCH (a)-[r*1..1]->(b) RETURN r` (13 rows) | no while the construct is uncompiled |
+| `unsupported-expression` | functions/operators outside our expression language that 0.1.0 does not promise (temporal, maps, `CASE`, comprehensions, type conversion), and an *error-expecting* scenario on a promised string/list predicate, `EXISTS` or a pattern predicate, whose construct is not compiled so the expected error is never reached. A row-returning query using one of those promised features is `planned` | no while the construct is uncompiled |
 | `schemaless-only` | the graph or query has no static-schema equivalent (multi-label nodes, mixed property types, ambiguous or untyped unlabeled matches, runtime `labels()`/`type()`) | no |
 | `runtime-error` | expects an error raised at run time | no |
 | `setup-unsupported` | setup is not plain `CREATE` | no |
+
+`planned` is a row-returning scenario whose feature is promised for 0.1.0 but not compiled yet — `WITH`, a second
+`MATCH`, bounded variable-length paths, string/list predicates, `EXISTS`, the remaining pattern forms; it runs, and
+must not pass. An *error-expecting* scenario whose construct is not compiled is out of scope in that construct's
+category instead, because the expected error is never reached: that is why some second-`MATCH` and variable-length
+error scenarios are `unsupported-clause` while the row-returning ones are `planned`.
 
 The classifier is a first-match ladder over one scenario, in this order: `runtime-error`,
 `setup-unsupported`, `write-query`, `unsupported-clause` (a clause keyword or a named path),
@@ -237,11 +245,11 @@ needs a second `MATCH` or `WITH`, or whose single returned identifier is not a n
 by hand in `scope.toml`, and the generator keeps a hand classification. The generator only ever
 emits `planned` and the never-categories; a human sets `in`.
 
-The 0.1.0 scope correction moved `planned` from 220 to 78 rows: 116 to `unsupported-clause`
-(named paths, and error scenarios whose detail the runner cannot verify), 17 to `projection`
-(a relationship or a computed value) and 9 to `unsupported-expression` (pattern predicates and
-expressions). Separately, dropping the named-graph setup moved 17 `projection` and 2
-`schemaless-only` rows to `setup-unsupported`. `in` stayed at 12 and `in_scope_floor` stayed at 12.
+The 0.1.0 scope correction moved most `planned` rows to `unsupported-clause` (named paths, and error
+scenarios whose detail the runner cannot verify) and the rest to `projection` (a relationship or a
+computed value) or `unsupported-expression` (pattern predicates and expressions). Separately, dropping
+the named-graph setup moved some `projection` and `schemaless-only` rows to `setup-unsupported`. `in`
+and `in_scope_floor` were not lowered.
 
 **Ratchet:** `tests/tck/test_scope.py` fails on a missing scenario, stale key, unknown category, or
 `in_scope_floor` ≠ the `in` count, so a coverage decrease is a visible, reviewed diff; `make tck`
