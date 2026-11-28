@@ -13,10 +13,17 @@ inferred path is inlined into the pattern; several stay `BInferred` so the plann
 
 Comparisons are decided against the declared types: a literal that cannot fit folds per Cypher
 (`=` false/null, `<>` true/null, ordering null) and a `$param` that cannot fit raises instead, so
-no value ever reaches PostgreSQL as a mismatched cast. A NaN value folds the same way, while a
-NaN column keeps its three-valued answer through an explicit guard. Labels are static, so `n:Label`
-folds to a constant. String ordering never depends on the database collation: the planner pins
-`COLLATE "C"`, and a string PostgreSQL cannot store is refused in an ordering comparison.
+no value ever reaches PostgreSQL as a mismatched cast. Numbers are one domain for a *value*
+compared with a property: a finite `float` against an `int` property binds its exact value — an
+integral float inside int64 as that `int` (`%s::bigint`, index-friendly), otherwise as the double's
+exact decimal (`%s::numeric`) — so the `bigint` column is promoted exactly and never rounded; an
+`int` against a `float` property binds as the nearest double, and an integer no double equals folds
+`=`/`<>` and orders against the neighbouring double, so neither direction rounds an int64. A NaN
+value folds, while a NaN column keeps its three-valued answer through an explicit guard; ±infinity
+against an `int` property folds to its definite answer, keeping the row's null-ness. Labels are
+static, so `n:Label` folds to a constant. String ordering never depends on the database collation:
+the planner pins `COLLATE "C"`, and a string PostgreSQL cannot store is refused in an ordering
+comparison.
 """
 
 from __future__ import annotations
@@ -1232,17 +1239,22 @@ class _Binder:
         if value.value is None:
             return BConst(ConstValue.NULL)
         declared = property_type(column.pg_type)
+        if declared is int and isinstance(value.value, float):
+            return self._int_float_comparison(op, column, value.value)
         if not _fits(value.value, declared):
             if value.param is not None:
                 raise ParameterError(
                     f"parameter {value.label} is not a valid {_property_type_label(declared)}",
                     query=self._text,
                     span=value.span,
+                    hint=_property_type_hint(declared),
                 )
             return self._literal_mismatch(op, column, value)
         if _is_nan(value.value):
             # A NaN value keeps its null-ness: ordering is false on a value row, null on NULL.
-            return _mismatch(Op.NE if op is Op.NE else Op.EQ, (column,))
+            return _nan_fold(op, column)
+        if declared is float and isinstance(value.value, int):
+            return self._int_float_column_comparison(op, column, value.value)
         if declared in _UNORDERED and op not in (Op.EQ, Op.NE):
             # Booleans are not ordered in Cypher, so `active > true` is null, not PostgreSQL's
             # `TRUE > FALSE`.
@@ -1251,6 +1263,62 @@ class _Binder:
             return BCmp(op, column, BConst(ConstValue.TRUE if value.value else ConstValue.FALSE))
         comparison = BCmp(op, column, self._value(value.value, column.pg_type))
         if op in (Op.GT, Op.GE) and column.pg_type in _NAN_TYPES:
+            return BAnd((comparison, BCmp(Op.NE, column, BNaN(column.pg_type))))
+        return comparison
+
+    def _int_float_comparison(self, op: Op, column: BCol, number: float) -> BExpr:
+        """A float compared with an int property, in Cypher's one numeric domain.
+
+        An integral float inside int64 is exactly an integer, so it binds as that `int` and
+        compares `%s::bigint` — exact and index-friendly on the column. A fractional float, or a
+        magnitude outside int64, binds as the double's exact decimal value and casts
+        `%s::numeric`, so the `bigint` column is promoted exactly and no int64 bit is ever
+        rounded. NaN folds like every other NaN value, and ±infinity is beyond every int64, so
+        its answer is definite and only null-ness is kept.
+        """
+        if math.isnan(number):
+            return _nan_fold(op, column)
+        if math.isinf(number):
+            match op:
+                case Op.EQ:
+                    answer = False
+                case Op.NE:
+                    answer = True
+                case Op.LT | Op.LE:
+                    answer = number > 0
+                case _:
+                    answer = number < 0
+            return BFold(BIsNull(column), negated=answer)
+        if number.is_integer() and _INT64_MIN <= number <= _INT64_MAX:
+            return BCmp(op, column, self._value(int(number), PgType.BIGINT))
+        return BCmp(op, column, self._value(Decimal(number), PgType.NUMERIC))
+
+    def _int_float_column_comparison(self, op: Op, column: BCol, number: int) -> BExpr:
+        """An int compared with a float property, exactly, through the nearest double.
+
+        `float(number)` is the nearest double. When it is the number itself one `double
+        precision` comparison is exact. Otherwise no double equals the number, so `=`/`<>` fold
+        and ordering compares against the nearest double with the operator its side demands: if
+        the double is below the number, `d < n` is `d <= nearest`; if above, `d < n` is
+        `d < nearest`, and `>` mirrors. Only a `>`/`>=` needs the NaN-column guard, because
+        PostgreSQL sorts NaN above every double while Cypher makes the comparison false.
+        """
+        nearest = float(number)
+        if nearest == number:
+            comparison = BCmp(op, column, self._value(nearest, column.pg_type))
+        elif op is Op.EQ:
+            return BFold(BIsNull(column))
+        elif op is Op.NE:
+            return BFold(BIsNull(column), negated=True)
+        else:
+            match op:
+                case Op.LT | Op.LE:
+                    operator = Op.LE if nearest < number else Op.LT
+                case _:
+                    operator = Op.GE if nearest > number else Op.GT
+            comparison = BCmp(operator, column, self._value(nearest, column.pg_type))
+        if op in (Op.GT, Op.GE):
+            # A float property is always `double precision`, which PostgreSQL has NaN for.
             return BAnd((comparison, BCmp(Op.NE, column, BNaN(column.pg_type))))
         return comparison
 
@@ -1415,6 +1483,20 @@ def _mismatch(op: Op, columns: tuple[BCol, ...]) -> BExpr:
             return BFold(guard, negated=True)
         case _:
             return BConst(ConstValue.NULL)
+
+
+def _nan_fold(op: Op, column: BCol) -> BExpr:
+    """A NaN value against a column: false (`<>` true) on a value row, NULL on a NULL row."""
+    return _mismatch(Op.NE if op is Op.NE else Op.EQ, (column,))
+
+
+def _property_type_hint(declared: PropertyType) -> str | None:
+    """The one static hint an unfit numeric `$param` gets, per declared property type."""
+    if declared in (int, float):
+        return "pass an int in int64 range or a float"
+    if declared is Decimal:
+        return "pass an int or Decimal"
+    return None
 
 
 def _nan_cast(column: BCol, other: BCol) -> PgType:
@@ -1630,7 +1712,11 @@ def _is_nan(value: object) -> bool:
 
 
 def _fits(value: object, property_type: PropertyType) -> bool:
-    """Whether `value` fits the declared property type, per the api.md table."""
+    """Whether `value` is stored as the declared property type, per the api.md table.
+
+    A numeric value of the other kind is not stored: `_value_comparison` compares the `float`/`int`
+    pair in Cypher's one numeric domain before this check.
+    """
     if value is None:
         return True
     if property_type is str:

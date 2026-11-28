@@ -95,15 +95,28 @@ only by predicates are `CROSS JOIN`ed.
   `_emit.quote_ident` always quotes table/column names (`"` doubled), even `customer`; only `[nr][0-9]+` is bare.
 - **Values** are `%s::<pg_type>` placeholders appended while writing (textual order, `len(params) ==
   sql.count("%s")`). Cast = the compared property's pg_type, else api.md's Python-type table (lists:
-  `%s::<type>[]`); unfit values raise `ParameterError` first. `true`/`false`/`null` are keywords.
+  `%s::<type>[]`); unfit values raise `ParameterError` first, with the hint "pass an int in int64 range or a
+  float" for an `int`/`float` property and "pass an int or Decimal" for a `Decimal` property, which takes no
+  `float` (a literal folds, a `$param` raises). Cypher's `int` and `float` are one domain for a value: an
+  integral `float` inside int64 against an `int` property binds as that `int` and `%s::bigint` (exact and
+  index-friendly), a *finite* fractional or out-of-int64 one as `Decimal(value)` (the double's exact binary
+  value) and `%s::numeric`, so the `bigint` column is never rounded; NaN/±infinity fold with no placeholder.
+  An `int` against a `float` property is written `%s::double precision` as `float(value)`; an integer no
+  double equals folds `=`/`<>` and orders against its neighbouring double. `true`/`false`/`null` are keywords.
 - **Semantics:** SQL's three-valued logic matches Cypher for `AND/OR/NOT`, `IS NULL` and comparisons (see
   folds, NaN); `XOR` is `<>`; strings order `COLLATE "C"`. An undirected same-type edge emits `(fwd) OR
   (bwd)`; `(a)-[r]->(a)` links both ends; two patterns of one edge get `(keys of r1) <> (keys of r2)`, once, in the group
-  holding both rows (outer `WHERE` when both are the target's row).
+  holding both rows (outer `WHERE` when both are the target's row). Two *properties* of different numeric
+  types compare in PostgreSQL's common type, so a `bigint` above 2⁵³ can round to `double precision`; the
+  float8→numeric cast exists but is not exact (it rounds through the shortest decimal).
 - **Folds** (no placeholder), with `N` = OR of `<col> IS NULL`: a literal of another type has `=` → `(N AND NULL)`
   (false on non-null rows, NULL on a NULL row), `<>` → `(NOT N OR NULL)`, ordering → plain `NULL`; a NaN value has
   `=`/ordering → `(N AND NULL)`, `<>` → `(NOT N OR NULL)`; a NUL/surrogate string has `=`/`<>` the same
   N-preserving false/true, ordering → `UnsupportedCypherError`; so `NOT (c.country = 5)` skips only Alan's NULL.
+  A `float` value against an `int` property is not a type mismatch: it binds as an exact number (Values), and ±infinity
+  there is beyond every int64, so ordering folds to its definite answer with only the null-ness kept
+  (`< +inf` → `(NOT N OR NULL)`, `> +inf` → `(N AND NULL)`); a float NaN against an `int` property folds as NaN does,
+  and so does an `int` no double equals against a `float` property (`=`/`<>` only).
 - **NaN** (`double precision`/`numeric`): PostgreSQL makes NaN equal itself and above all numbers; Cypher
   makes comparisons FALSE (`<>` TRUE). A NaN `$param`/value has no placeholder (folds above). For a NaN
   **column**, `col op v`: `=`, `<>`, `<`, `<=` are right; `>`/`>=` must preserve NULL — add

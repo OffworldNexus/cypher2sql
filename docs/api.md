@@ -31,10 +31,20 @@ Schema.to_sql(cypher: str | Template, params: Mapping[str, object] | None = None
 
 `params` supplies `$name` values (extras ignored). A `$param` must fit the property's declared type
 ([table](#node-and-column)), so PostgreSQL never rejects or echoes it; a missing one raises `ParameterError` naming
-`$name`, a misfit one naming `$name` and the declared type, never the value; the one exception is a label/type selector, whose rejected text is echoed so the message can name the declaration it should have been. A caller `$param` of another type is
+`$name`, a misfit one naming `$name` and the declared type, never the value; the one exception is a label/type selector, whose rejected text is echoed so the message can name the declaration it should have been. A caller `$param` of another non-numeric type is
 rejected (a silently empty result is a bug); `c.country = 5` is false (null when `country` is null), `<>` true on non-null
 and null on null, ordering with a different type is null, so `NOT` skips only the NULL row; NaN compares false (`<>`: true)
-whether the NaN is in the column or the value. Values never enter Cypher text: use `$param`.
+whether the NaN is in the column or the value. Cypher's `int` and `float` are one domain for a *value* compared
+with a property, never for two properties: a `float` value compared with an `int` property matches by value
+(`score = 5.0` matches 5, `<> 5.0` excludes it) exactly, and an `int` value compared with a `float` property is
+exact too (`9007199254740993` never matches the double `9007199254740992.0`); an integer no double can equal
+makes `=` false on every non-null row (NULL on a NULL row) and `<>` true, and orders against the neighbouring
+double (`rating < 9007199254740993` emits `"rating" <= %s::double precision` with `9007199254740992.0`).
+±infinity and NaN exist only as a `$param` (`float("inf")`), never as a Cypher literal; ±infinity against an
+`int` property is above / below every integer (`< +inf` is true on every non-null row). A `decimal.Decimal`
+property takes an `int` or a `Decimal` value only: a `float` is a type mismatch (`m.balance = 5.0` is false on
+every non-null row, NULL on a NULL row; a `$param` raises `ParameterError`). Two *properties* of different
+numeric types compare in PostgreSQL's common type (see design.md). Values never enter Cypher text: use `$param`.
 
 ## t-string queries
 On Python ≥ 3.14 a query may be a t-string: stdlib `string.templatelib.Template`, or any object with `.strings`/`.interpolations`
@@ -72,7 +82,7 @@ SQLQuery.to_template() -> Template  # coming in 0.1.0 (Python >= 3.14)
 | Attribute | Type | Meaning |
 |---|---|---|
 | `sql` | `str` | One `SELECT`, no trailing semicolon, positional `%s` placeholders |
-| `params` | `tuple[object, ...]` | One value per `%s` occurrence, in textual order |
+| `params` | `tuple[object, ...]` | One value per `%s` occurrence, in textual order; a *finite* `float` compared with an `int` property is its exact `int` when integral and inside int64 (`5.0` -> `5`) and its exact `decimal.Decimal` otherwise (`5.5` -> `Decimal('5.5')`), while NaN/±infinity bind no placeholder; an `int` compared with a `float` property binds its nearest `float` for ordering, and `=`/`<>` bind no placeholder when no double equals it |
 | `columns` | `tuple[str, ...]` | Output column names = the target node's key columns, in key order |
 
 `len(q.params) == q.sql.count("%s")`, with no other `%` and a cast on every placeholder; `sql` is our own generated text, never
@@ -124,8 +134,8 @@ listed; a property is a `PropertyType` (same-named column) or a `Column` (rename
 | Type | Cast | A `$param` fits if it is (`None` always fits) |
 |---|---|---|
 | `str` | `text` | a `str` with no NUL and no surrogate code point (it must `encode("utf-8")`) |
-| `int` | `bigint` | an `int`, not `bool`, in −2⁶³ … 2⁶³−1 (Cypher integers are 64-bit) |
-| `float` | `double precision` | a `float`, including ±inf and NaN as in Cypher, or a fitting `int` |
+| `int` | `bigint`; `numeric` for a finite fractional or out-of-int64 `float` | an `int`, not `bool`, in −2⁶³ … 2⁶³−1 (Cypher integers are 64-bit), or a `float` |
+| `float` | `double precision` | a `float`, including ±inf and NaN as in Cypher, or a fitting `int` (an exact comparison) |
 | `bool` | `boolean` | a `bool` |
 | `decimal.Decimal` | `numeric` | a fitting `int`, NaN, or a finite `Decimal` with ≤ 131072 digits before the point and ≤ 16383 after (PostgreSQL's limits; no infinities: PostgreSQL < 14 lacks them) |
 | `datetime.date` | `date` | a `date` that is not a `datetime` |
