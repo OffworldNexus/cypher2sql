@@ -223,6 +223,10 @@ def _document_blocks() -> tuple[Block, ...]:
 
 BLOCKS = _document_blocks()
 
+# Ids of document blocks whose pytest item actually ran; a skipped item never enters here, and
+# `test_every_requires_py314_block_ran` uses it to prove the 3.14 blocks execute on 3.14.
+_EXECUTED: set[str] = set()
+
 
 def _note(config: pytest.Config, text: str) -> None:
     """Queue a line for the `pytest_terminal_summary` hook in `tests/conftest.py`."""
@@ -322,6 +326,7 @@ def test_document_block(
     monkeypatch.setenv("PGUSER", "postgres")
     monkeypatch.setenv("PGDATABASE", database.name)
     monkeypatch.delenv("PGPORT", raising=False)
+    _EXECUTED.add(block.id)
 
     if block.pending is not None:
         if _still_pending(block, database, request):
@@ -477,6 +482,17 @@ def test_requires_blocks_are_counted_for_the_skip_line() -> None:
     assert len(skipped) == (2 if sys.version_info < PYTHON_3_14 else 0)
     assert skip_message(1).startswith("skipped 1 block requiring python 3.14 (running ")
     assert skip_message(2).startswith("skipped 2 blocks requiring python 3.14 (running ")
+
+
+def test_every_requires_py314_block_ran_on_python_3_14() -> None:
+    """Deferred below 3.14 and executed (never skipped) on 3.14, in this same file run."""
+    required = {block.id for block in BLOCKS if block.requires_py314}
+    assert required, "no ```python requires: py3.14``` block left in the documentation"
+    if sys.version_info < PYTHON_3_14:
+        assert required & _EXECUTED == set()
+        assert skip_message(len(required)).startswith(f"skipped {len(required)} ")
+        return
+    assert sorted(required - _EXECUTED) == []
 
 
 # ---------------------------------------------------------------- closing guard (tools/tracker.py)

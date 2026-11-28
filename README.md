@@ -38,7 +38,8 @@ WHERE n1."country" = %s::text
 
 Run it with any driver: `conn.execute(q.sql, q.params)` (psycopg), or feed it to your ORM. A single-column
 key fits `WHERE id IN (...)`, a `psycopg.sql` wrapper still needs your own literal `%` as `%%`, and composite keys
-join a CTE. Compiling never touches the database; on Python ≥ 3.14 a [t-string](docs/api.md#t-string-queries) may carry the `$params`.
+join a CTE. Compiling never touches the database; on Python ≥ 3.14 a [t-string](docs/api.md#t-string-queries) carries its
+values as `{expr}` and takes no `params` dict.
 
 - Your database stays relational: no graph extension, no data migration, no runtime dependencies.
 - Values are always bound parameters; identifiers always come from your declared schema.

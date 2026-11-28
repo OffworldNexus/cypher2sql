@@ -38,14 +38,16 @@ whether the NaN is in the column or the value. Values never enter Cypher text: u
 
 ## t-string queries
 On Python ≥ 3.14 a query may be a t-string: stdlib `string.templatelib.Template`, or any object with `.strings`/`.interpolations`
-(structural, no import). A Template carries every value: each interpolation is bound as a parameter in template order, text comes
-from `.strings` (never re-parsed from values), and the query takes no `params` (that is only for `str`); a `$name` left in template
-text is a `ParameterError` whose hint says use `{name}`. On < 3.14 only `str` is accepted. Before parsing, the front-end checks
+(structural, no import). A Template carries every value: each interpolation is bound as a parameter, text comes from `.strings`
+(never re-parsed from values), and the query takes no `params` (that is only for `str`); `q.params` follows the emitted SQL's
+textual order, not the interpolations' order. A `$name` left in template text is a `ParameterError` whose hint says use `{name}`.
+The structural object is accepted on every version; only the `t"..."` syntax needs 3.14. An interpolation is any object with
+`value`, `expression`, `conversion` and `format_spec` (stdlib `Interpolation`). Before parsing, the front-end checks
 `len(.strings) == len(.interpolations) + 1` (else `TypeError`) and `len("".join(.strings)) + len(.interpolations) <= max_query_length` (else `LimitExceededError`).
 
-- `to_sql(template, params)` raises `TypeError`: pass no `params`; `{x!r}` or `{x:>5}` → `CypherSyntaxError`. An interpolation in
-  a label, type, property-name or variable position → `CypherSyntaxError` ("interpolations are values; names come from the query text").
-- Double literal braces (`{{`/`}}`), property maps included; errors show `{expr}` and name it, never the value.
+- `to_sql(template, params)` raises `TypeError`: pass no `params`; `{x!r}` or `{x:>5}` → `CypherSyntaxError` at the `!r`/`:>5`.
+  An interpolation in a label, type, property-name or variable position → `CypherSyntaxError` ("interpolations are values; names come from the query text").
+- Double literal braces (`{{`/`}}`), property maps included; errors show the interpolation as written and name it, never the value.
 
 ```python
 q = shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c", {"country": "FR"})
@@ -54,16 +56,18 @@ print(q.params, q.columns)
 ```text output
 ('FR',) ('id',)
 ```
-<!-- pending: #18 -->
 ```python requires: py3.14
 country = "FR"
 q = shop.to_sql(t"MATCH (c:Customer {{country: {country}}}) RETURN c")
-print(q.params, q.columns)  # ('FR',) ('id',)
+print(q.params, q.columns)
+```
+```text output
+('FR',) ('id',)
 ```
 
 ## `SQLQuery`
 ```text
-SQLQuery.to_template() -> Template  # Python >= 3.14
+SQLQuery.to_template() -> Template  # coming in 0.1.0 (Python >= 3.14)
 ```
 | Attribute | Type | Meaning |
 |---|---|---|
@@ -74,13 +78,13 @@ SQLQuery.to_template() -> Template  # Python >= 3.14
 `len(q.params) == q.sql.count("%s")`, with no other `%` and a cast on every placeholder; `sql` is our own generated text, never
 caller input — a plain `str`, not `LiteralString`; pyright users cast it where they pass it on (`cast(LiteralString, q.sql)`), that call being the trust boundary. It runs with psycopg 3 `conn.execute`, psycopg 2 `cur.execute`, Django `RawSQL`, SQLAlchemy `exec_driver_sql`; pass `q.params` even when empty.
 
-To embed it, best first — only `q.sql`/`to_template()` is spliced, never a value:
+To embed it, best first once `to_template()` lands in 0.1.0 — only `q.sql`/`to_template()` is spliced, never a value:
 
-1. t-string (Python ≥ 3.14, psycopg ≥ 3.3): `{q.to_template():q}` nests the fragment and continues `$n`; only a nested Template composes — a `%s` string can never enter a t-string.
+1. t-string (Python ≥ 3.14, psycopg ≥ 3.3, coming in 0.1.0): `{q.to_template():q}` nests the fragment and continues `$n`; only a nested Template composes — a `%s` string can never enter a t-string.
 2. `psycopg.sql` (or any wrapper): splices `q.sql` unchanged, but the final statement still doubles your own literal `%` as `%%`; params in textual order.
-3. f-string splice (portable): params in textual order, your own `%` as `%%`, best as a parenthesised CTE ([tutorial §7](tutorial.md#7-use-the-keys-in-a-bigger-query)).
+3. f-string splice (portable, available now): params in textual order, your own `%` as `%%`, best as a parenthesised CTE ([tutorial §7](tutorial.md#7-use-the-keys-in-a-bigger-query)).
 
-`to_template()` returns a Template: each `%s` becomes one `Interpolation` carrying `params[i]` in order and `%%` becomes `%`. Python ≥ 3.14 only (else `RuntimeError` naming it); psycopg ≥ 3.3 executes `{q.to_template():q}`; floor 3.12, zero dependencies.
+From 0.1.0, `to_template()` returns a Template: each `%s` becomes one `Interpolation` carrying `params[i]` in order and `%%` becomes `%`. Python ≥ 3.14 only (else `RuntimeError` naming it); psycopg ≥ 3.3 executes `{q.to_template():q}`; floor 3.12, zero dependencies.
 
 <!-- pending: #19 -->
 ```python requires: py3.14

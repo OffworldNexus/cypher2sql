@@ -90,6 +90,7 @@ from ._ir import (
     pg_type,
     property_type,
 )
+from ._lexer import QuerySource
 from ._schema import (
     Column,
     EdgeType,
@@ -120,9 +121,9 @@ _OPS: dict[Comparison, Op] = {
 }
 
 
-def bind(query: Query, text: str, schema: Schema, params: Mapping[str, object]) -> Bound:
-    """Resolve one parsed query against `schema`, with `params` supplying `$name` values."""
-    return _Binder(text, schema, params).bind(query)
+def bind(query: Query, source: QuerySource, schema: Schema) -> Bound:
+    """Resolve one parsed query against `schema`, `source` supplying the value tokens."""
+    return _Binder(source, schema).bind(query)
 
 
 def carrier(edge: EdgeType) -> Carrier:
@@ -143,11 +144,16 @@ def carrier(edge: EdgeType) -> Carrier:
 
 @dataclass(frozen=True, slots=True)
 class _ValueSource:
-    """A literal or a `$param` value, before it is cast to whatever it is compared with."""
+    """A literal or a value token, before it is cast to whatever it is compared with.
+
+    `label` is how the query wrote it (`$name` or `{expression}`), so a message never shows the
+    internal index a template interpolation is addressed by, and never its value.
+    """
 
     value: object
     param: str | None
     span: Span
+    label: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,10 +197,13 @@ type _Resolution = _EdgeResolution | _PathResolution
 class _Binder:
     """One bind of one query; accumulates the parameter values in textual order."""
 
-    def __init__(self, text: str, schema: Schema, params: Mapping[str, object]) -> None:
-        self._text = text
+    def __init__(self, source: QuerySource, schema: Schema) -> None:
+        self._text = source.text
         self._schema = schema
-        self._params = params
+        self._params = source.values
+        self._labels = source.labels
+        self._interpolations = source.interpolations
+        self._template = source.template
         self._values: list[object] = []
         self._node_slots: list[NodePat] = []
         self._rel_slots: list[_RelSlot] = []
@@ -865,7 +874,7 @@ class _Binder:
             return BConst(ConstValue.NULL)
         if not isinstance(source.value, bool):
             raise ParameterError(
-                f"parameter ${name} is not a valid bool", query=self._text, span=span
+                f"parameter {source.label} is not a valid bool", query=self._text, span=span
             )
         return self._value(source.value, PgType.BOOLEAN)
 
@@ -1010,7 +1019,7 @@ class _Binder:
         if not _fits(value.value, declared):
             if value.param is not None:
                 raise ParameterError(
-                    f"parameter ${value.param} is not a valid {_property_type_label(declared)}",
+                    f"parameter {value.label} is not a valid {_property_type_label(declared)}",
                     query=self._text,
                     span=value.span,
                 )
@@ -1089,14 +1098,29 @@ class _Binder:
         )
 
     def _param_value(self, name: str, span: Span) -> _ValueSource:
-        if name not in self._params:
-            raise ParameterError(
-                f"missing parameter ${name}",
-                query=self._text,
-                span=span,
-                hint=f'pass it in params: to_sql(cypher, {{"{name}": ...}})',
-            )
-        return _ValueSource(self._params[name], name, span)
+        if self._template:
+            # A template carries its values as `{expr}`, so only an interpolation token resolves;
+            # a `$name` from its text never does, even spelled `` $`0` `` (same index name).
+            if span in self._interpolations:
+                return _ValueSource(self._params[name], name, span, self._labels[name])
+        elif name in self._params:
+            return _ValueSource(self._params[name], name, span, self._label(name))
+        raise ParameterError(
+            f"missing parameter ${name}",
+            query=self._text,
+            span=span,
+            hint=self._missing_hint(name),
+        )
+
+    def _label(self, name: str) -> str:
+        """How a message names one value token: `$name` or `{expression}`, as written."""
+        return self._labels.get(name, f"${name}")
+
+    def _missing_hint(self, name: str) -> str:
+        """A `str` query takes a `params` entry; a template takes an interpolation."""
+        if self._template:
+            return f"use an interpolation instead: {{{name}}}"
+        return f'pass it in params: to_sql(cypher, {{"{name}": ...}})'
 
     def _mapped_value(self, owner: BOwner, column: Column, expr: Expr) -> BExpr:
         """A property map's `key: value`: equality with a literal or a `$parameter`."""
@@ -1198,7 +1222,7 @@ def _fold_values(
     for side in (left, right):
         if side.param is not None and _category(side.value) is None:
             raise ParameterError(
-                f"parameter ${side.param} has unsupported type {type(side.value).__name__}",
+                f"parameter {side.label} has unsupported type {type(side.value).__name__}",
                 query=text,
                 span=side.span,
             )
@@ -1246,8 +1270,8 @@ def _fold_values(
 
 
 def _incomparable_hint(left: _ValueSource, right: _ValueSource) -> str | None:
-    """Name the parameters only; their values never enter a message."""
-    names = [f"${side.param}" for side in (left, right) if side.param is not None]
+    """Name the value tokens only; their values never enter a message."""
+    names = [side.label for side in (left, right) if side.label is not None]
     if not names:
         return None
     return f"{' and '.join(names)} must hold values of the same kind"

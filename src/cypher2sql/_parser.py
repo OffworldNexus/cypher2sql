@@ -164,10 +164,16 @@ class _Parser:
 
     def _name(self, what: str) -> Name:
         token = self._peek()
+        if token.kind is TokenKind.INTERPOLATION:
+            raise self._interpolation_in_name(token)
         if token.kind not in (TokenKind.IDENT, TokenKind.KEYWORD):
             raise self._syntax(f"expected {what}, found {describe(token)}", token.span)
         self._advance()
         return Name(_token_name(token), token.span)
+
+    def _interpolation_in_name(self, token: Token) -> CypherSyntaxError:
+        """An interpolation is a value; a label, type, property or variable is written as text."""
+        return self._syntax("interpolations are values; names come from the query text", token.span)
 
     @contextmanager
     def _nested(self, span: Span) -> Iterator[None]:
@@ -297,6 +303,8 @@ class _Parser:
         length: tuple[int | None, int | None] | None = None
         if self._peek().kind is TokenKind.LBRACKET:
             self._advance()
+            if self._peek().kind is TokenKind.INTERPOLATION:
+                raise self._interpolation_in_name(self._peek())
             if self._peek().kind in (TokenKind.IDENT, TokenKind.KEYWORD):
                 var = self._name("a relationship variable")
             if self._peek().kind is TokenKind.COLON:
@@ -335,6 +343,8 @@ class _Parser:
 
     def _node_pattern(self) -> NodePat:
         opening = self._expect(TokenKind.LPAREN)
+        if self._peek().kind is TokenKind.INTERPOLATION:
+            raise self._interpolation_in_name(self._peek())
         var = (
             self._name("a variable")
             if self._peek().kind
@@ -456,6 +466,9 @@ class _Parser:
                 self._advance()
                 return Lit(cast(str, token.value), token.span)
             case TokenKind.PARAM:
+                self._advance()
+                return Param(cast(str, token.value), token.span)
+            case TokenKind.INTERPOLATION:
                 self._advance()
                 return Param(cast(str, token.value), token.span)
             case TokenKind.MINUS:

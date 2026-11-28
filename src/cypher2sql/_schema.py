@@ -11,6 +11,7 @@ from typing import Protocol, cast, get_args, runtime_checkable
 from uuid import UUID
 
 from ._errors import SchemaError
+from ._lexer import _TemplateLike, lex
 from ._limits import Limits, _copy_limits
 
 type PropertyType = (
@@ -294,15 +295,25 @@ class Schema:
         object.__setattr__(self, "edges", tuple(copied_edges))
         object.__setattr__(self, "limits", copied_limits)
 
-    def to_sql(self, cypher: str, params: Mapping[str, object] | None = None) -> SQLQuery:
+    def to_sql(
+        self, cypher: str | _TemplateLike, params: Mapping[str, object] | None = None
+    ) -> SQLQuery:
         """Compile one Cypher query into a parameterized `SELECT` over this schema.
 
         Pure: it never touches a database, and the same query and parameters always produce
         byte-identical SQL. A query it cannot compile raises a `QueryError` subclass.
         """
         if not isinstance(cypher, str):
-            raise TypeError(f"cypher must be a str, not {type(cypher).__name__}")
-        if params is not None and not isinstance(params, Mapping):
+            if not isinstance(cypher, _TemplateLike):
+                raise TypeError(
+                    f"cypher must be a str or a t-string template, not {type(cypher).__name__}"
+                )
+            if params is not None:
+                raise TypeError(
+                    "params is only for a str query; a t-string carries its values in "
+                    "{name} interpolations"
+                )
+        elif params is not None and not isinstance(params, Mapping):
             raise TypeError(
                 "params must be a mapping of parameter names to values, "
                 f"not {type(params).__name__}"
@@ -311,13 +322,12 @@ class Schema:
         # import would close the cycle.
         from ._bind import bind
         from ._emit import emit
-        from ._lexer import tokenize
         from ._parser import parse
         from ._plan import plan
 
-        tokens = tokenize(cypher, self.limits)
-        query = parse(tokens, cypher, self.limits)
-        bound = bind(query, cypher, self, {} if params is None else params)
+        source = lex(cypher, self.limits, params)
+        query = parse(source.tokens, source.text, self.limits)
+        bound = bind(query, source, self)
         return emit(plan(bound), bound.values)
 
 

@@ -140,7 +140,6 @@ print(keys(shop.to_sql("MATCH (c:Customer) WHERE c.country <> 'FR' OR c.country 
 [(2,), (3,)]
 ```
 On Python ≥ 3.14, `{country}` binds the value with no params dict; on < 3.14 use `str` + `$params`.
-<!-- pending: #18 -->
 ```python requires: py3.14
 country = "FR"
 fr = shop.to_sql(t"MATCH (c:Customer) WHERE c.country = {country} RETURN c")
@@ -150,9 +149,9 @@ print(fr.params, keys(fr))
 ('FR',) [(1,)]
 ```
 ## 7. Use the keys in a bigger query
-Three ways, best first; only `q.sql`/`to_template()` is ever spliced, never a value. 1. t-string (Python ≥ 3.14, psycopg ≥ 3.3): a nested Template is the only value-carrying channel, and a `%s` string can never enter a t-string.
+Three ways; only `q.sql`/`to_template()` is ever spliced, never a value. 1. t-string (Python ≥ 3.14, psycopg ≥ 3.3, coming in 0.1.0): a nested Template is the only value-carrying channel, and a `%s` string can never enter a t-string.
 2. `psycopg.sql` composition: splices `q.sql` unchanged, but the final statement still doubles your own literal `%` as `%%`; params in textual order.
-3. f-string splice (portable): params in textual order, your own `%` as `%%`, best as a parenthesised CTE.
+3. f-string splice (portable, available now): params in textual order, your own `%` as `%%`, best as a parenthesised CTE.
 <!-- pending: #19 -->
 ```python requires: py3.14
 name = "Grace"

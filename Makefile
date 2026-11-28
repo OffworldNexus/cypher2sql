@@ -22,6 +22,7 @@ tck:
 	$(UV) pytest -m tck
 
 # The docs contain `python requires: py3.14` blocks (t-strings); run them on 3.14, where the
-# harness executes them instead of skipping them.
+# harness executes them instead of skipping them. The template tests run here too: their stdlib
+# `Template` cases are 3.14-only, and this run must never skip them.
 check-py314:
-	UV_PROJECT_ENVIRONMENT=.venv-py314 $(UV) --python 3.14 pytest tests/test_docs.py
+	UV_PROJECT_ENVIRONMENT=.venv-py314 $(UV) --python 3.14 pytest tests/test_docs.py tests/test_templates.py
