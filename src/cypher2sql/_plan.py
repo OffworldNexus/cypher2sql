@@ -48,6 +48,7 @@ from ._ir import (
     BConst,
     BExpr,
     BFold,
+    BHop,
     BInferred,
     BIsNull,
     BNaN,
@@ -60,6 +61,7 @@ from ._ir import (
     BRel,
     BRelRef,
     BTrail,
+    BUntypedRecursive,
     BValue,
     BXor,
     Carrier,
@@ -207,7 +209,7 @@ class Exists:
 class AnyOf:
     """Alternative `EXISTS` bodies or a zero-hop equality, ORed: one per path length."""
 
-    items: tuple[SqlExpr | Exists | Recursive, ...]
+    items: tuple[SqlExpr | Exists | Walk, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,13 +240,58 @@ class Recursive:
 
 
 @dataclass(frozen=True, slots=True)
+class WalkHop:
+    """One declared edge row read in one direction inside an untyped walk.
+
+    `from_columns`/`to_columns` are the edge's two ends, `key` identifies its row for the trail,
+    and `tag` names the declared edge: both orientations of one edge share it. `landing_table` and
+    `landing_key` let the emitter drop a non-null check that is provably true: the landing columns
+    are that table's own key columns.
+    """
+
+    alias: str
+    table: str
+    from_label: str
+    from_columns: tuple[str, ...]
+    to_label: str
+    to_columns: tuple[str, ...]
+    landing_table: str
+    landing_key: tuple[str, ...]
+    key: tuple[str, ...]
+    tag: int
+
+
+@dataclass(frozen=True, slots=True)
+class UntypedWalk:
+    """One correlated `WITH RECURSIVE` walk over every declared edge an untyped bound allows.
+
+    The state row is the current node's label and key, encoded as one text value (so keys of
+    different node types can never be confused), the hop count, and the edge rows the path already
+    read. `base` seeds the first hop, `steps` unions one branch per edge row the walk may read
+    next; the depth counter is the stopping rule, so cyclic data terminates, and the trail is
+    relationship uniqueness. `right_label` and `right` are the target endpoint's identity.
+    """
+
+    cte: str
+    step: str
+    base: tuple[WalkHop, ...]
+    steps: tuple[WalkHop, ...]
+    left: tuple[ColRef, ...]
+    right: tuple[ColRef, ...]
+    right_label: str
+    depth_min: int
+    depth_max: int
+    seed: tuple[tuple[int, tuple[ColRef, ...]], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Select:
     """One `SELECT` over the target's table, with its top-level conjuncts in order."""
 
     columns: tuple[ColRef, ...]
     table: str
     alias: str
-    where: tuple[SqlExpr | Exists | AnyOf | Recursive, ...]
+    where: tuple[SqlExpr | Exists | AnyOf | Walk, ...]
 
 
 type SqlExpr = (
@@ -262,7 +309,8 @@ type SqlExpr = (
     | Or
     | TupleNe
 )
-type Conjunct = SqlExpr | Exists | AnyOf | Recursive
+type Walk = Recursive | UntypedWalk
+type Conjunct = SqlExpr | Exists | AnyOf | Walk
 
 _ORDERING = frozenset({Op.LT, Op.LE, Op.GT, Op.GE})
 
@@ -697,8 +745,16 @@ class _Planner:
             return Bool(ConstValue.FALSE)
         return branches[0] if len(branches) == 1 else AnyOf(tuple(branches))
 
-    def recursive_expr(self, index: int, recursive: BRecursive) -> Conjunct | None:
-        """One `WITH RECURSIVE` walk, ORed with the zero-hop identity when the bound allows it.
+    def recursive_expr(self, index: int, walk: BRecursive | BUntypedRecursive) -> Conjunct | None:
+        """One `WITH RECURSIVE` walk, ORed with the zero-hop identity when the bound allows it."""
+        match walk:
+            case BRecursive():
+                return self._typed_expr(index, walk)
+            case BUntypedRecursive():
+                return self._untyped_expr(index, walk)
+
+    def _typed_expr(self, index: int, recursive: BRecursive) -> Conjunct | None:
+        """One typed walk: its state is one edge row and its trail is the rows already read.
 
         The trail seed is the row each earlier occurrence of the same declared edge actually
         binds, whose aliases are visible here: the walk may not read a row the path already read.
@@ -759,6 +815,88 @@ class _Planner:
         if not items:
             return Bool(ConstValue.FALSE)
         return items[0] if len(items) == 1 else AnyOf(tuple(items))
+
+    def _untyped_expr(self, index: int, walk: BUntypedRecursive) -> Conjunct | None:
+        """One untyped walk, ORed with the zero-hop identity when the bound allows it.
+
+        The seed is every declared relationship of this path whose edge the walk can read, in the
+        trail format the walk appends: a row the path already read is never read again. A walk
+        that lands on no hop count at all matches nothing (unless zero hops holds).
+        """
+        items: list[SqlExpr | UntypedWalk] = []
+        if walk.min_depth == 0:
+            same = self.same_row(walk.left, walk.right)
+            if same is None:
+                return None
+            items.append(same)
+        depth_min = max(walk.min_depth, 1)
+        if walk.max_depth >= depth_min:
+            items.append(self._untyped_walk(index, walk, depth_min))
+        if not items:
+            return Bool(ConstValue.FALSE)
+        return items[0] if len(items) == 1 else AnyOf(tuple(items))
+
+    def _untyped_walk(self, index: int, walk: BUntypedRecursive, depth_min: int) -> UntypedWalk:
+        """The plan of one untyped walk: its hop branches, endpoint identities and trail seed."""
+        tags = {_edge_identity(hop.edge_type): hop.tag for hop in (*walk.base, *walk.steps)}
+        # One counter for base and step hops, so no alias repeats within one statement.
+        numbered = tuple(enumerate((*walk.base, *walk.steps), start=1))
+        base = tuple(
+            self._walk_hop(f"e{index + 1}{position}", hop)
+            for position, hop in numbered[: len(walk.base)]
+        )
+        steps = tuple(
+            self._walk_hop(f"e{index + 1}{position}", hop)
+            for position, hop in numbered[len(walk.base) :]
+        )
+        trail = self._recursive_trail[index]
+        seed: list[tuple[int, tuple[ColRef, ...]]] = []
+        seeded: set[tuple[int, tuple[tuple[str, str], ...]]] = set()
+        for rel in trail.rels:
+            tag = tags.get(_edge_identity(rel.edge_type))
+            if tag is None:
+                continue
+            alias = (
+                self._rel_alias[rel.id]
+                if self.own_row(rel)
+                else self._row_alias(rel, _orientations(rel)[0])
+            )
+            row = tuple(ColRef(alias, column) for column in rel.edge_type.key)
+            key = (tag, tuple((column.alias, column.column) for column in row))
+            if key not in seeded:
+                seeded.add(key)
+                seed.append((tag, row))
+        return UntypedWalk(
+            cte=f"reach{index + 1}",
+            step=f"step{index + 1}",
+            base=base,
+            steps=steps,
+            left=self._node_keys(walk.left),
+            right=self._node_keys(walk.right),
+            right_label=self._nodes[walk.right].node_type.label,
+            depth_min=depth_min,
+            depth_max=walk.max_depth,
+            seed=tuple(seed),
+        )
+
+    def _walk_hop(self, alias: str, hop: BHop) -> WalkHop:
+        """One declared edge as the plan reads it: both ends, its row key and its trail tag."""
+        edge = hop.edge_type
+        forward = hop.orientation is Orientation.FORWARD
+        leaving = edge.source if forward else edge.target
+        landing = edge.target if forward else edge.source
+        return WalkHop(
+            alias=alias,
+            table=edge.table,
+            from_label=leaving.label,
+            from_columns=edge.source_columns if forward else edge.target_columns,
+            to_label=landing.label,
+            to_columns=edge.target_columns if forward else edge.source_columns,
+            landing_table=landing.table,
+            landing_key=landing.key,
+            key=edge.key,
+            tag=hop.tag,
+        )
 
     def _node_keys(self, node_id: int) -> tuple[ColRef, ...]:
         """The key columns of the pattern node at this position, under its alias."""
@@ -895,7 +1033,7 @@ class _GroupBuilder:
         properties: list[SqlExpr] | None = None,
         predicates: list[SqlExpr] | None = None,
         inferred: list[tuple[int, BInferred]] | None = None,
-        recursive: list[tuple[int, BRecursive]] | None = None,
+        recursive: list[tuple[int, BRecursive | BUntypedRecursive]] | None = None,
         uniqueness: list[SqlExpr] | None = None,
     ) -> None:
         self._planner = planner
@@ -1098,7 +1236,7 @@ def _detached_rows(bound: Bound) -> frozenset[int]:
     two different nodes. Comparing it with another occurrence of the same declared edge, or seeding
     a walk from it, needs an alias pinned to the row the chosen orientation binds. A recursive
     walk is one such occurrence even though it carries no `BRel` of its own: its edge identity
-    detaches the declared rel.
+    detaches the declared rel, and an untyped walk detaches every declared edge it can read.
     """
     scopes: list[tuple[list[BRel], frozenset[tuple[str, str, str]]]] = [
         (list(bound.rels), frozenset())
@@ -1109,7 +1247,9 @@ def _detached_rows(bound: Bound) -> frozenset[int]:
                 scopes.append(([*trail.rels, *path.rels], frozenset()))
         if trail.recursions:
             walks = frozenset(
-                _edge_identity(bound.recursive[index].edge_type) for index in trail.recursions
+                identity
+                for index in trail.recursions
+                for identity in _walk_identities(bound.recursive[index])
             )
             scopes.append((list(trail.rels), walks))
     detached: set[int] = set()
@@ -1126,6 +1266,17 @@ def _detached_rows(bound: Bound) -> frozenset[int]:
 
 def _edge_identity(edge: EdgeType) -> tuple[str, str, str]:
     return (edge.type, edge.source.label, edge.target.label)
+
+
+def _walk_identities(
+    walk: BRecursive | BUntypedRecursive,
+) -> tuple[tuple[str, str, str], ...]:
+    """The declared edges one walk can read, in written order: its trail identities."""
+    match walk:
+        case BRecursive(edge_type=edge):
+            return (_edge_identity(edge),)
+        case BUntypedRecursive(base=base, steps=steps):
+            return tuple(dict.fromkeys(_edge_identity(hop.edge_type) for hop in (*base, *steps)))
 
 
 def _identity(rel: BRel) -> tuple[str, str, str]:

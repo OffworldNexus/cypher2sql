@@ -159,8 +159,8 @@ class Node:
         properties: Mapping[str, PropertyType | Column] | None = None,
     ) -> None:
         prefix = _node_prefix(label)
-        if not label:
-            raise SchemaError(f"{prefix}: label must not be empty")
+        # The label becomes a SQL text literal (a walk's node identity), never a bare token.
+        _require_identifier(label, "label", prefix)
         _require_identifier(table, "table", prefix)
         key_columns = _column_tuple(key, "key", prefix)
         if not key_columns:
@@ -199,8 +199,8 @@ class Edge:
         key: str | tuple[str, ...] | None = None,
     ) -> None:
         prefix = _edge_prefix(type, source, target)
-        if not type:
-            raise SchemaError(f"{prefix}: type must not be empty")
+        # The type becomes a SQL text literal in a walk's trail tag, never a bare token.
+        _require_identifier(type, "type", prefix)
         source_columns = _column_tuple(source_columns, "source_columns", prefix)
         target_columns = _column_tuple(target_columns, "target_columns", prefix)
         if not source_columns and not target_columns:

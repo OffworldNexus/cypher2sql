@@ -34,6 +34,8 @@ from ._plan import (
     Select,
     SqlExpr,
     TupleNe,
+    UntypedWalk,
+    WalkHop,
 )
 from ._schema import SQLQuery, quote_ident
 
@@ -88,6 +90,8 @@ class _Emitter:
                 return self.any_of(items, indent)
             case Recursive():
                 return self.recursive(expr, indent)
+            case UntypedWalk():
+                return self.untyped(expr, indent)
             case _:
                 return self.expression(expr, indent)
 
@@ -107,7 +111,7 @@ class _Emitter:
         body.extend(self.where(group.where, body_indent))
         return "EXISTS (\n" + "\n".join(body) + "\n" + " " * indent + ")"
 
-    def any_of(self, items: tuple[SqlExpr | Exists | Recursive, ...], indent: int) -> str:
+    def any_of(self, items: tuple[Conjunct, ...], indent: int) -> str:
         body_indent = indent + 2
         lines: list[str] = []
         for index, item in enumerate(items):
@@ -298,6 +302,140 @@ class _Emitter:
     def _edge_column(self, alias: str, column: str) -> str:
         return f"{alias}.{quote_ident(column)}"
 
+    # ---------------------------------------------------------------- untyped walks
+
+    def untyped(self, walk: UntypedWalk, indent: int) -> str:
+        """One untyped `WITH RECURSIVE` walk: its first hops, then one branch per step.
+
+        Every key is compared as `ARRAY[label, key columns...]::text`, so a key of one node type
+        can never be mistaken for another's. PostgreSQL allows the recursive term to reference the
+        CTE exactly once, so the step branches union in one derived table instead of at the top
+        level.
+        """
+        body = indent + 2
+        pad = " " * body
+        inner = " " * (body + 2)
+        cte = walk.cte
+        chunks: list[list[str]] = [self._walk_base(walk, hop) for hop in walk.base]
+        if walk.steps:
+            chunks.append(self._walk_step(walk))
+        block: list[str] = []
+        for chunk in chunks:
+            if block:
+                block.append("UNION ALL")
+            block.extend(chunk)
+        lines = ["EXISTS (", f"{pad}WITH RECURSIVE {cte} (current, depth, trail) AS ("]
+        lines.extend(f"{inner}{line}" for line in block)
+        lines.append(f"{pad})")
+        lines.append(f"{pad}SELECT 1")
+        lines.append(f"{pad}FROM {cte}")
+        lines.append(f"{pad}WHERE {cte}.depth BETWEEN {walk.depth_min} AND {walk.depth_max}")
+        lines.append(f"{inner}AND {cte}.current = {self._node_key(walk.right_label, walk.right)}")
+        lines.append(" " * indent + ")")
+        return "\n".join(lines)
+
+    def _walk_base(self, walk: UntypedWalk, hop: WalkHop) -> list[str]:
+        """The non-recursive term: one declared edge row leaving the left node, at depth one."""
+        alias = hop.alias
+        equality = " AND ".join(
+            f"{self._edge_column(alias, column)} = {self.column(left)}"
+            for column, left in zip(hop.from_columns, walk.left, strict=True)
+        )
+        values = [
+            self._hop_key(hop, hop.to_label, hop.to_columns),
+            "1",
+            self._trail_seed(walk, hop),
+        ]
+        lines = [
+            "SELECT " + ", ".join(values),
+            f"FROM {quote_ident(hop.table)} AS {alias}",
+            f"WHERE {self._arrived(hop, equality)}",
+        ]
+        seed = self._seed_array(walk)
+        if seed is not None:
+            lines.append(f"  AND NOT ({self._trail(hop)} = ANY ({seed}))")
+        return lines
+
+    def _arrived(self, hop: WalkHop, equality: str | None = None) -> str:
+        """The hop arrives at a real node; a row with a NULL key column names no node.
+
+        A NULL foreign key is the absence of a relationship, and the key columns of a real node
+        are never NULL, so no walk may stand on one. The leaving side needs no check: every state
+        was produced by this same rule, so its key columns are non-NULL. When the edge row lives
+        in the landing node's own table and the landing columns are that table's key columns, the
+        check is provably true, so it is not emitted. An empty string means no condition at all.
+        """
+        conditions = [] if equality is None else [equality]
+        conditions.extend(
+            f"{self._edge_column(hop.alias, column)} IS NOT NULL"
+            for column in hop.to_columns
+            if not (hop.table == hop.landing_table and column in hop.landing_key)
+        )
+        return _all(conditions) if conditions else ""
+
+    def _walk_step(self, walk: UntypedWalk) -> list[str]:
+        """The recursive term: leave the current node, never reading a row the trail holds."""
+        cte = walk.cte
+        step = walk.step
+        branches: list[str] = []
+        for hop in walk.steps:
+            if branches:
+                branches.append("  UNION ALL")
+            branches.append(
+                f"  SELECT {self._hop_key(hop, hop.from_label, hop.from_columns)} AS cursor_key, "
+                f"{self._hop_key(hop, hop.to_label, hop.to_columns)} AS next_key, "
+                f"{self._trail(hop)} AS identity"
+            )
+            branches.append(f"  FROM {quote_ident(hop.table)} AS {hop.alias}")
+            arrived = self._arrived(hop)
+            if arrived:
+                branches.append(f"  WHERE {arrived}")
+        return [
+            f"SELECT {step}.next_key, {cte}.depth + 1, {cte}.trail || {step}.identity",
+            f"FROM {cte}",
+            "JOIN (",
+            *branches,
+            f") AS {step} ON {step}.cursor_key = {cte}.current",
+            f"WHERE {cte}.depth < {walk.depth_max}",
+            f"  AND NOT ({step}.identity = ANY ({cte}.trail))",
+        ]
+
+    def _hop_key(self, hop: WalkHop, label: str, columns: tuple[str, ...]) -> str:
+        """One end of a hop as a comparable text value: the end's label and key columns."""
+        fields = [_text_literal(label)]
+        fields.extend(f"{self._edge_column(hop.alias, column)}::text" for column in columns)
+        return _array_text(fields)
+
+    def _node_key(self, label: str, columns: tuple[ColRef, ...]) -> str:
+        """A pattern node's identity as the same text value a walk's state carries."""
+        return _array_text([_text_literal(label), *(f"{self.column(c)}::text" for c in columns)])
+
+    def _trail(self, hop: WalkHop) -> str:
+        """One edge row's identity in the trail: the declared edge's tag and the row's key."""
+        fields = [f"{self._edge_column(hop.alias, column)}::text" for column in hop.key]
+        return f"{_text_literal(f'{hop.tag}:')} || {_array_text(fields)}"
+
+    def _trail_seed(self, walk: UntypedWalk, hop: WalkHop) -> str:
+        """The trail column's initial value: this row's identity plus every seeded row's.
+
+        Mirroring the typed walk, the first hop starts with the rows the path's declared
+        relationships already read, so a later hop can never read one of them again.
+        """
+        entries = [self._trail(hop), *self._seed_entries(walk)]
+        return "ARRAY[" + ", ".join(entries) + "]"
+
+    def _seed_array(self, walk: UntypedWalk) -> str | None:
+        """The rows the path's declared relationships already read, as a trail array."""
+        entries = self._seed_entries(walk)
+        return "ARRAY[" + ", ".join(entries) + "]" if entries else None
+
+    def _seed_entries(self, walk: UntypedWalk) -> list[str]:
+        """One trail entry per row a declared relationship of this path actually binds."""
+        return [
+            f"{_text_literal(f'{tag}:')} || {_array_text([f'{self.column(c)}::text' for c in row])}"
+            for tag, row in walk.seed
+        ]
+
     # ---------------------------------------------------------------- expressions
 
     def group(self, expr: SqlExpr, indent: int) -> str:
@@ -356,6 +494,16 @@ class _Emitter:
 def _row(columns: Iterable[str]) -> str:
     """A row constructor whose fields are raw SQL column references."""
     return "ROW(" + ", ".join(columns) + ")"
+
+
+def _array_text(fields: Iterable[str]) -> str:
+    """One text value holding the fields in order, so tuples of any width compare as one key."""
+    return "ARRAY[" + ", ".join(fields) + "]::text"
+
+
+def _text_literal(text: str) -> str:
+    """A schema-derived constant as a SQL string literal (`'` doubled)."""
+    return "'" + text.replace("'", "''") + "'"
 
 
 def _all(parts: list[str]) -> str:

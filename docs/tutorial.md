@@ -273,11 +273,13 @@ Each length in the bound is one alternative — one hop through the `substitute`
 intermediate product — and only the keys of `alt` come back, once each. The `<>` line is row uniqueness: one
 path may not walk the same `substitute` row twice, so the two hops must read different rows. The lower end may be omitted
 (`*..2` is `*1..2`), `*2` is `*2..2`, and `*0..0` is the identity: zero hops means both sides are the same node,
-so no edge row is read. A bound that can take a hop must name its relationship type.
-Hops are joins while they fit, so every length the bound allows counts against
+so no edge row is read. A bound may name its relationship type, as here; leave the type out to walk every
+declared edge (step 11).
+A typed bound's hops are joins while they fit, so every length it allows counts against
 [`max_pattern_size`](api.md#limits) (each hop of the one-hop and of the two-hop alternative); a
 bound past `max_path_length`, or a running join total past `max_pattern_size`, raises
-`LimitExceededError`, never partial SQL.
+`LimitExceededError`, never partial SQL. An untyped bound is one walk instead: its branches count
+against [`max_edge_branches`](api.md#limits), never `max_pattern_size`.
 An open-ended `*` (or `*1..`) has no fixed number of joins, and a bound whose hops exceed the join budget
 cannot be a fixed number of joins either; both compile with `WITH RECURSIVE` instead — a walk bounded by
 [`open_path_length`](api.md#limits) (`*` resolved first) or by the bound. `open_path_length` has no
@@ -321,5 +323,54 @@ WHERE EXISTS (
 ```
 `depth` is how many `substitute` rows the walk has read and `trail` is those rows, so the
 `NOT (... = ANY (trail))` line is the same one-path-never-reuses-a-row rule as the `<>` above.
+## 11. Walk any declared edge
+A variable-length pattern with no type walks every declared edge the arrow allows. Here it finds the products a
+French customer can reach within two declared edges, without naming `PLACED` or `CONTAINS`:
+```python
+any_path = shop.to_sql("MATCH (c:Customer {country: 'FR'})-[*1..2]-(p:Product) RETURN p")
+print(any_path.sql)
+print(any_path.params, keys(any_path))
+```
+```text output
+SELECT n2."sku"
+FROM "product" AS n2
+WHERE EXISTS (
+  SELECT 1
+  FROM "customer" AS n1
+  WHERE n1."country" = %s::text
+    AND EXISTS (
+      WITH RECURSIVE reach1 (current, depth, trail) AS (
+        SELECT ARRAY['Order', e11."id"::text]::text, 1, ARRAY['0:' || ARRAY[e11."customer_id"::text, e11."id"::text]::text]
+        FROM "order" AS e11
+        WHERE e11."customer_id" = n1."id"
+        UNION ALL
+        SELECT step1.next_key, reach1.depth + 1, reach1.trail || step1.identity
+        FROM reach1
+        JOIN (
+          SELECT ARRAY['Order', e12."order_id"::text]::text AS cursor_key, ARRAY['Product', e12."product_sku"::text]::text AS next_key, '1:' || ARRAY[e12."order_id"::text, e12."product_sku"::text]::text AS identity
+          FROM "order_line" AS e12
+          WHERE e12."product_sku" IS NOT NULL
+        ) AS step1 ON step1.cursor_key = reach1.current
+        WHERE reach1.depth < 2
+          AND NOT (step1.identity = ANY (reach1.trail))
+      )
+      SELECT 1
+      FROM reach1
+      WHERE reach1.depth BETWEEN 1 AND 2
+        AND reach1.current = ARRAY['Product', n2."sku"::text]::text
+    )
+)
+('FR',) [('LAMP',), ('MUG',)]
+```
+`current` is one node's identity as text: its label followed by its key columns, so a `Customer` key can never
+match an `Order` key with the same value. Each branch leaves the current node, and `trail` collects the
+`tag:key` identity of every edge row walked; `NOT (step1.identity = ANY (reach1.trail))` is the same
+one-path-never-reuses-a-row rule as step 10. `->` follows every declared edge forward, `<-` every declared edge
+backward, and `-` both ways. The walk counts hops and stops at the last hop that can land on `p`, never past the
+bound, so a cycle terminates and a chain longer than the bound is cut silently; `*0..0` is the identity, both
+sides the same node with no edge read. An omitted upper end (`*1..`) uses
+[`open_path_length`](api.md#limits), an upper end past `max_path_length` raises, and each declared-edge branch
+the walk unions counts against [`max_edge_branches`](api.md#limits) (two here: `PLACED` forward from `Customer`,
+`CONTAINS` forward from `Order`). Every returned key appears once.
 **Coming before 0.1.0:** `OPTIONAL MATCH`, `WITH`, `EXISTS { ... }` and `NOT` patterns, `p.sku IN $skus`,
 `STARTS WITH`, `ENDS WITH`, `CONTAINS`.

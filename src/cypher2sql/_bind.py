@@ -34,7 +34,7 @@ and a string PostgreSQL cannot store is refused in an ordering comparison.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import cast
@@ -99,6 +99,7 @@ from ._ir import (
     BConst,
     BExpr,
     BFold,
+    BHop,
     BInferred,
     BIsNull,
     BNaN,
@@ -113,6 +114,7 @@ from ._ir import (
     BRel,
     BRelRef,
     BTrail,
+    BUntypedRecursive,
     BValue,
     BXor,
     Carrier,
@@ -223,7 +225,26 @@ class _RecursiveResolution:
     edge: EdgeType
 
 
-type _Resolution = _EdgeResolution | _PathResolution | _ExpansionResolution | _RecursiveResolution
+@dataclass(frozen=True, slots=True)
+class _UntypedResolution:
+    """Every declared edge an untyped walk may read, and the depth landing on the right node.
+
+    `base` leaves the left node; `steps` leaves a node type the walk can stand on before its last
+    hop; `max_depth` is the deepest hop count that lands on the right endpoint (zero when none).
+    """
+
+    base: tuple[BHop, ...]
+    steps: tuple[BHop, ...]
+    max_depth: int
+
+
+type _Resolution = (
+    _EdgeResolution
+    | _PathResolution
+    | _ExpansionResolution
+    | _RecursiveResolution
+    | _UntypedResolution
+)
 
 
 class _Binder:
@@ -322,7 +343,7 @@ class _Binder:
         tuple[BNode, ...],
         tuple[BRel, ...],
         tuple[BInferred, ...],
-        tuple[BRecursive, ...],
+        tuple[BRecursive | BUntypedRecursive, ...],
         tuple[BTrail, ...],
         tuple[BExpr, ...],
         dict[str, BNode],
@@ -405,7 +426,7 @@ class _Binder:
                     self._zero_relationship(element)
                     continue
                 type_name = self._rel_type(element)
-                unsat, bound = self._check_length(element, type_name)
+                unsat, bound = self._check_length(element)
                 self._rel_slot_by_key[(path_index, index)] = len(self._rel_slots)
                 self._rel_slots.append(
                     _RelSlot(
@@ -468,7 +489,7 @@ class _Binder:
                 hint="write one relationship per hop, or filter the nodes at either end",
             )
 
-    def _check_length(self, element: RelPat, type_name: Name | None) -> tuple[bool, Length | None]:
+    def _check_length(self, element: RelPat) -> tuple[bool, Length | None]:
         """Resolve a variable-length bound; return whether its interval is empty.
 
         An open-ended `*`/`*a..` is resolved by `Limits.open_path_length` first (raising
@@ -476,19 +497,14 @@ class _Binder:
         truncation at that bound is silent. A lower end past that resolved depth is an empty
         interval, not a match-nothing query: it is refused naming the limit, like any other bound
         past the configured one. Every bound is checked against `max_path_length` before the join
-        budget, so the second tier is always a bounded recursive walk.
+        budget, so the recursive tier is always a bounded walk. Whether the bound names a type is
+        not decided here: a typed one is charged against the join budget later, a non-zero untyped
+        one is one walk over the declared edge set.
         """
         length = element.length
         if length is None:
             return False, None
         self._reject_length_properties(element)
-        if type_name is None:
-            raise UnsupportedCypherError(
-                "a variable-length relationship needs a relationship type",
-                query=self._text,
-                span=element.span,
-                hint="write -[:TYPE*1..2]- so every hop is one declared edge",
-            )
         reach = length.max
         if reach is None:
             reach = self._schema.limits.open_path_length
@@ -530,9 +546,10 @@ class _Binder:
         the longest — and the join budget is the declared pattern plus that sum. An expansion
         whose own sum is over `max_pattern_size`, and every open-ended one, is compiled by the
         `WITH RECURSIVE` tier instead and is not charged; it is charged only by the depth bound.
-        Returns the charged total, so the late re-check adds only what the untyped relationships'
-        inferred alternatives can still contribute. Its span is the bound that pushes the running
-        total over, not the whole `MATCH`.
+        A non-zero untyped bound is one walk and is never charged either: its SQL size is the
+        declared edge set, bounded by `max_edge_branches`. Returns the charged total, so the late
+        re-check adds only what the untyped relationships' inferred alternatives can still
+        contribute. Its span is the bound that pushes the running total over, not the whole `MATCH`.
         """
         limit = self._schema.limits.max_pattern_size
         contributions: list[tuple[_RelSlot, int]] = []
@@ -541,7 +558,7 @@ class _Binder:
                 length = slot.bound
                 if slot.path != path_index or length is None or slot.unsat:
                     continue
-                if not length.max:
+                if not length.max or slot.type_name is None:
                     continue
                 size = _expansion_size(length)
                 slot.recursive = self._rel_recursive(slot, size)
@@ -714,7 +731,9 @@ class _Binder:
     def _narrow(self) -> bool:
         changed = False
         for index, slot in enumerate(self._rel_slots):
-            if slot.unsat:
+            if slot.unsat or (slot.bound is not None and slot.type_name is None):
+                # An untyped bound walks every edge the label graph reaches: no single declared
+                # edge must span it, so the edge set stays whole and only node types narrow.
                 continue
             length_variants = _expansion_range(slot.bound)
             if length_variants is None:
@@ -749,11 +768,33 @@ class _Binder:
             allowed: list[NodeType] = []
             constrained = False
             for slot_index, relation in enumerate(self._rel_slots):
-                if (
-                    index not in (relation.left, relation.right)
-                    or not self._rel_allowed[slot_index]
-                    or relation.unsat
-                ):
+                if index not in (relation.left, relation.right) or relation.unsat:
+                    continue
+                if relation.bound is not None and relation.type_name is None:
+                    span = _expansion_range(relation.bound)
+                    if span is None:
+                        continue
+                    starts, ends = _untyped_ends(
+                        self._schema.edges,
+                        relation.pattern.direction,
+                        span,
+                        self._node_candidates[relation.left],
+                        self._node_candidates[relation.right],
+                    )
+                    if not starts or not ends:
+                        # No walk fits the bound: the pattern matches nothing, and narrowing a
+                        # label away here would report a type conflict instead.
+                        continue
+                    constrained = True
+                    if index == relation.left and index == relation.right:
+                        end_labels = {node.label for node in ends}
+                        allowed.extend(node for node in starts if node.label in end_labels)
+                    elif index == relation.left:
+                        allowed.extend(starts)
+                    else:
+                        allowed.extend(ends)
+                    continue
+                if not self._rel_allowed[slot_index]:
                     continue
                 constrained = True
                 length_variants = _expansion_range(relation.bound)
@@ -796,6 +837,8 @@ class _Binder:
         if slot.unsat:
             return _PathResolution(())
         allowed = self._rel_allowed[index]
+        if slot.bound is not None and slot.type_name is None:
+            return self._untyped(slot)
         if len(allowed) > 1:
             subject = (
                 bounded_text(slot.pattern.var.text)
@@ -833,6 +876,54 @@ class _Binder:
             if walked is not None and walked[1] == right:
                 chains.append(walked[0])
         return tuple(chains)
+
+    def _untyped(self, slot: _RelSlot) -> _UntypedResolution:
+        """Every declared edge an untyped walk can read, pruned to the labels it can stand on.
+
+        The edge set is the schema and the pattern's direction, never the query text. A hop is
+        kept only when the label it lands on can still reach the right endpoint before the
+        deepest useful depth, and a step only from a label the walk can stand on before its last
+        hop, so the emitted union is as small as the label graph allows. `max_edge_branches`
+        counts the SELECTs that union would hold, because that is what the SQL size follows.
+        """
+        bound = cast(Length, slot.bound)
+        left = self._node_candidates[slot.left][0].label
+        right = self._node_candidates[slot.right][0].label
+        direction = slot.pattern.direction
+        high = cast(int, bound.max)
+        levels = _untyped_levels(self._schema.edges, direction, left, high)
+        deepest = max(
+            (depth for depth in range(max(bound.min, 1), high + 1) if right in levels[depth]),
+            default=0,
+        )
+        if deepest == 0:
+            return _UntypedResolution((), (), 0)
+        expandable: set[str] = set()
+        for depth in range(1, deepest):
+            expandable |= levels[depth]
+        base: list[BHop] = []
+        steps: list[BHop] = []
+        for tag, edge, orientation in _untyped_hops(self._schema.edges, direction):
+            landing = _landing_label(edge, orientation)
+            if not _untyped_reaches(self._schema.edges, direction, landing, right, deepest - 1):
+                continue
+            hop = BHop(tag, edge, orientation)
+            leaving = _leaving_label(edge, orientation)
+            if leaving == left:
+                base.append(hop)
+            if deepest > 1 and leaving in expandable:
+                steps.append(hop)
+        branches = len(base) + len(steps)
+        cap = self._schema.limits.max_edge_branches
+        if branches > cap:
+            raise LimitExceededError(
+                f"an untyped variable-length path unions {branches} edge branches; "
+                f"max_edge_branches is {cap}",
+                query=self._text,
+                span=bound.span,
+                hint=f"raise Limits(max_edge_branches={branches}), or name a relationship type",
+            )
+        return _UntypedResolution(tuple(base), tuple(steps), deepest)
 
     def _orientations(self, edge: EdgeType, slot: _RelSlot) -> frozenset[Orientation]:
         left = self._node_candidates[slot.left][0].label
@@ -889,7 +980,7 @@ class _Binder:
         tuple[BNode, ...],
         tuple[BRel, ...],
         tuple[BInferred, ...],
-        tuple[BRecursive, ...],
+        tuple[BRecursive | BUntypedRecursive, ...],
         tuple[BTrail, ...],
         tuple[BExpr, ...],
         dict[str, BNode],
@@ -901,7 +992,7 @@ class _Binder:
         nodes: list[BNode] = []
         rels: list[BRel] = []
         inferred: list[BInferred] = []
-        recursive: list[BRecursive] = []
+        recursive: list[BRecursive | BUntypedRecursive] = []
         trails: list[BTrail] = []
         properties: list[BExpr] = []
         variables: dict[str, BNode] = {}
@@ -997,15 +1088,16 @@ class _Binder:
         self,
         trails: list[BTrail],
         inferred: list[BInferred],
-        recursive: list[BRecursive],
+        recursive: list[BRecursive | BUntypedRecursive],
     ) -> None:
-        """Refuse two inferred occurrences of one edge type in one path.
+        """Refuse two occurrences in one path whose rows one check cannot compare.
 
         Every inferred occurrence is its own `EXISTS` (a join expansion) or its own
         `WITH RECURSIVE` walk, so their hop rows cannot be compared: two of them could both read
-        the same row and return it. A trail whose occurrences all fit one row stream would need
-        one walk over the whole path, which is not built; the pattern is refused rather than
-        compiled with a missing uniqueness check.
+        the same row and return it. An untyped walk reads every edge it can stand on, so it shares
+        a row stream with any other occurrence that reads one of those edges. A trail whose
+        occurrences all fit one row stream would need one walk over the whole path, which is not
+        built; the pattern is refused rather than compiled with a missing uniqueness check.
         """
         for trail in trails:
             occurrences: list[tuple[int, tuple[tuple[str, str, str], ...], str]] = []
@@ -1024,11 +1116,12 @@ class _Binder:
                     )
                 )
             for index in trail.recursions:
+                walk = recursive[index]
                 occurrences.append(
                     (
                         self._recursive_slot[index],
-                        (_edge_identity(recursive[index].edge_type),),
-                        "recursive",
+                        _walk_identities(walk),
+                        "untyped" if isinstance(walk, BUntypedRecursive) else "recursive",
                     )
                 )
             for position, (first, left, first_kind) in enumerate(occurrences):
@@ -1039,7 +1132,20 @@ class _Binder:
                     # Written order, never set order: the same query names the same type.
                     name = next(identity[0] for identity in left if identity in shared)
                     walkable = ("expansion", "recursive")
-                    if first_kind in walkable and second_kind in walkable:
+                    if "untyped" in (first_kind, second_kind):
+                        if first_kind == second_kind:
+                            what = "two untyped variable-length relationships"
+                        else:
+                            what = (
+                                "an untyped variable-length relationship and another "
+                                f"[:{name}] relationship"
+                            )
+                        culprit = second
+                        hint = (
+                            "use one variable-length relationship per path; the two walks "
+                            "cannot share one uniqueness check"
+                        )
+                    elif first_kind in walkable and second_kind in walkable:
                         what = f"two variable-length [:{name}] relationships"
                         culprit = second
                         hint = (
@@ -1096,7 +1202,7 @@ class _Binder:
         nodes: list[BNode],
         rels: list[BRel],
         inferred: list[BInferred],
-        recursive: list[BRecursive],
+        recursive: list[BRecursive | BUntypedRecursive],
         properties: list[BExpr],
         next_node: int,
         next_rel: int,
@@ -1180,6 +1286,21 @@ class _Binder:
                     reserved[right_key] = right_id
                     next_node += 1
                 recursive.append(self._recursive(edge, slot, previous.id, right_id))
+            case _UntypedResolution(base=base, steps=steps, max_depth=max_depth):
+                if right_id is None:
+                    right_id = next_node
+                    reserved[right_key] = right_id
+                    next_node += 1
+                bound = cast(Length, slot.bound)
+                # Zero hops make both ends the same node. Two different labels can never be one
+                # node, so a `*0..b` that starts at zero must not OR the key equality in; the
+                # exact `*0..0` case already unified both ends (or refused differing labels).
+                left_label = self._node_candidates[slot.left][0].label
+                right_label = self._node_candidates[slot.right][0].label
+                min_depth = 1 if bound.min == 0 and left_label != right_label else bound.min
+                recursive.append(
+                    BUntypedRecursive(previous.id, right_id, min_depth, max_depth, base, steps)
+                )
         return next_node, next_rel
 
     def _recursive(self, edge: EdgeType, slot: _RelSlot, left: int, right: int) -> BRecursive:
@@ -2018,6 +2139,114 @@ def _labels(candidates: tuple[NodeType, ...], slot: _NodeSlot) -> str:
 def _only(candidates: tuple[NodeType, ...], allowed: list[NodeType]) -> tuple[NodeType, ...]:
     labels = {node.label for node in allowed}
     return tuple(node for node in candidates if node.label in labels)
+
+
+def _walk_identities(walk: BRecursive | BUntypedRecursive) -> tuple[tuple[str, str, str], ...]:
+    """The declared edges one walk can read, in written order: its trail identities."""
+    match walk:
+        case BRecursive(edge_type=edge):
+            return (_edge_identity(edge),)
+        case BUntypedRecursive(base=base, steps=steps):
+            return tuple(dict.fromkeys(_edge_identity(hop.edge_type) for hop in (*base, *steps)))
+
+
+def _untyped_hops(
+    edges: tuple[EdgeType, ...], direction: Direction
+) -> Iterator[tuple[int, EdgeType, Orientation]]:
+    """Every declared edge in every orientation the pattern's arrow allows, in schema order.
+
+    `tag` is the edge's declaration position: all its orientations share one identity, because
+    they read the same row.
+    """
+    for tag, edge in enumerate(edges):
+        for orientation in (Orientation.FORWARD, Orientation.BACKWARD):
+            if _allows(direction, orientation):
+                yield tag, edge, orientation
+
+
+def _allows(direction: Direction, orientation: Orientation) -> bool:
+    """Whether a pattern's arrow lets one hop traverse an edge in this orientation."""
+    match direction:
+        case Direction.OUT:
+            return orientation is Orientation.FORWARD
+        case Direction.IN:
+            return orientation is Orientation.BACKWARD
+        case _:
+            return True
+
+
+def _leaving_label(edge: EdgeType, orientation: Orientation) -> str:
+    """The label a hop in this orientation leaves."""
+    end = edge.source if orientation is Orientation.FORWARD else edge.target
+    return end.label
+
+
+def _landing_label(edge: EdgeType, orientation: Orientation) -> str:
+    """The label a hop in this orientation arrives at."""
+    end = edge.target if orientation is Orientation.FORWARD else edge.source
+    return end.label
+
+
+def _untyped_levels(
+    edges: tuple[EdgeType, ...], direction: Direction, start: str, high: int
+) -> dict[int, frozenset[str]]:
+    """Every label reachable from `start` in exactly `depth` hops, for each depth up to `high`.
+
+    One untyped walk ignores relationship types, so the label graph is every declared edge in the
+    direction the pattern allows. Depths beyond `high` are never asked for; the walk's own depth
+    bound is `max_path_length`, at most a handful, so the level walk is tiny.
+    """
+    levels: dict[int, frozenset[str]] = {0: frozenset({start})}
+    frontier = frozenset({start})
+    for depth in range(1, high + 1):
+        arrived = frozenset(
+            _landing_label(edge, orientation)
+            for label in frontier
+            for _, edge, orientation in _untyped_hops(edges, direction)
+            if _leaving_label(edge, orientation) == label
+        )
+        levels[depth] = arrived
+        frontier = arrived
+    return levels
+
+
+def _untyped_reaches(
+    edges: tuple[EdgeType, ...], direction: Direction, start: str, end: str, hops: int
+) -> bool:
+    """Whether `end` is reachable from `start` in at most `hops` hops of the untyped edge set."""
+    if hops < 0:
+        return False
+    levels = _untyped_levels(edges, direction, start, hops)
+    return any(end in levels[depth] for depth in range(hops + 1))
+
+
+def _untyped_ends(
+    edges: tuple[EdgeType, ...],
+    direction: Direction,
+    span: tuple[int, int],
+    left: tuple[NodeType, ...],
+    right: tuple[NodeType, ...],
+) -> tuple[tuple[NodeType, ...], tuple[NodeType, ...]]:
+    """The candidate start and end node types one untyped walk of `span` hops can connect."""
+    low, high = span
+    right_labels = {node.label for node in right}
+    reach = {
+        node.label: _untyped_levels(edges, direction, node.label, high) for node in (*left, *right)
+    }
+    starts: list[NodeType] = []
+    for start in left:
+        levels = reach[start.label]
+        if any(levels[depth] & right_labels for depth in range(low, high + 1)):
+            starts.append(start)
+    ends: list[NodeType] = []
+    for end in right:
+        if any(
+            end.label in reach[start.label][depth]
+            for start in left
+            for depth in range(low, high + 1)
+        ):
+            ends.append(end)
+    return tuple(starts), tuple(ends)
 
 
 def _unique_types(edges: tuple[EdgeType, ...]) -> tuple[EdgeType, ...]:

@@ -211,25 +211,34 @@ Frozen, keyword-only: `Schema(..., limits=Limits(max_pattern_size=8))`; see `Lim
 |---|---|---|
 | `max_query_length` | `10_000` | characters of Cypher text (for a Template: joined text plus interpolation slots, checked before parsing) |
 | `max_nesting` | `32` | depth of nested parentheses, `NOT`s, operators and subqueries (a flat `a AND b AND c` is one level) |
-| `max_pattern_size` | `32` | node + relationship patterns in the whole query (≈ joins), summed: the declared pattern plus every hop of every non-zero length a join-tier `[*a..b]` stands for (`Σ(2k-1)`, so `*1..3` is `1+3+5`; zero hops add nothing), and every alternative of an inferred untyped path. A bound whose own hops are over it is compiled with `WITH RECURSIVE` instead and is not charged; the total is what raises `LimitExceededError`, whose span is the bound that pushes it over |
-| `max_path_length` | `8` | the longest upper bound `[*a..b]` may name, and the longest inferred untyped path between two labels (either arrow). A bound past it raises `LimitExceededError`, join tier or recursive walk |
+| `max_pattern_size` | `32` | node + relationship patterns in the whole query (≈ joins), summed: the declared pattern plus every hop of every non-zero length a join-tier `[*a..b]` stands for (`Σ(2k-1)`, so `*1..3` is `1+3+5`; zero hops add nothing), and every alternative of an inferred untyped path. A bound whose own hops are over it is compiled with `WITH RECURSIVE` instead and is not charged, and a non-zero untyped bound is one walk and is never charged either; the total is what raises `LimitExceededError`, whose span is the bound that pushes it over |
+| `max_path_length` | `8` | the longest upper bound `[*a..b]` may name, typed or untyped, and the longest inferred untyped path between two labels (either arrow). A bound past it raises `LimitExceededError`, join tier or recursive walk |
 | `max_inferred_paths` | `32` | shortest relationship paths inferred for one untyped relationship (either arrow; a typed relationship never infers); more raise `LimitExceededError` naming this limit and the count — a `10**N` bound once CPython's int-to-string cap is reached (declare an `Edge` instead) |
-| `open_path_length` | `None` | the depth an open-ended `*`/`*a..` resolves to before anything else is planned; it has no default — unset, an open-ended path raises `LimitExceededError` naming this field, because a path that never stops is not a query — and it must be a positive integer no larger than `max_path_length` (else `SchemaError`). An open-ended `*a..` whose lower end exceeds the resolved depth raises `LimitExceededError` too, naming the depth, rather than returning no rows. Truncation at this depth is silent — a rewrite would change results — and a chain longer than N is cut there: keys beyond N hops are not returned |
+| `max_edge_branches` | `32` | the declared-edge branches one untyped `[*a..b]` walk may union, where a branch is one declared edge traversed one way, emitted as one `SELECT`: its first hops leaving the left node plus the hops each following step may take, pruned to the hops that can still reach the target within the remaining depth. An edge that can leave both the left label and an intermediate label contributes to both, and forward and backward of one undirected edge are two. More raise `LimitExceededError` naming this limit and the count; name a relationship type or raise it. A walk needing fewer emits fewer |
+| `open_path_length` | `None` | the depth an open-ended `*`/`*a..` resolves to before anything else is planned, typed or untyped; it has no default — unset, an open-ended path raises `LimitExceededError` naming this field, because a path that never stops is not a query — and it must be a positive integer no larger than `max_path_length` (else `SchemaError`). An open-ended `*a..` whose lower end exceeds the resolved depth raises `LimitExceededError` too, naming the depth, rather than returning no rows. Truncation at this depth is silent — a rewrite would change results — and a chain longer than N is cut there: keys beyond N hops are not returned |
 
 ## Supported Cypher
 `MATCH` with comma-separated paths; nodes with zero or one label and a property map; relationships `-[r:TYPE {..}]->`, `<-`,
-undirected, untyped; a typed relationship may be a variable-length expansion `-[r:TYPE*a..b]->` (`*2` is `*2..2`,
-`*..3` is `*1..3`, `*0..0` is zero hops: both sides are the node itself). Every length a bound allows is one
+undirected, untyped; a relationship may be a variable-length expansion `-[r:TYPE*a..b]->` or `-[*a..b]-` (`*2` is `*2..2`,
+`*..3` is `*1..3`, `*0..0` is zero hops: both sides are the node itself). A typed bound's every length is one
 join/`EXISTS` alternative while its hops fit `max_pattern_size`; an open-ended `*`/`*a..` or a bound whose hops
 exceed that budget is one cycle-safe `WITH RECURSIVE` walk instead, stopping at `open_path_length` (`*` resolved
-first) or at the bound; a chain longer than that is cut there, so keys beyond it are not returned. Two
-occurrences in one path never bind the same relationship row: a join-tier expansion's
+first) or at the bound; a chain longer than that is cut there, so keys beyond it are not returned. A non-zero untyped
+bound is one `WITH RECURSIVE` walk over the declared edge set: `->` reads every declared edge forward,
+`<-` every declared edge backward, and an undirected `-` both ways. Only the hops that can still reach the
+target within the remaining depth are emitted; each reads any row of its declared edge whose
+leaving key equals the current node's key, and one path never reads the same edge row twice. The walk stops at the
+last hop that can land on the target, never past `b` (or `open_path_length` for `*`/`*a..`), each declared-edge
+branch it unions is capped by `max_edge_branches`, and keys come back once each; `*0..0` is the identity — both
+sides are the node itself and no edge row is read. An endpoint no walk of the bound reaches matches nothing.
+Two occurrences in one path never bind the same relationship row: a join-tier expansion's
 hops are compared with the path's declared relationships inside its `EXISTS`, and a recursive walk starts its
-trail with the row each one actually binds (never both ends of an undirected edge) and never re-reads a row. Two inferred occurrences of the same declared edge in one path (two
-`[*a..b]`, two `--`, or one of each) would need one row stream over the whole path, which is not built, so they
-raise `UnsupportedCypherError`; two occurrences that merely share a type name on different declared edges are not
-refused. An untyped `-[*1..2]-` raises it too (name the type), as does a property map on a variable-length
-relationship. An empty interval (`*2..1`, `*..0`) matches nothing; an open-ended `*a..` whose lower
+trail with the row each one actually binds (never both ends of an undirected edge) and never re-reads a row. A
+single declared relationship — or a `--` that resolves to one — therefore composes with an untyped walk: the walk's
+trail is seeded with the row it already read. Only occurrences that each need their own row stream are refused:
+two variable-length occurrences sharing a declared edge (two `[*a..b]`, typed or untyped), two inferred multi-hop
+`--` sharing one, or one of each. Two occurrences that merely share a type name on different declared edges are
+not refused. A property map on a variable-length relationship raises `UnsupportedCypherError` too. An empty interval (`*2..1`, `*..0`) matches nothing; an open-ended `*a..` whose lower
 end is past the resolved `open_path_length` is not an empty interval: it raises `LimitExceededError`
 naming that depth, because the bound itself was refused, not satisfied by no path;
 `WHERE` over `n.prop` and `r.prop` with `= <> < <= > >=`, `AND OR XOR NOT`, `IS [NOT] NULL`, `n:Label`;
@@ -277,8 +286,10 @@ hint: pass it in params: to_sql(cypher, {"country": ...})
 `SchemaError` messages start with the declaration (`Schema`, `Node Customer`, `Edge PLACED (Customer -> Order)`, `Column price` or `Limits`).
 `Node`, `Edge`, `Column` raise it for: an edge naming neither side, both without `table`, or one plus `table`; column counts
 differing from the referenced key; an empty key, label or type; an unsupported property type; a table/column name that is empty,
-over 63 UTF-8 bytes, has NUL or `%`, or is not valid UTF-8 text (a surrogate). `Schema` re-checks it all and adds duplicate labels,
-a duplicate edge `type` between the same node types, an endpoint not in `nodes`, a non-positive or missing limit.
+over 63 UTF-8 bytes, has NUL or `%`, or is not valid UTF-8 text (a surrogate), and a label or type
+name held to those same identifier rules. `Schema` re-checks it all and adds duplicate labels,
+a duplicate edge `type` between the same node types, an endpoint not in `nodes`, a non-positive or missing limit
+(every `Limits` field, `max_edge_branches` included).
 ```python
 from cypher2sql import SchemaError
 try:

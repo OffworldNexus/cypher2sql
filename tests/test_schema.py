@@ -232,6 +232,16 @@ def test_edge_with_an_empty_type_is_rejected() -> None:
         Edge("", CUSTOMER, ORDER, source_columns="customer_id")
 
 
+def test_edge_type_obeys_the_identifier_rules() -> None:
+    with _schema_error("Edge PLACED% (Customer -> Order): type must not contain '%'"):
+        Edge("PLACED%", CUSTOMER, ORDER, source_columns="customer_id")
+
+
+def test_edge_type_with_a_nul_is_rejected() -> None:
+    with _schema_error("Edge PLACED\x00 (Customer -> Order): type must not contain NUL"):
+        Edge("PLACED\x00", CUSTOMER, ORDER, source_columns="customer_id")
+
+
 def test_edge_with_an_empty_key_is_rejected() -> None:
     with _schema_error("Edge PLACED (Customer -> Order): key must not be empty"):
         Edge("PLACED", CUSTOMER, ORDER, source_columns="customer_id", key=())
@@ -262,6 +272,16 @@ def test_edge_table_obeys_the_identifier_rules() -> None:
 def test_node_with_an_empty_label_is_rejected() -> None:
     with _schema_error("Node: label must not be empty"):
         Node("", table="customer", key="id")
+
+
+def test_node_label_obeys_the_identifier_rules() -> None:
+    with _schema_error("Node Cust%omer: label must not contain '%'"):
+        Node("Cust%omer", table="customer", key="id")
+
+
+def test_node_label_with_a_nul_is_rejected() -> None:
+    with _schema_error("Node Cust\x00omer: label must not contain NUL"):
+        Node("Cust\x00omer", table="customer", key="id")
 
 
 def test_node_with_an_empty_table_is_rejected() -> None:
@@ -498,6 +518,7 @@ class MutableLimits:
         self.max_pattern_size = 32
         self.max_path_length = 8
         self.max_inferred_paths = 32
+        self.max_edge_branches = 32
         self.open_path_length = 3
 
 
@@ -709,8 +730,9 @@ def test_limits_defaults_are_the_documented_ones() -> None:
         limits.max_pattern_size,
         limits.max_path_length,
         limits.max_inferred_paths,
+        limits.max_edge_branches,
         limits.open_path_length,
-    ) == (10_000, 32, 32, 8, 32, None)
+    ) == (10_000, 32, 32, 8, 32, 32, None)
 
 
 @pytest.mark.parametrize(
@@ -732,6 +754,10 @@ def test_limits_defaults_are_the_documented_ones() -> None:
         (
             lambda: Limits(max_inferred_paths=0),
             "Limits: max_inferred_paths must be a positive integer, got 0",
+        ),
+        (
+            lambda: Limits(max_edge_branches=0),
+            "Limits: max_edge_branches must be a positive integer, got 0",
         ),
     ],
 )

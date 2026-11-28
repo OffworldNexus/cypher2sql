@@ -20,7 +20,7 @@ Before the AST, the front-end checks `len(.strings) == len(.interpolations) + 1`
 | `_schema.py`, `_limits.py` | `Node`, `Edge`, `Column`, `Schema`, protocols, `Limits`, validation, `to_sql` orchestration | SQL text |
 | `_errors.py` | exceptions, caret formatting, "did you mean" (edit distance ≤ 3, ties by name; suggested names within 63 bytes), escaped query line | — |
 | `_lexer.py`, `_parser.py`, `_ast.py` | text → AST, syntax errors, `max_query_length`, `max_nesting` | schema lookups |
-| `_bind.py`, `_ir.py` | name resolution, type inference, param typing, semantic errors, `max_pattern_size` | SQL text |
+| `_bind.py`, `_ir.py` | name resolution, type inference, param typing, semantic errors, `max_pattern_size`, `max_edge_branches` | SQL text |
 | `_infer.py` | inferred untyped paths: label BFS distance, shortest-path DAG count and walk, `max_path_length`/`max_inferred_paths` diagnostics | SQL text |
 | `_compare.py` | value-vs-value numeric comparison, fitting and folds | SQL text |
 | `_plan.py` | IR → relational plan: aliases, `EXISTS` groups, join order, predicate placement, `WITH RECURSIVE` walks | SQL text |
@@ -39,13 +39,18 @@ Stages are pure functions over frozen, slotted dataclasses dispatched with `matc
   shortest declared paths, or a join-tier `[*a..b]`'s one chain per length (an empty chain is the zero-hop
   alternative); `BRecursive(left, right, edge_type, min_depth, max_depth, base, steps)` is one `WITH RECURSIVE`
   walk of one declared edge — the orientations its first hop and its later hops may take, and the deepest hop
-  count that lands on the right endpoint; `BTrail(rels, expansions, recursions)` is one path's relationship
+  count that lands on the right endpoint; `BUntypedRecursive(left, right, min_depth, max_depth, base, steps)` is
+  the same walk with no type, over `BHop(tag, edge_type, orientation)` values: `tag` names the declared edge (both
+  orientations share it), `base` holds every hop leaving the left label at depth one, and `steps` every hop leaving
+  a label the walk can stand on before its last hop, pruned to those that can still reach the right endpoint.
+  `BWalk = BRecursive | BUntypedRecursive`; `BTrail(rels, expansions, recursions)` is one path's relationship
   occurrences — relationship uniqueness is per path, and two occurrences in one trail may not bind the same row;
   `BExpr` = `Col(owner, column, pg_type)`,
   `Value(index, pg_type)`, `Const(TRUE | FALSE | NULL | NAN)`, `Cmp`, `And`, `Or`, `Xor`, `Not`, `IsNull`; literals and
   `$params` are `Value`s, `n:Label` is already `Const`, `And`/`Or` n-ary.
 - **Plan** (`_plan.py`): `Select(columns, table, alias, where)`; `where` = conjunction of `SqlExpr`,
-  `Exists(from_, joins, where)` and `Recursive` (the CTE); `Join(table, alias, on)`, `CrossJoin`; `SqlExpr` =
+  `Exists(from_, joins, where)`, `Recursive` (a typed CTE) and `UntypedWalk` (an untyped CTE over `WalkHop`
+  branches); `Walk = Recursive | UntypedWalk`; `Join(table, alias, on)`, `CrossJoin`; `SqlExpr` =
   `ColRef(alias, column)`, `Placeholder(value_index, pg_type)`, operators, `Bool`; grows (`Optional`, `With`)
   with no public change.
 
@@ -92,11 +97,20 @@ not charged; the pattern's other elements still count, so a query can still exce
 many declared elements or inferred alternatives.
 
 The second tier is one `WITH RECURSIVE` walk per occurrence: an open-ended `*`/`*a..`, which
-`Limits.open_path_length` resolves first (`LimitExceededError` when it is unset), and any bounded
-`[*a..b]` whose hops are above K. The CTE has one state row per edge row: its two end keys, which
-end the walk arrived at, and an array of the rows the path already read. Each step leaves the
-arrived node in an orientation its label allows; the trail comparison (a `ROW(key) = ANY (trail)`
-check) is relationship uniqueness, not cycle detection. **Cycle safety is the depth counter**: a
+`Limits.open_path_length` resolves first (`LimitExceededError` when it is unset), any bounded
+`[*a..b]` whose hops are above K, and **every untyped bound**, which has no single declared edge to
+join. A typed walk's CTE has one state row per edge row: its two end keys, which end the walk
+arrived at, and an array of the rows the path already read. Each step leaves the arrived node in an
+orientation its label allows; the trail comparison (a `ROW(key) = ANY (trail)` check) is
+relationship uniqueness, not cycle detection. An untyped walk has one state per node it stands on:
+the current node's label and key encoded as one `text` value (so keys of different node types can
+never collide), the hop count, and a trail of `tag:key` entries — the tag names the declared edge,
+and both orientations of one edge share it, because they read the same row. Its non-recursive term
+unions every declared edge the arrow allows that leaves the left label and can still reach the
+right label before the bound; its recursive term unions every such hop leaving a label the walk may
+stand on, joined on the current key. Hops that cannot reach the target within the remaining depth
+are pruned at bind, so the union is the declared edge set the label graph leaves possible, not the
+whole schema. **Cycle safety is the depth counter**: a
 walk stops at `open_path_length` (or the bound), never by refusing to revisit a row, so cyclic data
 terminates and repeated nodes stay legal. Depth integers are validated, rejected above the configured
 bound, and INLINED, never strings from query text; values still travel only in `params`.
@@ -104,7 +118,9 @@ Truncation at that depth is silent because a rewrite would change results; a *re
 above `max_path_length` raises. A `*0..b` bound ORs the zero-hop key equality with the walk, and
 `*0..0` never emits one (both sides are the node itself). The walk is correlated to both endpoint
 aliases, so it composes in one pattern with inferred OR-of-`EXISTS` alternatives and join-tier
-expansions. Output is the pks of exactly one target type; SQL stays byte-identical for identical
+expansions. The number of `SELECT` branches an untyped walk unions (its base hops plus its step
+hops) is capped by `Limits.max_edge_branches`, raising `LimitExceededError` before any SQL is
+written. Output is the pks of exactly one target type; SQL stays byte-identical for identical
 input.
 
 Shape: the target's table is the only outer `FROM`, selecting its key columns; every other element is an
@@ -124,11 +140,13 @@ read the same row.
   property predicates in pattern order, then other conjuncts; target-only conjuncts stay in the outer
   `WHERE`, before `EXISTS`.
 - **Aliases** come from positions, never query text: `n<i>` = i-th node, `r<i>` = i-th edge needing its own
-  alias, `e<i>` = the edge row one recursive walk reads, `reach<i>` = that walk's CTE (its state columns
-  `depth`, `src<i>`, `dst<i>`, `trail`, plus `at_target` only when the walk may traverse either way); an edge stored in an end's own table reuses that end's
+  alias, `e<i>` = the edge row a typed recursive walk reads, `e<i><j>` = one declared-edge branch of an untyped
+  walk, numbered from one across its base and step hops so no alias repeats, `reach<i>` = that walk's CTE (a typed
+  walk's state columns are `depth`, `src<i>`, `dst<i>`, `trail`, plus `at_target` only when it may traverse either
+  way; an untyped walk's are `current`, `depth`, `trail`, with `step<i>` naming its union of hop branches); an edge stored in an end's own table reuses that end's
   alias, unless it is undirected between two different nodes and in a uniqueness check: either end's row may be
   the edge, so it gets its own `r<i>`. `_schema.quote_ident` always quotes table/column names (`"` doubled),
-  even `customer`; only our own `[ner][0-9]+`/`reach[0-9]+` aliases are bare.
+  even `customer`; only our own `[ner][0-9]+`/`step[0-9]+`/`reach[0-9]+` aliases are bare.
 - **Values** are `%s::<pg_type>` placeholders appended while writing (textual order, `len(params) ==
   sql.count("%s")`). Cast = the compared property's pg_type, else api.md's Python-type table (lists:
   `%s::<type>[]`); unfit values raise `ParameterError` first, with the hint "pass an int in int64 range or a
@@ -172,10 +190,11 @@ read the same row.
 |---|---|---|
 | `max_query_length` | before lexing; for a Template, before AST assembly (joined text + interpolation slots) | bounds all later work |
 | `max_nesting` | parser (depth counter in every recursive rule) | stack safety for every stage |
-| `max_pattern_size` | binder | bounds joins, inference rounds and the join budget K; the declared pattern plus every hop of every length a join-tier expansion stands for (`Σ(2k-1)`), and every alternative's hops of an inferred untyped path, summed over the whole query. A bound whose own hops are over K is a recursive walk and is not charged |
-| `max_path_length` | binder (`_infer.py`) | the longest upper bound `[*a..b]` may name, and the longest inferred untyped path between two labels (either arrow); a shortest path above it raises, naming the distance. A bound past it raises too, before the join budget, whichever tier would compile it |
+| `max_pattern_size` | binder | bounds joins, inference rounds and the join budget K; the declared pattern plus every hop of every length a join-tier expansion stands for (`Σ(2k-1)`), and every alternative's hops of an inferred untyped path, summed over the whole query. A bound whose own hops are over K is a recursive walk and is not charged; a non-zero untyped bound is one walk and is not charged either |
+| `max_path_length` | binder (`_infer.py`) | the longest upper bound `[*a..b]` may name, typed or untyped, and the longest inferred untyped path between two labels (either arrow); a shortest path above it raises, naming the distance. A bound past it raises too, before the join budget, whichever tier would compile it |
 | `max_inferred_paths` | binder | one untyped relationship's alternative cap (either arrow); the layer DP counts it exactly before any path is walked, and exceeding it raises because keeping only the first N would drop rows |
-| `open_path_length` | binder | the depth an open-ended `*`/`*a..` resolves to, before inference or planning; `None` raises `LimitExceededError` because a path that never stops is not a query, and a value above `max_path_length` is a `SchemaError`. An open-ended `*a..` whose lower end exceeds the resolved depth raises `LimitExceededError` naming that depth, not an empty result. Truncation there is silent: a rewrite would change results |
+| `max_edge_branches` | binder | the declared-edge branches one untyped walk unions, a branch being one declared edge traversed one way and emitted as one `SELECT`: every base hop leaving the left label plus every step hop leaving a label the walk may stand on, pruned to those that can still reach the right endpoint. Exceeding it raises before any SQL is written, because dropping a branch would drop rows |
+| `open_path_length` | binder | the depth an open-ended `*`/`*a..` resolves to, before inference or planning, typed or untyped; `None` raises `LimitExceededError` because a path that never stops is not a query, and a value above `max_path_length` is a `SchemaError`. An open-ended `*a..` whose lower end exceeds the resolved depth raises `LimitExceededError` naming that depth, not an empty result. Truncation there is silent: a rewrite would change results |
 
 ## Security model
 1. Values (literals, `$params`, interpolations) only travel in `params`, checked to fit first; errors never
@@ -253,23 +272,24 @@ in_scope_floor = 12   # must equal the number of "in" entries; lowering it needs
 | `projection` | returns anything but one node variable (properties, relationships, paths, several columns) | no |
 | `aggregation` | depends on aggregates (`count`, `collect`, …) | not in 0.1.0 |
 | `ordering-paging` | depends on `ORDER BY`, `SKIP`, `LIMIT` | no (keys are a set) |
-| `unsupported-clause` | `UNWIND`, `UNION`, `CALL`, `FOREACH`, procedures and a named path (`MATCH p = …`) are not in 0.1.0. A second `MATCH` and `WITH` are promised, as are untyped variable-length relationships (`-[*1..2]-`): a row-returning query using one is `planned`, while an *error-expecting* one is here only when its construct is the first thing that stops compilation; a query that also needs an out-of-scope feature (an aggregate, ordering, a write, an unsupported setup) lands in that category. A typed open-ended `*` is compiled, so it is not such a construct. A query that returns something other than one node variable is `projection` even when it also has one of those, e.g. `MATCH (a)-[r*1..1]->(b) RETURN r` | no while the construct is uncompiled |
+| `unsupported-clause` | `UNWIND`, `UNION`, `CALL`, `FOREACH`, procedures and a named path (`MATCH p = …`) are not in 0.1.0. A second `MATCH` and `WITH` are promised: a row-returning query using one is `planned`, while an *error-expecting* one is here only when its construct is the first thing that stops compilation; a query that also needs an out-of-scope feature (an aggregate, ordering, a write, an unsupported setup) lands in that category. Typed and untyped open-ended `*`/`*a..` are compiled, so they are not such constructs. A query that returns something other than one node variable is `projection` even when it also has one of those, e.g. `MATCH (a)-[r*1..1]->(b) RETURN r` | no while the construct is uncompiled |
 | `unsupported-expression` | functions/operators outside our expression language that 0.1.0 does not promise (temporal, maps, `CASE`, comprehensions, type conversion), and an *error-expecting* scenario on a promised string/list predicate, `EXISTS` or a pattern predicate, whose construct is not compiled so the expected error is never reached. A row-returning query using one of those promised features is `planned` | no while the construct is uncompiled |
 | `schemaless-only` | the graph or query has no static-schema equivalent (multi-label nodes, mixed property types, ambiguous or untyped unlabeled matches, runtime `labels()`/`type()`) | no |
 | `runtime-error` | expects an error raised at run time | no |
 | `setup-unsupported` | setup is not plain `CREATE` | no |
 
 `planned` is a row-returning scenario whose feature is promised for 0.1.0 but not compiled yet — `WITH`, a second
-`MATCH`, an untyped variable-length relationship, string/list predicates, `EXISTS`, a pattern predicate in `WHERE`,
-the remaining pattern forms; it runs, and must not pass. A *bounded* `[*a..b]` and a typed *open-ended* `*`/`*a..`
-are compiled (join tier and `WITH RECURSIVE` respectively), so an open-ended bound is not itself a reason to stay
-`planned`: the planned rows that contain one need another construct. `MATCH (a {name: 'A'})-[*]->(x)` has no
-relationship type, so the binder refuses it; the `OPTIONAL MATCH` rows (Match7 [12]–[14], Match9 [8]) stop at
-`OPTIONAL MATCH` first; MatchWhere4 [2], WithWhere4 [2] (which also needs `WITH`) and Pattern1 [7]–[10] put a
-relationship pattern in `WHERE`, which our expression language does not have — it parses as arithmetic, or as `<`
-for `<-`. An *error-expecting* scenario whose construct is not compiled is out of scope in that construct's
-category instead, because the expected error is never reached: that is why the second-`MATCH` and
-untyped-variable-length error scenarios are `unsupported-clause` while the row-returning ones are `planned`.
+`MATCH`, string/list predicates, `EXISTS`, a pattern predicate in `WHERE`, the remaining pattern forms; it runs,
+and must not pass. A bounded `[*a..b]` (typed or untyped) and an open-ended `*`/`*a..` are compiled (join tier
+and `WITH RECURSIVE` respectively), so a bound is not itself a reason to stay `planned`: the planned rows that
+contain one need another construct, except Match4 [2]. That one is untyped and open-ended; the adapter derives
+`Limits()` with `open_path_length` unset, so the query raises the documented `LimitExceededError` before it can
+return rows — promoting it needs an adapter decision about that depth, not a compiler change. The `OPTIONAL MATCH`
+rows (Match7 [12]–[14], Match9 [8]) stop at `OPTIONAL MATCH` first; MatchWhere4 [2], WithWhere4 [2] (which also
+needs `WITH`) and Pattern1 [7]–[10] put a relationship pattern in `WHERE`, which our expression language does not
+have — it parses as arithmetic, or as `<` for `<-`. An *error-expecting* scenario whose construct is not compiled
+is out of scope in that construct's category instead, because the expected error is never reached: that is why the
+second-`MATCH` error scenarios are `unsupported-clause` while the row-returning ones are `planned`.
 
 The classifier is a first-match ladder over one scenario, in this order: `runtime-error`,
 `setup-unsupported`, `write-query`, `unsupported-clause` (a clause keyword or a named path),
@@ -330,8 +350,8 @@ The details we do not reproduce, and where their scenarios live:
 
 | detail codes | category | why we cannot verify them |
 |---|---|---|
-| `VariableTypeConflict` when the query uses a named path, a second `MATCH`, `WITH` or an untyped variable-length relationship; `VariableAlreadyBound` on a named path (including one written in a second `MATCH` or after `WITH`) | `unsupported-clause` | the clause construct is not compiled, so the type or reuse check is never reached: the compiler raises `UnsupportedCypherError` (second `MATCH`, `WITH`, an untyped variable-length path) or `CypherSyntaxError` "expected '(', found 'p'" (the named path does not parse). A typed open-ended `[r:T*]` compiles, so reusing that name as a node is caught during binding as `CypherSemanticError` "variable r is already declared", also never the TCK's assertion |
-| Same-pattern reuse of one name as a node and a relationship (`MATCH ()-[r]-(r)`), `VariableTypeConflict` | `schemaless-only`; `unsupported-clause` when the pattern is an untyped open-ended variable-length one (`[r*]`) | the unlabeled endpoints stop the binder at the derived schema (`CypherSemanticError` "no relationship connects :_Unlabeled and :_Unlabeled", or "cannot tell which node type …" when the graph has several labels); `MATCH ()-[r*]-(r)` raises `UnsupportedCypherError` ("needs a relationship type") first |
+| `VariableTypeConflict` when the query uses a named path, a second `MATCH`, `WITH` or reuses a name across an untyped variable-length relationship; `VariableAlreadyBound` on a named path (including one written in a second `MATCH` or after `WITH`) | `unsupported-clause` | the clause construct is not compiled, so the type or reuse check is never reached: the compiler raises `UnsupportedCypherError` (second `MATCH`, `WITH`) or `CypherSyntaxError` "expected '(', found 'p'" (the named path does not parse). An untyped variable-length path now compiles, so its reuse check runs and raises our own `CypherSemanticError` "variable r is already declared" — or, with `open_path_length` unset, the documented `LimitExceededError` first. A typed open-ended `[r:T*]` compiles the same way. Neither is the TCK's assertion |
+| Same-pattern reuse of one name as a node and a relationship (`MATCH ()-[r]-(r)`), `VariableTypeConflict` | `schemaless-only`; `unsupported-clause` when the pattern is an untyped open-ended variable-length one (`[r*]`) | the unlabeled endpoints stop the binder at the derived schema (`CypherSemanticError` "no relationship connects :_Unlabeled and :_Unlabeled", or "cannot tell which node type …" when the graph has several labels); `MATCH ()-[r*]-(r)` now reaches the untyped walk's checks: `LimitExceededError` when `open_path_length` is unset, else `CypherSemanticError` "variable r is already declared" — never the TCK's `VariableTypeConflict` |
 | `InvalidArgumentType` on a property of a named path (`MATCH r = … WHERE r.name = …`) | `unsupported-clause` | named paths and path-typed values are not supported, so it is rejected while parsing `MATCH r = …` |
 | `VariableTypeConflict` on an untyped relationship between unlabeled nodes (directed ones included) | `schemaless-only` | the derived schema has no such edge; the binder rejects before the variable-reuse check |
 | `InvalidParameterUse` on a pattern predicate; `InvalidArgumentType`/`UndefinedVariable` on a pattern predicate or a bare-identifier operand | `unsupported-expression` | pattern predicates and bare-identifier operands are outside our expression language |
@@ -340,9 +360,10 @@ The details we do not reproduce, and where their scenarios live:
 | every other code (`InvalidAggregation`, `IntegerOverflow`, …) | its feature's category | the feature (aggregation, writes, ordering, …) is out of scope on its own |
 
 A scenario whose query needs an unimplemented construct fails loudly (`UnsupportedCypherError` for
-a second `MATCH`, `WITH`, an untyped variable-length path, or a relationship pattern in `WHERE`,
-whose `(n)-[r:T]->()` text parses as subtraction; `CypherSyntaxError` for a named path or `<-`),
-so it can never be mistaken for the expected error and promoted early.
+a second `MATCH`, `WITH`, or a relationship pattern in `WHERE`, whose `(n)-[r:T]->()` text parses as
+subtraction; `CypherSyntaxError` for a named path or `<-`; `LimitExceededError` for an untyped
+open-ended bound while the adapter's `open_path_length` is unset), so it can never be mistaken for
+the expected error and promoted early.
 
 ## Decisions
 
@@ -356,11 +377,15 @@ so it can never be mistaken for the expected error and promoted early.
 4. **Limits** are declared once on `Schema`, beside what they protect; rejected: per-call overrides (a
    second way).
 5. **Emission:** target in `FROM` + `EXISTS` groups, positional aliases; hops `1..K` join/`EXISTS`, which
-   is what a bounded `[*a..b]` compiles to while it fits. Above K and for an open-ended `*`, one
-   `WITH RECURSIVE` walk per occurrence: its state is an edge row, the end it arrived at, and the trail of
-   rows read, and the depth counter is the only stopping rule, so cycles terminate. Depth is validated,
-   rejected above the bound, and inlined; the trail comparison is relationship uniqueness. Rejected: tracking visited rows as
-   cycle detection (changes which nodes a trail may revisit).
+   is what a typed bounded `[*a..b]` compiles to while it fits. Above K, for an open-ended `*`, and for
+   every untyped bound, one `WITH RECURSIVE` walk per occurrence: a typed walk's state is an edge row,
+   the end it arrived at, and the trail of rows read; an untyped walk's state is the current node's
+   label and key as one text value, the depth and the trail of `tag:key` rows, with one `UNION ALL`
+   branch per declared edge it may read. The depth counter is the only stopping rule, so cycles
+   terminate. Depth is validated, rejected above the bound, and inlined; the trail comparison is
+   relationship uniqueness. Rejected: tracking visited rows as
+   cycle detection (changes which nodes a trail may revisit). Rejected: a per-edge-type SQL blob grown
+   in Python; the branch count is capped by `max_edge_branches`.
    Rejected: flat joins + `DISTINCT` (duplicate work, composes badly with `OPTIONAL`/`NOT`). Inferred paths
    use a label-level BFS distance plus a deterministic layered-DAG walk; symmetry no longer arises
    structurally (the DAG fixes each label's layer, and the old reversal dedupe is gone), so pks-only output

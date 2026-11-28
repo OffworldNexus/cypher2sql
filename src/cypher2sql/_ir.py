@@ -10,7 +10,9 @@ A relationship resolves to a declared edge plus the orientations that make it ho
 two nodes. A named type must resolve to exactly one declared edge between the endpoints (either
 direction when undirected), else binding fails. An untyped relationship whose endpoints no single
 edge joins becomes one or more *inferred* paths, kept as `BInferred`: each alternative is a chain
-of intermediate nodes and edges that a plan can compile into an `EXISTS` of its own.
+of intermediate nodes and edges that a plan can compile into an `EXISTS` of its own. A
+variable-length relationship with no type is a `BUntypedRecursive`: one walk over every declared
+edge the pattern's direction allows, since the rows it may read are not known until it runs.
 
 The predicate tree mirrors the query's boolean structure: `BAnd`/`BOr`/`BXor` are n-ary, `BNot`
 and `BIsNull` wrap one operand, and comparisons carry their operator. A comparison Cypher decides
@@ -182,6 +184,44 @@ class BRecursive:
 
 
 @dataclass(frozen=True, slots=True)
+class BHop:
+    """One declared edge traversed one way inside an untyped walk.
+
+    `tag` identifies the declared edge, so every orientation of one edge shares it: reading the
+    same row forwards or backwards is still reading the same relationship. `edge_type` is the
+    whole declaration, so the hop carries its table, key and endpoint columns.
+    """
+
+    tag: int
+    edge_type: EdgeType
+    orientation: Orientation
+
+
+@dataclass(frozen=True, slots=True)
+class BUntypedRecursive:
+    """A variable-length relationship with no type: one walk over every declared edge.
+
+    `base` is every hop that leaves the left node at the first depth; `steps` is every hop that
+    leaves a node type the walk can stand on before its last hop, both in schema order (forward
+    before backward for each edge). A hop's `tag` names the declared edge in the trail, so a walk
+    never reads one edge row twice. `max_depth` is the deepest hop count that lands on the right
+    endpoint within the bound (`0` when no hop count does). The two endpoint labels and the
+    orientation decide which key columns are compared, and every key travels encoded as text with
+    its label, so a key of one node type can never be mistaken for another's.
+    """
+
+    left: int
+    right: int
+    min_depth: int
+    max_depth: int
+    base: tuple[BHop, ...]
+    steps: tuple[BHop, ...]
+
+
+type BWalk = BRecursive | BUntypedRecursive
+
+
+@dataclass(frozen=True, slots=True)
 class BTrail:
     """One path's relationship occurrences: declared rels, inlined chains, recursive walks.
 
@@ -189,7 +229,7 @@ class BTrail:
     `rels` are the occurrences planned in the path's own scope (declared relationships and the
     hops of a single inferred path, inlined), `expansions` index `Bound.inferred`; an expansion's
     hops live in its alternatives, each its own `EXISTS`; `recursions` index `Bound.recursive`,
-    whose right end is the state of one `WITH RECURSIVE` walk.
+    whose right end is the state of one `WITH RECURSIVE` walk (typed or untyped).
     """
 
     rels: tuple[BRel, ...]
@@ -310,7 +350,7 @@ class Bound:
     nodes: tuple[BNode, ...]
     rels: tuple[BRel, ...]
     inferred: tuple[BInferred, ...]
-    recursive: tuple[BRecursive, ...]
+    recursive: tuple[BWalk, ...]
     trails: tuple[BTrail, ...]
     properties: tuple[BExpr, ...]
     where: BExpr

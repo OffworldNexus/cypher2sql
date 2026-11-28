@@ -526,11 +526,17 @@ def test_the_join_and_recursive_tiers_agree_when_both_orientations_are_satisfiab
 # ---------------------------------------------------------------- refusals and limits
 
 
-def test_an_untyped_variable_length_relationship_names_its_fix() -> None:
-    with pytest.raises(UnsupportedCypherError, match="needs a relationship type") as caught:
-        STEP.to_sql("MATCH (a:Node)-[*1..2]-(b:Node) RETURN b")
+def test_an_untyped_variable_length_relationship_compiles_to_one_walk(
+    chain: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    # An untyped bound no longer needs a type: it is one walk over every declared edge the arrow
+    # allows. STEP's NEXT and LINK edges both reach the next key, and the walk returns each key
+    # once (1 -> 2 through two declared edges, then back to 1 through a different row).
+    query = STEP.to_sql("MATCH (a:Node {id: 1})-[*1..2]-(b:Node) RETURN b")
 
-    assert "[:TYPE*1..2]" in (caught.value.hint or "")
+    assert "WITH RECURSIVE" in query.sql
+    assert "reach1" in query.sql
+    assert keys(chain, query) == [(1,), (2,), (3,)]
 
 
 @pytest.mark.parametrize("bound", ["*", "*1..", "*.."])

@@ -17,6 +17,7 @@ class Limits:
     max_pattern_size: int = 32
     max_path_length: int = 8
     max_inferred_paths: int = 32
+    max_edge_branches: int = 32
     open_path_length: int | None = None
 
     def __post_init__(self) -> None:
@@ -31,6 +32,7 @@ def _validate_limits(limits: object) -> None:
         "max_pattern_size",
         "max_path_length",
         "max_inferred_paths",
+        "max_edge_branches",
     ):
         _positive_int(limits, name)
     _open_path_length(limits)
@@ -45,6 +47,7 @@ def _copy_limits(limits: object) -> Limits:
         max_pattern_size=cast(int, _field(limits, "max_pattern_size")),
         max_path_length=cast(int, _field(limits, "max_path_length")),
         max_inferred_paths=cast(int, _field(limits, "max_inferred_paths")),
+        max_edge_branches=cast(int, _field(limits, "max_edge_branches")),
         open_path_length=cast(int | None, _field(limits, "open_path_length")),
     )
 
