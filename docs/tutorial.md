@@ -66,7 +66,7 @@ WHERE n1."stars" = %s::bigint
 ```
 ## 4. Let the schema find the path
 The schema has no Customer–Product edge, so the compiler searched the declared edges and found the shortest path through `Order`.
-An untyped, undirected `--` first tries any declared edge joining the two (either direction) — a deliberate extension of Cypher's single-relationship `--`; only when none joins them does it infer the shortest declared path up to `max_path_length`. No relationship at all gives a `CypherSemanticError` naming the foreign keys that would relate them; a shortest path beyond the limit gives a `LimitExceededError` naming it. Only the keys of `p` come back.
+An untyped, undirected `--` first tries any declared edge joining the two (either direction) — a deliberate extension of Cypher's single-relationship `--`; only when none joins them does it infer the shortest declared path up to `max_path_length`. No relationship at all gives a `CypherSemanticError` naming the foreign keys that would relate them; a shortest path beyond the limit, or more than `max_inferred_paths` equally short paths, gives a `LimitExceededError` naming the limit — declare an `Edge` or raise it. Only the keys of `p` come back.
 ```python
 via = shop.to_sql("MATCH (c:Customer {country: 'FR'})--(p:Product {sku: 'MUG'}) RETURN p")
 print(via.sql)

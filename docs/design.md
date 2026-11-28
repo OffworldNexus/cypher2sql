@@ -53,12 +53,24 @@ Stages are pure functions over frozen, slotted dataclasses dispatched with `matc
   (either direction when undirected), else `CypherSemanticError`. An untyped relationship between
   labeled endpoints asks the schema graph: a single declared edge joining them in the pattern's
   direction (either direction when undirected) wins, a deliberate extension of Cypher's
-  single-relationship `--`; only when none joins them, BFS the declared edges the same way
-  (directed follows the arrow, undirected either). Tie-break shortest, then declaration order,
-  then lexical; symmetric paths deduped; bounded by `Limits.max_path_length`. Emit one `EXISTS`
-  per distinct inferred path and OR them (no `UNION`, no `DISTINCT`). No path at all →
-  `CypherSemanticError` whose hint lists the FKs that would relate them; a shortest path longer
-  than the limit → `LimitExceededError` naming `max_path_length`.
+  single-relationship `--`; only when none joins them, a node-level BFS over labels follows the
+  declared edges the same way (directed follows the arrow, undirected either), expanding each
+  label once. Two label-level BFS runs, forward from the start and backward from the goal, give
+  the shortest distance and the layered DAG every shortest path runs through; the "shortest path
+  is longer than `max_path_length`" diagnostic is that distance alone, so no path is walked to
+  report it. The shortest simple paths are counted exactly on the DAG by a dynamic program over
+  its layers (a shortest path uses each label only at its BFS distance, and labels that reach no
+  goal are skipped); the scan is linear in the layers and Python big ints keep the count exact,
+  so the error names the exact number — until CPython's `str(int)` digit cap, where it names a
+  `10**N` bound instead. Above `Limits.max_inferred_paths` the binder raises `LimitExceededError`
+  naming that limit and the count instead of truncating, because a dropped alternative would drop
+  rows. Within the cap the paths are walked inside the same DAG: each path is at most
+  `max_path_length` hops, the step table is schema-sized (one declare-order scan of the edges
+  holds every label's steps, so the label BFS costs labels + edges, not a scan per label), and the
+  walk expands at most one prefix per hop of each emitted path; the tie-break is shortest, then
+  declaration order. Emit one `EXISTS` per inferred path and OR them (no `UNION`, no `DISTINCT`).
+  No path at all → `CypherSemanticError` whose hint lists the FKs that would relate them; a
+  shortest path longer than the limit → `LimitExceededError` naming `max_path_length`.
 
 ## SQL emission
 Two tiers. Hops `1..K` (K = `Limits.max_pattern_size`, the join budget) are a join/`EXISTS` expansion. Above
@@ -109,6 +121,7 @@ only by predicates are `CROSS JOIN`ed.
 | `max_nesting` | parser (depth counter in every recursive rule) | stack safety for every stage |
 | `max_pattern_size` | binder | bounds joins, inference rounds and the join budget K; each inferred path alternative is counted and checked separately |
 | `max_path_length`, `open_path_length` | binder | longest inferred path and recursive depth; truncation at the bound is silent, a requested bound above it raises; open-ended `*` needs opt-in because truncation could make `NOT` patterns leak rows |
+| `max_inferred_paths` | binder | one untyped relationship's alternative cap (either arrow); the layer DP counts it exactly before any path is walked, and exceeding it raises because keeping only the first N would drop rows |
 
 ## Security model
 1. Values (literals, `$params`, interpolations) only travel in `params`, checked to fit first; errors never
@@ -237,7 +250,8 @@ A `planned` scenario needing an unimplemented feature raises `UnsupportedCypherE
 5. **Emission:** target in `FROM` + `EXISTS` groups, positional aliases; hops `1..K` join/`EXISTS`, above K
    or a transitive/open `*` `WITH RECURSIVE` bounded by `max_path_length`, depth validated and inlined.
    Rejected: flat joins + `DISTINCT` (duplicate work, composes badly with `OPTIONAL`/`NOT`). Inferred paths
-   use BFS with a deterministic tie-break and symmetric dedupe; pks-only output makes OR-of-`EXISTS` safe;
-   rejected: requiring every pattern to name an edge type.
+   use a label-level BFS distance plus a deterministic layered-DAG walk; symmetry no longer arises
+   structurally (the DAG fixes each label's layer, and the old reversal dedupe is gone), so pks-only output
+   makes OR-of-`EXISTS` safe; rejected: requiring every pattern to name an edge type.
 6. **Docs harness:** pending markers plus fence-level `requires:`, never a silent skip.
 7. **TCK:** per-scenario derived schema; rejected a generic `jsonb` schema (a path no user has).

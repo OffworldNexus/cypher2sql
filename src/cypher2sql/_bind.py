@@ -22,6 +22,7 @@ folds to a constant. String ordering never depends on the database collation: th
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -607,70 +608,181 @@ class _Binder:
     def _paths(
         self, start: NodeType, goal: NodeType, pattern: RelPat
     ) -> tuple[tuple[tuple[EdgeType, Orientation], ...], ...]:
-        """Every shortest declared path from `start` to `goal`, or the documented error."""
-        limit = self._schema.limits.max_path_length
-        found = self._search(start, goal, pattern.direction, limit)
-        if found:
-            return found
-        distance = self._search(start, goal, pattern.direction, len(self._schema.nodes))
-        shortest = len(distance[0]) if distance else None
-        if shortest is not None and shortest > limit:
+        """Every shortest declared path from `start` to `goal`, or the documented error.
+
+        Two label-level BFS runs, forward from the start and backward from the goal, give the
+        answers that need no path: the shortest distance (so "path too long" is diagnosed without
+        enumerating anything) and the layered DAG every shortest path runs through. Paths are only
+        walked once their exact number is inside `max_inferred_paths`, so a branching schema can
+        never explode the frontier or the SQL.
+        """
+        limits = self._schema.limits
+        direction = pattern.direction
+        if goal.label == start.label:
+            # The label-level model keeps one representative per label, so a pattern whose two
+            # ends are the same node type has no inferred path to walk.
+            raise self._no_path(start, goal, pattern)
+        steps = self._adjacency(direction)
+        forward = self._layers(start, steps, until=goal.label)
+        distance = forward.get(goal.label)
+        if distance is None:
+            raise self._no_path(start, goal, pattern)
+        if distance > limits.max_path_length:
             raise LimitExceededError(
-                f"shortest path from :{start.label} to :{goal.label} is {shortest} "
-                f"relationships; max_path_length is {limit}",
+                f"shortest path from :{start.label} to :{goal.label} is {distance} "
+                f"relationships; max_path_length is {limits.max_path_length}",
                 query=self._text,
                 span=pattern.span,
-                hint=f"raise Limits(max_path_length={shortest}) or declare an Edge between "
+                hint=f"raise Limits(max_path_length={distance}) or declare an Edge between "
                 f":{start.label} and :{goal.label}",
             )
-        raise CypherSemanticError(
+        backwards = _backwards(direction)
+        backward_steps = steps if backwards is direction else self._adjacency(backwards)
+        on_shortest = self._on_shortest(forward, goal, distance, backward_steps)
+        cap = limits.max_inferred_paths
+        count = self._count(start, goal, on_shortest, steps)
+        if count > cap:
+            raise LimitExceededError(
+                f"{_count_text(count)} shortest paths from :{start.label} to :{goal.label}; "
+                f"max_inferred_paths is {cap}",
+                query=self._text,
+                span=pattern.span,
+                hint=_path_limit_hint(start.label, goal.label, count),
+            )
+        return self._alternatives(start, on_shortest, steps, distance)
+
+    def _no_path(self, start: NodeType, goal: NodeType, pattern: RelPat) -> CypherSemanticError:
+        return CypherSemanticError(
             f"no relationship connects :{start.label} and :{goal.label}",
             query=self._text,
             span=pattern.span,
             hint=self._fk_hint(start, goal),
         )
 
-    def _search(
-        self, start: NodeType, goal: NodeType, direction: Direction, limit: int
-    ) -> tuple[tuple[tuple[EdgeType, Orientation], ...], ...]:
-        """Breadth-first over declared edges; all shortest simple paths, symmetries deduped."""
-        frontier: list[
-            tuple[NodeType, tuple[tuple[EdgeType, Orientation], ...], frozenset[str]]
-        ] = [(start, (), frozenset({start.label}))]
-        indexes = {id(edge): index for index, edge in enumerate(self._schema.edges)}
-        seen: set[tuple[tuple[int, str], ...]] = set()
-        for _ in range(limit):
-            found: list[tuple[tuple[EdgeType, Orientation], ...]] = []
-            expanded: list[
-                tuple[NodeType, tuple[tuple[EdgeType, Orientation], ...], frozenset[str]]
-            ] = []
-            for node, steps, visited in frontier:
-                for edge, orientation, other in self._steps(node, direction):
-                    if other.label in visited:
-                        continue
-                    step = (*steps, (edge, orientation))
-                    if other.label == goal.label:
-                        key = _canonical(step, indexes, direction)
-                        if key not in seen:
-                            seen.add(key)
-                            found.append(step)
-                    else:
-                        expanded.append((other, step, visited | {other.label}))
-            if found:
-                return tuple(found)
-            frontier = expanded
-        return ()
+    def _adjacency(
+        self, direction: Direction
+    ) -> dict[str, tuple[tuple[EdgeType, Orientation, NodeType], ...]]:
+        """`label -> steps` over every declared edge, in one schema pass, in declaration order.
 
-    def _steps(
-        self, node: NodeType, direction: Direction
-    ) -> tuple[tuple[EdgeType, Orientation, NodeType], ...]:
-        steps: list[tuple[EdgeType, Orientation, NodeType]] = []
+        One scan of the edges replaces a per-label scan, so a walk costs `labels + edges` instead
+        of a scan per label; forward then backward per edge keeps each label's steps in the same
+        order the emitted paths always had.
+        """
+        adjacency: dict[str, list[tuple[EdgeType, Orientation, NodeType]]] = {}
         for edge in self._schema.edges:
-            if direction is not Direction.IN and edge.source.label == node.label:
-                steps.append((edge, Orientation.FORWARD, edge.target))
-            if direction is not Direction.OUT and edge.target.label == node.label:
-                steps.append((edge, Orientation.BACKWARD, edge.source))
-        return tuple(steps)
+            if direction is not Direction.IN:
+                adjacency.setdefault(edge.source.label, []).append(
+                    (edge, Orientation.FORWARD, edge.target)
+                )
+            if direction is not Direction.OUT:
+                adjacency.setdefault(edge.target.label, []).append(
+                    (edge, Orientation.BACKWARD, edge.source)
+                )
+        return {label: tuple(steps) for label, steps in adjacency.items()}
+
+    def _layers(
+        self,
+        start: NodeType,
+        steps: dict[str, tuple[tuple[EdgeType, Orientation, NodeType], ...]],
+        *,
+        until: str | None = None,
+        max_depth: int | None = None,
+    ) -> dict[str, int]:
+        """Distances from `start` over the label graph, stopping once the answer is complete.
+
+        `until` ends the walk after the layer holding that label is fully expanded; `max_depth`
+        ends it after that many layers. Every label returned holds its true distance, so a caller
+        that only needs those layers pays for them and for nothing beyond them.
+        """
+        layers = {start.label: 0}
+        frontier: tuple[NodeType, ...] = (start,)
+        depth = 0
+        while frontier and (max_depth is None or depth < max_depth):
+            depth += 1
+            reached: list[NodeType] = []
+            for node in frontier:
+                for _edge, _orientation, other in steps.get(node.label, ()):
+                    if other.label not in layers:
+                        layers[other.label] = depth
+                        reached.append(other)
+            if until is not None and until in layers:
+                break
+            frontier = tuple(reached)
+        return layers
+
+    def _on_shortest(
+        self,
+        forward: dict[str, int],
+        goal: NodeType,
+        distance: int,
+        backward_steps: dict[str, tuple[tuple[EdgeType, Orientation, NodeType], ...]],
+    ) -> dict[str, int]:
+        """The labels on a shortest `start`→`goal` path, each at its distance from `start`.
+
+        A label is kept when its distance from the start plus its distance to the goal is exactly
+        the shortest distance; every other label lies off every shortest path. The backward run
+        only needs `distance` layers, so deeper labels are never visited.
+        """
+        backward = self._layers(goal, backward_steps, max_depth=distance)
+        return {
+            label: at
+            for label, at in forward.items()
+            if label in backward and at + backward[label] == distance
+        }
+
+    def _count(
+        self,
+        start: NodeType,
+        goal: NodeType,
+        on_shortest: dict[str, int],
+        steps: dict[str, tuple[tuple[EdgeType, Orientation, NodeType], ...]],
+    ) -> int:
+        """The exact number of shortest simple paths from `start` to `goal`.
+
+        A shortest path uses each label exactly at its BFS distance, so the layered DAG counts
+        them exactly in one pass over the layers; labels off those paths are skipped, so a dense
+        region that reaches no goal cannot inflate the count or the work. Python big ints keep
+        the answer exact however many paths there are; the layer scan itself stays linear.
+        """
+        counts = {start.label: 1}
+        for label in sorted(on_shortest, key=lambda label: on_shortest[label]):
+            total = counts.get(label, 0)
+            for _edge, _orientation, other in steps.get(label, ()):
+                if on_shortest.get(other.label) == on_shortest[label] + 1:
+                    counts[other.label] = counts.get(other.label, 0) + total
+        return counts.get(goal.label, 0)
+
+    def _alternatives(
+        self,
+        start: NodeType,
+        on_shortest: dict[str, int],
+        steps: dict[str, tuple[tuple[EdgeType, Orientation, NodeType], ...]],
+        distance: int,
+    ) -> tuple[tuple[tuple[EdgeType, Orientation], ...], ...]:
+        """Walk the layered DAG for every shortest path, in the documented order.
+
+        Only labels on a shortest path are entered, so every step extends to a full alternative:
+        the walk visits at most one prefix of each emitted path per step. Steps stay in declaration
+        order (forward before backward per edge), which keeps the emitted order shortest, then
+        declaration order.
+        """
+        found: list[tuple[tuple[EdgeType, Orientation], ...]] = []
+        stack: list[tuple[NodeType, tuple[tuple[EdgeType, Orientation], ...], int]] = [
+            (start, (), 0)
+        ]
+        while stack:
+            node, path, offset = stack.pop()
+            if len(path) == distance:
+                found.append(path)
+                continue
+            node_steps = steps.get(node.label, ())
+            if offset == len(node_steps):
+                continue
+            stack.append((node, path, offset + 1))
+            edge, orientation, other = node_steps[offset]
+            if on_shortest.get(other.label) == len(path) + 1:
+                stack.append((other, (*path, (edge, orientation)), 0))
+        return tuple(found)
 
     def _fk_hint(self, start: NodeType, goal: NodeType) -> str:
         joins = self._joins(start)
@@ -1471,24 +1583,42 @@ def _connects(
             return forward or backward
 
 
-def _canonical(
-    steps: tuple[tuple[EdgeType, Orientation], ...],
-    indexes: dict[int, int],
-    direction: Direction,
-) -> tuple[tuple[int, str], ...]:
-    """A path key that is stable under reversal for undirected patterns."""
-    forward = tuple((indexes[id(edge)], str(orientation)) for edge, orientation in steps)
-    if direction is Direction.BOTH:
-        backwards = tuple(
-            (indexes[id(edge)], _flip_orientation(orientation).value)
-            for edge, orientation in reversed(steps)
+def _backwards(direction: Direction) -> Direction:
+    """The direction that walks the same declared edges the other way around."""
+    match direction:
+        case Direction.OUT:
+            return Direction.IN
+        case Direction.IN:
+            return Direction.OUT
+        case _:
+            return Direction.BOTH
+
+
+# CPython's `str(int)` digit cap is a runtime setting (`PYTHONINTMAXSTRDIGITS`); 0 means none.
+def _count_prints(count: int) -> bool:
+    """Whether this interpreter will let the count be printed."""
+    digits = sys.get_int_max_str_digits()
+    return digits == 0 or count < 10**digits
+
+
+def _count_text(count: int) -> str:
+    """`count` in decimal, or a truthful lower bound when CPython would refuse to print it."""
+    if _count_prints(count):
+        return str(count)
+    return f"at least 10**{sys.get_int_max_str_digits()}"
+
+
+def _path_limit_hint(start: str, goal: str, count: int) -> str:
+    """The fix for `max_inferred_paths`, naming a runnable limit whenever the count prints."""
+    if not _count_prints(count):
+        return (
+            f"declare an Edge between :{start} and :{goal}; {_count_text(count)} alternatives "
+            "make a raised max_inferred_paths impractical"
         )
-        return min(forward, backwards)
-    return forward
-
-
-def _flip_orientation(orientation: Orientation) -> Orientation:
-    return Orientation.BACKWARD if orientation is Orientation.FORWARD else Orientation.FORWARD
+    return (
+        f"declare an Edge between :{start} and :{goal}, or raise "
+        f"Limits(max_inferred_paths={count}); each alternative adds one OR EXISTS branch"
+    )
 
 
 def _is_nan(value: object) -> bool:

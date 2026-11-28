@@ -7,6 +7,8 @@ tutorial queries are pinned as SQL snapshots so readability and determinism stay
 
 from __future__ import annotations
 
+import sys
+import time
 from pathlib import Path
 
 import psycopg
@@ -23,6 +25,7 @@ from cypher2sql import (
     SQLQuery,
     UnsupportedCypherError,
 )
+from cypher2sql._bind import _count_text, _path_limit_hint
 
 REPO = Path(__file__).resolve().parent.parent
 SNAPSHOTS = REPO / "tests" / "snapshots"
@@ -76,11 +79,12 @@ STAFF = Schema(
     ],
 )
 
+
 # Two shortest paths of length two relate Customer and Product: through order_line and through
 # wishlist_line. The first path is declared first, so it is the first OR branch.
-CATALOGUE = Schema(
-    nodes=[CUSTOMER, PRODUCT, ORDER, WISHLIST],
-    edges=[
+def catalogue_edges() -> list[Edge]:
+    """The two equal-length paths from Customer to Product, in declaration order."""
+    return [
         Edge("PLACED", CUSTOMER, ORDER, source_columns="customer_id"),
         Edge(
             "CONTAINS",
@@ -99,7 +103,12 @@ CATALOGUE = Schema(
             target_columns="product_sku",
             table="wishlist_line",
         ),
-    ],
+    ]
+
+
+CATALOGUE = Schema(
+    nodes=[CUSTOMER, PRODUCT, ORDER, WISHLIST],
+    edges=catalogue_edges(),
 )
 
 # A self-type join table (both orientations possible) and a self-type foreign key (carrier is the
@@ -383,6 +392,209 @@ def test_two_shortest_paths_are_ored_exists_groups(
     # no customer, so no customer reaches them through either path.
     assert first.params == ()
     assert keys(catalogue, first) == [("BOOK",), ("LAMP",), ("MUG",)]
+
+
+def test_alternatives_at_the_cap_are_still_ored_exists() -> None:
+    # Two inferred alternatives exactly fill a cap of two: every alternative is emitted.
+    at_cap = Schema(
+        nodes=[CUSTOMER, PRODUCT, ORDER, WISHLIST],
+        edges=catalogue_edges(),
+        limits=Limits(max_inferred_paths=2),
+    )
+    text = "MATCH (c:Customer)--(p:Product) RETURN p"
+    first = at_cap.to_sql(text)
+    second = at_cap.to_sql(text)
+
+    # One outer EXISTS for the bridge plus one per alternative; two alternatives stay tiny, and
+    # compiling twice is byte-identical.
+    assert first.sql.count("EXISTS (") == 3
+    assert len(first.sql.encode()) < 1024
+    assert (first.sql, first.params, first.columns) == (
+        second.sql,
+        second.params,
+        second.columns,
+    )
+
+    # One alternative fewer would drop rows, so going over the cap is loud, never silent.
+    over_cap = Schema(
+        nodes=[CUSTOMER, PRODUCT, ORDER, WISHLIST],
+        edges=catalogue_edges(),
+        limits=Limits(max_inferred_paths=1),
+    )
+    with pytest.raises(LimitExceededError) as caught:
+        over_cap.to_sql(text)
+
+    assert caught.value.reason == (
+        "2 shortest paths from :Customer to :Product; max_inferred_paths is 1"
+    )
+    assert caught.value.hint == (
+        "declare an Edge between :Customer and :Product, or raise "
+        "Limits(max_inferred_paths=2); each alternative adds one OR EXISTS branch"
+    )
+
+
+def _layered(per_layer: int, layers: int) -> Schema:
+    """`per_layer` labels per layer, every label joined to every label of the next layer."""
+    rows = [
+        [
+            Node(f"Path{layer}x{index}", table=f"path_{layer}_{index}", key="id")
+            for index in range(per_layer)
+        ]
+        for layer in range(layers)
+    ]
+    goal = Node("PathGoal", table="path_goal", key="id")
+    edges = [
+        Edge(f"STEP_{layer}_{left.label}_{right.label}", left, right, source_columns="left_id")
+        for layer in range(layers - 1)
+        for left in rows[layer]
+        for right in rows[layer + 1]
+    ]
+    edges.extend(
+        Edge(f"FINAL_{node.label}", node, goal, source_columns="node_id") for node in rows[-1]
+    )
+    return Schema(nodes=[node for row in rows for node in row] + [goal], edges=edges)
+
+
+def test_a_branching_schema_never_enumerates_its_shortest_paths() -> None:
+    # 16 labels per layer over 6 layers: 16**5 = 1,048,576 shortest paths reach the goal, and the
+    # exact count is known from the layers without walking one of them.
+    schema = _layered(per_layer=16, layers=6)
+
+    started = time.perf_counter()
+    with pytest.raises(LimitExceededError) as caught:
+        schema.to_sql("MATCH (a:Path0x0)-[]->(z:PathGoal) RETURN a")
+    elapsed = time.perf_counter() - started
+
+    assert caught.value.reason == (
+        "1048576 shortest paths from :Path0x0 to :PathGoal; max_inferred_paths is 32"
+    )
+    assert caught.value.hint == (
+        "declare an Edge between :Path0x0 and :PathGoal, or raise "
+        "Limits(max_inferred_paths=1048576); each alternative adds one OR EXISTS branch"
+    )
+    assert elapsed < 2.0
+
+
+def test_a_long_chain_is_diagnosed_without_walking_it() -> None:
+    # 30 hops of 3 parallel labels: 3**30 shortest walks exist, but the distance BFS counts hops,
+    # so the too-long diagnostic costs one edge scan and a few label expansions, no walk at all.
+    per_hop = 3
+    hops = 30
+    start = Node("ChainStart", table="chain_start", key="id")
+    goal = Node("ChainGoal", table="chain_goal", key="id")
+    groups = [
+        [
+            Node(f"Chain{hop}_{index}", table=f"chain_{hop}_{index}", key="id")
+            for index in range(per_hop)
+        ]
+        for hop in range(hops)
+    ]
+    edges = [
+        Edge(f"OPEN_{node.label}", start, node, source_columns="from_id") for node in groups[0]
+    ]
+    edges.extend(
+        Edge(f"LINK_{left.label}_{right.label}", left, right, source_columns="from_id")
+        for hop in range(hops - 1)
+        for left in groups[hop]
+        for right in groups[hop + 1]
+    )
+    edges.extend(
+        Edge(f"CLOSE_{node.label}", node, goal, source_columns="from_id") for node in groups[-1]
+    )
+    schema = Schema(nodes=[start, goal, *(node for group in groups for node in group)], edges=edges)
+
+    started = time.perf_counter()
+    with pytest.raises(LimitExceededError) as caught:
+        schema.to_sql("MATCH (a:ChainStart)-[]->(z:ChainGoal) RETURN a")
+    elapsed = time.perf_counter() - started
+
+    assert caught.value.reason == (
+        "shortest path from :ChainStart to :ChainGoal is 31 relationships; max_path_length is 8"
+    )
+    assert elapsed < 1.0
+
+
+def test_a_ten_thousand_label_schema_compiles_a_two_hop_path_quickly() -> None:
+    # The chain hangs off the start and reaches no goal, so a per-label edge scan would cost
+    # labels x edges; the label adjacency plus the early stop keeps it to a couple of scans.
+    start = Node("BigStart", table="big_start", key="id")
+    middle = Node("BigMiddle", table="big_middle", key="id")
+    goal = Node("BigGoal", table="big_goal", key="id")
+    chain = [Node(f"Big{index}", table=f"big_{index}", key="id") for index in range(9_997)]
+    edges = [
+        Edge("BIG_OUT", start, middle, source_columns="from_id"),
+        Edge("BIG_IN", middle, goal, source_columns="from_id"),
+        Edge("BIG_CHAIN", start, chain[0], source_columns="from_id"),
+    ]
+    edges.extend(
+        Edge(f"BIG_LINK{index}", chain[index], chain[index + 1], source_columns="from_id")
+        for index in range(len(chain) - 1)
+    )
+    big = Schema(nodes=[start, middle, goal, *chain], edges=edges)
+    small = Schema(
+        nodes=[start, middle, goal],
+        edges=[
+            Edge("BIG_OUT", start, middle, source_columns="from_id"),
+            Edge("BIG_IN", middle, goal, source_columns="from_id"),
+        ],
+    )
+    text = "MATCH (a:BigStart)-[]->(z:BigGoal) RETURN a"
+
+    started = time.perf_counter()
+    large_query = big.to_sql(text)
+    elapsed = time.perf_counter() - started
+
+    # The 9,997 extra labels and edges change nothing about this pattern's SQL.
+    assert large_query.sql == small.to_sql(text).sql
+    assert elapsed < 2.0
+
+
+def test_an_astronomical_path_count_stays_printable() -> None:
+    # The guard follows the interpreter's int-to-str cap (`PYTHONINTMAXSTRDIGITS`), not a literal.
+    digits = sys.get_int_max_str_digits()
+    if digits == 0:  # unlimited: every count prints, so there is no bounded branch to check
+        huge = 10**10
+        assert _count_text(huge) == str(huge)
+        return
+    cap = 10**digits
+    assert _count_text(cap - 1) == str(cap - 1)
+    assert _count_text(cap) == f"at least 10**{digits}"
+    assert _path_limit_hint("A", "Z", cap) == (
+        f"declare an Edge between :A and :Z; at least 10**{digits} alternatives make a raised "
+        "max_inferred_paths impractical"
+    )
+
+
+def test_a_dense_region_that_reaches_no_goal_is_never_walked() -> None:
+    # Twelve labels that are fully connected to each other and to nothing else, plus one eight-hop
+    # chain to the goal. Path enumeration would walk millions of dead-end prefixes; the layered DAG
+    # excludes every label that cannot reach the goal, so the single alternative is found at once.
+    side = [Node(f"Side{index}", table=f"side_{index}", key="id") for index in range(12)]
+    chain = [Node(f"Hop{index}", table=f"hop_{index}", key="id") for index in range(7)]
+    start = Node("MazeStart", table="maze_start", key="id")
+    goal = Node("MazeGoal", table="maze_goal", key="id")
+    edges = [
+        Edge(f"SIDE_{left.label}_{right.label}", left, right, source_columns="from_id")
+        for left in side
+        for right in side
+        if left is not right
+    ]
+    edges.append(Edge("ENTER", start, side[0], source_columns="from_id"))
+    edges.append(Edge("BEGIN", start, chain[0], source_columns="from_id"))
+    edges.extend(
+        Edge(f"HOP{index}", chain[index], chain[index + 1], source_columns="from_id")
+        for index in range(len(chain) - 1)
+    )
+    edges.append(Edge("ARRIVE", chain[-1], goal, source_columns="from_id"))
+    schema = Schema(nodes=[start, goal, *side, *chain], edges=edges)
+
+    started = time.perf_counter()
+    query = schema.to_sql("MATCH (s:MazeStart)-[]->(g:MazeGoal) RETURN s")
+    elapsed = time.perf_counter() - started
+
+    assert query.sql.count("EXISTS (") == 1
+    assert "side_" not in query.sql
+    assert elapsed < 1.0
 
 
 # ------------------------------------------------ two-orientation and rel-only groups

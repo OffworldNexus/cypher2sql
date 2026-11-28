@@ -498,6 +498,7 @@ class MutableLimits:
         self.max_pattern_size = 32
         self.max_path_length = 8
         self.open_path_length: int | None = None
+        self.max_inferred_paths = 32
 
 
 def test_schema_snapshots_the_limits_it_is_given() -> None:
@@ -706,7 +707,8 @@ def test_limits_defaults_are_the_documented_ones() -> None:
         limits.max_pattern_size,
         limits.max_path_length,
         limits.open_path_length,
-    ) == (10_000, 32, 32, 8, None)
+        limits.max_inferred_paths,
+    ) == (10_000, 32, 32, 8, None, 32)
 
 
 @pytest.mark.parametrize(
@@ -728,6 +730,10 @@ def test_limits_defaults_are_the_documented_ones() -> None:
         (
             lambda: Limits(open_path_length=0),
             "Limits: open_path_length must be a positive integer, got 0",
+        ),
+        (
+            lambda: Limits(max_inferred_paths=0),
+            "Limits: max_inferred_paths must be a positive integer, got 0",
         ),
     ],
 )

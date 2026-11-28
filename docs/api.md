@@ -161,9 +161,11 @@ Frozen, keyword-only: `Schema(..., limits=Limits(max_pattern_size=8))`; see `Lim
 |---|---|---|
 | `max_query_length` | `10_000` | characters of Cypher text (for a Template: joined text plus interpolation slots, checked before parsing) |
 | `max_nesting` | `32` | depth of nested parentheses, `NOT`s, operators and subqueries (a flat `a AND b AND c` is one level) |
-| `max_pattern_size` | `32` | node + relationship patterns in the whole query (≈ joins) |
-| `max_path_length` | `8` | largest `-[*a..b]->` bound, the longest inferred untyped/undirected path, and the recursive depth cap |
+| `max_pattern_size` | `32` | node + relationship patterns in the whole query (≈ joins); each inferred path alternative is counted and checked separately |
+| `max_path_length` | `8` | largest `-[*a..b]->` bound, the longest inferred untyped path (either arrow), and the recursive depth cap |
 | `open_path_length` | `None` | if set, `[*]` and `[*a..]` mean `[*a..open_path_length]`; if `None` they raise `LimitExceededError` |
+| `max_inferred_paths` | `32` | shortest relationship paths inferred for one untyped relationship (either arrow; a typed relationship never infers); more raise `LimitExceededError` naming this limit and the count — a `10**N` bound once CPython's int-to-string cap is reached (declare an `Edge` instead) |
+
 ## Supported Cypher
 `MATCH` with comma-separated paths; nodes with zero or one label and a property map; relationships `-[r:TYPE {..}]->`, `<-`,
 undirected, untyped; `WHERE` over `n.prop` and `r.prop` with `= <> < <= > >=`, `AND OR XOR NOT`, `IS [NOT] NULL`, `n:Label`;
@@ -172,7 +174,8 @@ error). A named relationship type must resolve to exactly one declared edge betw
 undirected), else a `CypherSemanticError`. An untyped relationship first tries any declared edge joining the endpoints in the
 pattern's direction (either direction when the relationship is undirected); only when none joins them does it follow the
 shortest declared path (`A-C-B`) up to `max_path_length`, a deliberate extension of Cypher's single-relationship `--`, emitted
-as OR-of-`EXISTS`; no path at all is a `CypherSemanticError` naming the foreign keys that would relate them (a longer path is a
+as OR-of-`EXISTS`; no path at all is a `CypherSemanticError` naming the foreign keys that would relate them (a longer
+path, or more than `max_inferred_paths` equally short paths — declare an `Edge` or raise the limit — is a
 `LimitExceededError`). Before 0.1.0: variable-length/recursive `-[*1..3]->`, `OPTIONAL MATCH`, `WITH`, `EXISTS`/pattern
 predicates, lists, `IN`, string predicates. Writes and other projections are not planned.
 ## Errors
