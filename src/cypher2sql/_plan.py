@@ -3,8 +3,12 @@
 The target's table is the only element in the outer `FROM`; every other connected piece is one
 `EXISTS` group (a semi-join), so the output is the target's keys and nothing else. Inside a group
 the first non-target element is the `FROM`, then every linked element is joined greedily, `ON` the
-link to what is already there; links to the outer alias become `WHERE` conjuncts, then property
-predicates in pattern order.
+link to what is already there; links to the outer alias become `WHERE` conjuncts, then inline
+property predicates in pattern order, then the `WHERE` conjuncts that touch the group.
+
+A `WHERE` conjunct that names elements of two groups is the link between them: they are merged
+into one group so the comparison sees both aliases; a conjunct naming only the target stays in the
+outer `WHERE`, before every `EXISTS`.
 
 Aliases come from pattern positions, never query text: `n<i>` is the i-th node, `r<i>` the i-th
 edge that needs a row of its own (a join table). An edge stored in an end's own table is that
@@ -29,17 +33,22 @@ from ._ir import (
     BCol,
     BConst,
     BExpr,
+    BFold,
     BInferred,
     BIsNull,
+    BNaN,
     BNodeRef,
-    BNullFold,
+    BNot,
+    BOr,
     Bound,
     BOwner,
     BRel,
     BRelRef,
     BValue,
+    BXor,
     Carrier,
     ConstValue,
+    Op,
     Orientation,
     PgType,
 )
@@ -63,24 +72,62 @@ class Placeholder:
 
 @dataclass(frozen=True, slots=True)
 class Bool:
-    """A constant: `TRUE`, `FALSE`, `NULL` or `'NaN'`."""
+    """A constant: `TRUE`, `FALSE` or `NULL`."""
 
     value: ConstValue
 
 
 @dataclass(frozen=True, slots=True)
-class IsNull:
-    """`operand IS NULL`."""
+class Nan:
+    """PostgreSQL's NaN, cast to the column's type: `'NaN'::double precision`."""
+
+    pg_type: PgType
+
+
+@dataclass(frozen=True, slots=True)
+class Collate:
+    """A string ordering operand pinned to code-point order: `n1."name" COLLATE "C"`."""
 
     operand: SqlExpr
 
 
 @dataclass(frozen=True, slots=True)
+class IsNull:
+    """`operand IS [NOT] NULL`."""
+
+    operand: SqlExpr
+    negated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Eq:
-    """`left = right`."""
+    """`left = right`, used by the pattern's own links."""
 
     left: SqlExpr
     right: SqlExpr
+
+
+@dataclass(frozen=True, slots=True)
+class Cmp:
+    """A comparison with the operator Cypher asked for."""
+
+    op: Op
+    left: SqlExpr
+    right: SqlExpr
+
+
+@dataclass(frozen=True, slots=True)
+class Not:
+    """`NOT operand`."""
+
+    operand: SqlExpr
+
+
+@dataclass(frozen=True, slots=True)
+class Parity:
+    """An n-ary exclusive disjunction, emitted as one left-associative `<>` chain."""
+
+    items: tuple[SqlExpr, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,8 +203,24 @@ class Select:
     where: tuple[SqlExpr | Exists | AnyOf, ...]
 
 
-type SqlExpr = ColRef | Placeholder | Bool | IsNull | Eq | And | Or | TupleNe
+type SqlExpr = (
+    ColRef
+    | Placeholder
+    | Bool
+    | Nan
+    | Collate
+    | IsNull
+    | Eq
+    | Cmp
+    | Not
+    | Parity
+    | And
+    | Or
+    | TupleNe
+)
 type Conjunct = SqlExpr | Exists | AnyOf
+
+_ORDERING = frozenset({Op.LT, Op.LE, Op.GT, Op.GE})
 
 
 def plan(bound: Bound) -> Select:
@@ -221,16 +284,26 @@ class _Planner:
         columns = tuple(ColRef(alias, column) for column in self._bound.target.node_type.key)
         where: list[Conjunct] = []
         where.extend(self._outer_properties())
+        where.extend(self._outer_where())
         where.extend(self._outer_links())
         where.extend(self._group_predicates())
         where.extend(self._outer_uniqueness())
         return Select(columns, self._bound.target.node_type.table, alias, tuple(where))
 
     def _outer_properties(self) -> list[SqlExpr]:
+        """Pattern property predicates that only the target's own row can decide."""
+        return [
+            self.predicate(expr)
+            for expr in self._bound.properties
+            if not self.elements(_referenced(expr))
+        ]
+
+    def _outer_where(self) -> list[SqlExpr]:
+        """`WHERE` conjuncts that name nothing outside the target's own row."""
         return [
             self.predicate(expr)
             for expr in _conjuncts(self._bound.where)
-            if _owner_of(expr) == BNodeRef(self._target)
+            if not self.elements(_referenced(expr))
         ]
 
     def _outer_links(self) -> list[SqlExpr]:
@@ -274,32 +347,36 @@ class _Planner:
                 for inferred in self._bound.inferred
                 if inferred.left in members or inferred.right in members
             ]
+            elements = _element_set(members, rels)
             group = _GroupBuilder(
                 self,
                 members,
                 rels,
-                properties=self._group_properties(members, rels),
+                properties=self._group_expressions(self._bound.properties, elements),
+                predicates=self._group_expressions(tuple(_conjuncts(self._bound.where)), elements),
                 inferred=inferred,
             ).build()
             if group is not None:
                 items.append(Exists(group))
         return items
 
-    def _group_properties(self, members: list[int], rels: list[BRel]) -> list[SqlExpr]:
-        """Property predicates belong inside the group that owns their alias."""
-        node_ids = set(members)
-        rel_ids = {rel.id for rel in rels}
-        return [
-            self.predicate(expr)
-            for expr in _conjuncts(self._bound.where)
-            if _in_group(_owner_of(expr), node_ids, rel_ids)
-        ]
+    def _group_expressions(
+        self, expressions: tuple[BExpr, ...], elements: set[_Element]
+    ) -> list[SqlExpr]:
+        """Expressions that only this group's aliases decide, in their written order."""
+        chosen: list[SqlExpr] = []
+        for expr in expressions:
+            named = self.elements(_referenced(expr))
+            if named and named <= elements:
+                chosen.append(self.predicate(expr))
+        return chosen
 
     def _components(self) -> list[tuple[list[int], list[BRel]]]:
         """Elements linked other than through the target: each group's nodes and edges.
 
-        Both occurrences of a uniqueness pair join one group, so the comparison sees both rows;
-        an edge with no element of its own (it is the target's row) stays in the outer `WHERE`.
+        Both occurrences of a uniqueness pair join one group, so the comparison sees both rows,
+        and a `WHERE` conjunct naming two elements joins their groups for the same reason; an
+        edge with no element of its own (it is the target's row) stays in the outer `WHERE`.
         """
         parent: dict[_Element, _Element] = {
             ("node", node.id): ("node", node.id)
@@ -322,12 +399,19 @@ class _Planner:
                 if first != second:
                     parent[max(first, second)] = min(first, second)
 
+        def union_known(elements: set[_Element]) -> None:
+            known = sorted(element for element in elements if element in parent)
+            if len(known) > 1:
+                union(known)
+
         for rel in self._bound.rels:
             union(self._parts(rel))
         for inferred in self._bound.inferred:
             union([("node", end) for end in (inferred.left, inferred.right) if end != self._target])
         for first, second in self._uniqueness_pairs():
             union([*self._parts(first), *self._parts(second)])
+        for expr in _conjuncts(self._bound.where):
+            union_known(self.elements(_referenced(expr)))
         groups: dict[_Element, list[_Element]] = {}
         for element in sorted(parent):
             groups.setdefault(find(element), []).append(element)
@@ -461,6 +545,18 @@ class _Planner:
 
     # ---------------------------------------------------------------- IR → plan
 
+    def elements(self, owners: set[BOwner]) -> set[_Element]:
+        """The non-target group elements a set of column owners names."""
+        elements: set[_Element] = set()
+        for owner in owners:
+            match owner:
+                case BNodeRef(id=node_id):
+                    if node_id != self._target:
+                        elements.add(("node", node_id))
+                case BRelRef(id=rel_id):
+                    elements.add(("rel", rel_id))
+        return elements
+
     def predicate(self, expr: BExpr) -> SqlExpr:
         match expr:
             case BCol(owner=owner, column=column):
@@ -469,14 +565,32 @@ class _Planner:
                 return Placeholder(index, pg_type)
             case BConst(value=value):
                 return Bool(value)
-            case BCmp(left=left, right=right):
-                return Eq(self.predicate(left), self.predicate(right))
+            case BNaN(pg_type=pg_type):
+                return Nan(pg_type)
+            case BCmp(op=op, left=left, right=right):
+                return Cmp(op, self.ordering_operand(op, left), self.predicate(right))
             case BAnd(items=items):
                 return And(tuple(self.predicate(item) for item in items))
-            case BIsNull(operand=operand):
-                return IsNull(self.predicate(operand))
-            case BNullFold(operand=operand):
-                return And((IsNull(self.predicate(operand)), Bool(ConstValue.NULL)))
+            case BOr(items=items):
+                return Or(tuple(self.predicate(item) for item in items))
+            case BXor(items=items):
+                return Parity(tuple(self.predicate(item) for item in items))
+            case BNot(operand=operand):
+                return Not(self.predicate(operand))
+            case BIsNull(operand=operand, negated=negated):
+                return IsNull(self.predicate(operand), negated)
+            case BFold(guard=guard, negated=negated):
+                rendered = self.predicate(guard)
+                if negated:
+                    return Or((Not(rendered), Bool(ConstValue.NULL)))
+                return And((rendered, Bool(ConstValue.NULL)))
+
+    def ordering_operand(self, op: Op, left: BExpr) -> SqlExpr:
+        """A string ordering is pinned to code-point order, whatever the column's collation."""
+        rendered = self.predicate(left)
+        if op in _ORDERING and isinstance(left, BCol) and left.pg_type is PgType.TEXT:
+            return Collate(rendered)
+        return rendered
 
     def owner_alias(self, owner: BOwner) -> str:
         match owner:
@@ -496,12 +610,14 @@ class _GroupBuilder:
         rels: list[BRel],
         outer: tuple[str, ...] | None = None,
         properties: list[SqlExpr] | None = None,
+        predicates: list[SqlExpr] | None = None,
         inferred: list[BInferred] | None = None,
     ) -> None:
         self._planner = planner
         self._node_ids = sorted(node_ids)
         self._rels = sorted(rels, key=lambda rel: rel.id)
         self._properties = properties or []
+        self._predicates = predicates or []
         self._inferred = inferred or []
         self._outer = frozenset(outer) if outer is not None else frozenset({planner.target_alias()})
         self._present: set[tuple[str, int]] = set()
@@ -528,6 +644,7 @@ class _GroupBuilder:
                 self._cross(("node", node_id))
         self._leftovers()
         self._where.extend(self._properties)
+        self._where.extend(self._predicates)
         self._where.extend(self._planner.inferred_expr(inferred) for inferred in self._inferred)
         self._where.extend(self._planner.uniqueness_in(self._rels))
         return Group(self._table, self._alias, tuple(self._joins), tuple(self._where))
@@ -671,26 +788,28 @@ def _identity(rel: BRel) -> tuple[str, str, str]:
     return (rel.edge_type.type, rel.edge_type.source.label, rel.edge_type.target.label)
 
 
-def _owner_of(expr: BExpr) -> BOwner | None:
+def _element_set(members: list[int], rels: list[BRel]) -> set[_Element]:
+    return {("node", node_id) for node_id in members} | {("rel", rel.id) for rel in rels}
+
+
+def _referenced(expr: BExpr) -> set[BOwner]:
+    """Every column owner an expression names; empty for a constant or a NaN literal."""
     match expr:
-        case BCmp(left=BCol(owner=owner)):
-            return owner
         case BCol(owner=owner):
-            return owner
-        case BNullFold(operand=BCol(owner=owner)):
-            return owner
-        case _:
-            return None
-
-
-def _in_group(owner: BOwner | None, node_ids: set[int], rel_ids: set[int]) -> bool:
-    match owner:
-        case BNodeRef(id=node_id):
-            return node_id in node_ids
-        case BRelRef(id=rel_id):
-            return rel_id in rel_ids
-        case _:
-            return False
+            return {owner}
+        case BCmp(left=left, right=right):
+            return _referenced(left) | _referenced(right)
+        case BAnd(items=items) | BOr(items=items) | BXor(items=items):
+            owners: set[BOwner] = set()
+            for item in items:
+                owners |= _referenced(item)
+            return owners
+        case BNot(operand=operand) | BIsNull(operand=operand):
+            return _referenced(operand)
+        case BFold(guard=guard):
+            return _referenced(guard)
+        case BValue() | BConst() | BNaN():
+            return set()
 
 
 def _conjuncts(expr: BExpr) -> Iterator[BExpr]:

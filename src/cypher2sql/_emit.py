@@ -2,7 +2,8 @@
 
 Every table and column name is double quoted (embedded quotes doubled), every value becomes a
 `%s::<cast>` placeholder appended in textual order, and keywords are upper case. Nothing here
-decides what to select: that was decided by the planner.
+decides what to select: that was decided by the planner. Operators are parenthesised by the node
+they belong to, so a comparison's operands can themselves be comparisons (`(a = b) <> (c = d)`).
 """
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ from ._plan import (
     And,
     AnyOf,
     Bool,
+    Cmp,
+    Collate,
     ColRef,
     Conjunct,
     CrossJoin,
@@ -20,7 +23,10 @@ from ._plan import (
     Group,
     IsNull,
     Join,
+    Nan,
+    Not,
     Or,
+    Parity,
     Placeholder,
     Select,
     SqlExpr,
@@ -32,8 +38,8 @@ _CONST_TEXT: dict[ConstValue, str] = {
     ConstValue.TRUE: "TRUE",
     ConstValue.FALSE: "FALSE",
     ConstValue.NULL: "NULL",
-    ConstValue.NAN: "'NaN'",
 }
+_ATOMS = (ColRef, Placeholder, Bool, Nan, Collate)
 
 
 def emit(select: Select, values: tuple[object, ...]) -> SQLQuery:
@@ -108,6 +114,17 @@ class _Emitter:
 
     # ---------------------------------------------------------------- expressions
 
+    def group(self, expr: SqlExpr, indent: int) -> str:
+        """An operand of an operator: a bare atom, or a parenthesised compound expression."""
+        if isinstance(expr, _ATOMS):
+            return self.expression(expr, indent)
+        text = self.expression(expr, indent)
+        # `AND`/`OR` and a real parity chain render their own parentheses.
+        parenthesised = isinstance(expr, (And, Or)) or (
+            isinstance(expr, Parity) and len(expr.items) > 1
+        )
+        return text if parenthesised else f"({text})"
+
     def expression(self, expr: SqlExpr, indent: int) -> str:
         match expr:
             case ColRef():
@@ -117,10 +134,26 @@ class _Emitter:
                 return f"%s::{pg_type}"
             case Bool(value=value):
                 return _CONST_TEXT[value]
-            case IsNull(operand=operand):
-                return f"{self.expression(operand, indent)} IS NULL"
+            case Nan(pg_type=pg_type):
+                return f"'NaN'::{pg_type}"
+            case Collate(operand=operand):
+                return f'{self.group(operand, indent)} COLLATE "C"'
+            case IsNull(operand=operand, negated=negated):
+                suffix = "IS NOT NULL" if negated else "IS NULL"
+                return f"{self.group(operand, indent)} {suffix}"
             case Eq(left=left, right=right):
-                return f"{self.expression(left, indent)} = {self.expression(right, indent)}"
+                return f"{self.group(left, indent)} = {self.group(right, indent)}"
+            case Cmp(op=op, left=left, right=right):
+                return f"{self.group(left, indent)} {op.value} {self.group(right, indent)}"
+            case Not(operand=operand):
+                return f"NOT {self.group(operand, indent)}"
+            case Parity(items=items):
+                # SQL's `<>` is non-associative, so the parity is an explicit left fold. Built
+                # with a loop, never recursion: a flat chain may be thousands of terms long.
+                text = self.group(items[0], indent)
+                for item in items[1:]:
+                    text = f"({text} <> {self.group(item, indent)})"
+                return text
             case TupleNe(left=left, right=right):
                 return (
                     f"({', '.join(self.column(column) for column in left)}) <> "
@@ -130,8 +163,5 @@ class _Emitter:
                 joined = " AND ".join(self.expression(item, indent) for item in items)
                 return f"({joined})"
             case Or(items=items):
-                rendered = [
-                    text if text.startswith("(") and text.endswith(")") else f"({text})"
-                    for text in (self.expression(item, indent) for item in items)
-                ]
-                return "(" + " OR ".join(rendered) + ")"
+                joined = " OR ".join(self.expression(item, indent) for item in items)
+                return f"({joined})"

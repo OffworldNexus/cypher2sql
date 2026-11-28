@@ -8,6 +8,7 @@ checked too, so mixed operator nesting cannot exceed the limit either.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Never, cast
@@ -419,9 +420,9 @@ class _Parser:
                 raise self._unsupported(self._peek(), feature)
         op = _COMPARISONS.get(self._peek().kind)
         if op is not None:
-            self._advance()
+            operator = self._advance()
             right = self._primary()
-            left = Cmp(op, left, right, (left.span[0], right.span[1]))
+            left = Cmp(op, left, right, operator.span, (left.span[0], right.span[1]))
         elif isinstance(left, Var) and self._peek().kind is TokenKind.COLON:
             self._advance()
             label = self._name("a label")
@@ -450,7 +451,7 @@ class _Parser:
                 return Lit(self._integer(token), token.span)
             case TokenKind.FLOAT:
                 self._advance()
-                return Lit(cast(float, token.value), token.span)
+                return Lit(self._float(token), token.span)
             case TokenKind.STRING:
                 self._advance()
                 return Lit(cast(str, token.value), token.span)
@@ -483,8 +484,14 @@ class _Parser:
             return Lit(self._integer(token, sign=-1), (minus.span[0], token.span[1]))
         if token.kind is TokenKind.FLOAT:
             self._advance()
-            return Lit(-cast(float, token.value), (minus.span[0], token.span[1]))
+            return Lit(-self._float(token), (minus.span[0], token.span[1]))
         raise self._syntax(f"expected a number, found {describe(token)}", token.span)
+
+    def _float(self, token: Token) -> float:
+        value = cast(float, token.value)
+        if math.isinf(value):
+            raise self._syntax("float literal is out of range", token.span)
+        return value
 
     def _integer(self, token: Token, *, sign: int = 1) -> int:
         value = cast(int, token.value) * sign
@@ -504,8 +511,10 @@ class _Parser:
     def _var_or_property(self) -> Expr:
         token = self._advance()
         owner = _token_name(token)
+        if self._peek().kind is TokenKind.LPAREN:
+            raise self._unsupported(token, "function calls")
         if self._peek().kind is not TokenKind.DOT:
             return Var(owner, token.span)
         self._advance()
         key = self._name("a property name")
-        return Prop(owner, key.text, (token.span[0], key.span[1]))
+        return Prop(owner, key.text, key.span, (token.span[0], key.span[1]))

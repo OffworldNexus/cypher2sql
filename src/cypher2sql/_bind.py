@@ -9,6 +9,13 @@ Relationships are resolved here, not in the planner: a typed relationship must n
 edge, an untyped or undirected one may instead follow the shortest declared path between its
 endpoints, and a node without a label is narrowed by the edges around it to a fixpoint. A single
 inferred path is inlined into the pattern; several stay `BInferred` so the planner can OR them.
+
+Comparisons are decided against the declared types: a literal that cannot fit folds per Cypher
+(`=` false/null, `<>` true/null, ordering null) and a `$param` that cannot fit raises instead, so
+no value ever reaches PostgreSQL as a mismatched cast. A NaN value folds the same way, while a
+NaN column keeps its three-valued answer through an explicit guard. Labels are static, so `n:Label`
+folds to a constant. String ordering never depends on the database collation: the planner pins
+`COLLATE "C"`, and a string PostgreSQL cannot store is refused in an ordering comparison.
 """
 
 from __future__ import annotations
@@ -18,13 +25,37 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
-from ._ast import Create, Direction, Expr, Lit, Match, Name, NodePat, Param, Query, RelPat, Return
+from ._ast import (
+    And,
+    Cmp,
+    Comparison,
+    Create,
+    Direction,
+    Expr,
+    HasLabel,
+    IsNull,
+    Lit,
+    Match,
+    Name,
+    NodePat,
+    Not,
+    Or,
+    Param,
+    Prop,
+    Query,
+    RelPat,
+    Return,
+    Var,
+    Xor,
+)
 from ._errors import (
     CypherSemanticError,
     LimitExceededError,
     ParameterError,
+    Span,
     UnsupportedCypherError,
     did_you_mean,
 )
@@ -34,21 +65,28 @@ from ._ir import (
     BCol,
     BConst,
     BExpr,
+    BFold,
     BInferred,
+    BIsNull,
+    BNaN,
     BNode,
     BNodeRef,
-    BNullFold,
+    BNot,
+    BOr,
     Bound,
     BOwner,
     BPath,
     BRel,
     BRelRef,
     BValue,
+    BXor,
     Carrier,
     ConstValue,
+    Op,
     Orientation,
     PgType,
     pg_type,
+    property_type,
 )
 from ._schema import (
     Column,
@@ -66,6 +104,18 @@ _DECIMAL_PRECISION = 131072
 _DECIMAL_SCALE = 16383
 _DECLARE_IN_MATCH = "declare it in MATCH"
 _NO_EDGE = "declare an Edge between :{} and :{}"
+_NOT_A_CONDITION = "a WHERE clause filters with a condition, e.g. n.prop = $value"
+_NAN_TYPES = frozenset({PgType.DOUBLE_PRECISION, PgType.NUMERIC})
+_NUMERIC_TYPES = frozenset({int, float, Decimal})
+_UNORDERED = frozenset({bool})
+_OPS: dict[Comparison, Op] = {
+    Comparison.EQ: Op.EQ,
+    Comparison.NE: Op.NE,
+    Comparison.LT: Op.LT,
+    Comparison.LE: Op.LE,
+    Comparison.GT: Op.GT,
+    Comparison.GE: Op.GE,
+}
 
 
 def bind(query: Query, text: str, schema: Schema, params: Mapping[str, object]) -> Bound:
@@ -87,6 +137,25 @@ def carrier(edge: EdgeType) -> Carrier:
         if source_is_key and not target_is_key:
             return Carrier.SOURCE
     return Carrier.OWN
+
+
+@dataclass(frozen=True, slots=True)
+class _ValueSource:
+    """A literal or a `$param` value, before it is cast to whatever it is compared with."""
+
+    value: object
+    param: str | None
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class _Conditional:
+    """A bound boolean expression used as a comparison operand, e.g. `(a = b) = true`."""
+
+    expr: BExpr
+
+
+type _Operand = BCol | _ValueSource | _Conditional
 
 
 @dataclass(slots=True)
@@ -132,6 +201,8 @@ class _Binder:
         self._node_candidates: list[tuple[NodeType, ...]] = []
         self._rel_allowed: list[tuple[EdgeType, ...]] = []
         self._resolutions: list[_Resolution] = []
+        self._variables: dict[str, BNode] = {}
+        self._rel_vars: dict[str, tuple[BRel | None, RelPat]] = {}
         self._inline = True
 
     # ---------------------------------------------------------------- the query
@@ -167,7 +238,7 @@ class _Binder:
                 "a query must end with RETURN", query=self._text, span=query.span
             )
         pattern = matches[0] if matches else None
-        nodes, rels, inferred, predicates, variables = self._pattern(pattern)
+        nodes, rels, inferred, properties, variables = self._pattern(pattern)
         target = variables.get(target_return.var.text)
         if target is None:
             raise CypherSemanticError(
@@ -176,20 +247,25 @@ class _Binder:
                 span=target_return.var.span,
                 hint=_DECLARE_IN_MATCH,
             )
-        return Bound(target, nodes, rels, inferred, _conjunction(predicates), tuple(self._values))
+        where = (
+            self._condition(pattern.where.expr)
+            if pattern is not None and pattern.where is not None
+            else BConst(ConstValue.TRUE)
+        )
+        return Bound(target, nodes, rels, inferred, properties, where, tuple(self._values))
 
     def _pattern(
         self, clause: Match | None
     ) -> tuple[
-        tuple[BNode, ...], tuple[BRel, ...], tuple[BInferred, ...], list[BExpr], dict[str, BNode]
+        tuple[BNode, ...],
+        tuple[BRel, ...],
+        tuple[BInferred, ...],
+        tuple[BExpr, ...],
+        dict[str, BNode],
     ]:
         """Flatten, resolve and build the pattern; returns the bound parts and named nodes."""
         if clause is None:
-            return (), (), (), [], {}
-        if clause.where is not None:
-            raise UnsupportedCypherError(
-                "WHERE is not supported yet", query=self._text, span=clause.where.span
-            )
+            return (), (), (), (), {}
         elements = sum(len(path.elements) for path in clause.paths)
         limit = self._schema.limits.max_pattern_size
         if elements > limit:
@@ -507,7 +583,11 @@ class _Binder:
     def _build(
         self, clause: Match, limit: int
     ) -> tuple[
-        tuple[BNode, ...], tuple[BRel, ...], tuple[BInferred, ...], list[BExpr], dict[str, BNode]
+        tuple[BNode, ...],
+        tuple[BRel, ...],
+        tuple[BInferred, ...],
+        tuple[BExpr, ...],
+        dict[str, BNode],
     ]:
         self._inline = all(
             not isinstance(resolution, _PathResolution) or len(resolution.alternatives) == 1
@@ -516,7 +596,7 @@ class _Binder:
         nodes: list[BNode] = []
         rels: list[BRel] = []
         inferred: list[BInferred] = []
-        predicates: list[BExpr] = []
+        properties: list[BExpr] = []
         variables: dict[str, BNode] = {}
         built: dict[int, BNode] = {}
         reserved: dict[tuple[int, int], int] = {}
@@ -534,10 +614,12 @@ class _Binder:
                             next_node = max(next_node, node_id + 1)
                             built[slot] = node
                             nodes.append(node)
-                        predicates.extend(self._node_properties(node, element))
+                        properties.extend(self._node_properties(node, element))
                         if element.var is not None:
+                            self._declare(element.var, element.var.text in self._rel_vars)
                             variables[element.var.text] = node
                     case RelPat():
+                        slot_index = self._rel_slot_by_key[(path_index, index)]
                         next_node, next_rel = self._relationship(
                             path_index,
                             index,
@@ -546,10 +628,15 @@ class _Binder:
                             nodes,
                             rels,
                             inferred,
-                            predicates,
+                            properties,
                             next_node,
                             next_rel,
                         )
+                        if element.var is not None:
+                            self._declare(element.var, element.var.text in variables)
+                            resolution = self._resolutions[slot_index]
+                            created = rels[-1] if isinstance(resolution, _EdgeResolution) else None
+                            self._rel_vars[element.var.text] = (created, element)
         if len(nodes) + len(rels) > limit:
             raise LimitExceededError(
                 f"pattern has {len(nodes) + len(rels)} elements; max_pattern_size is {limit}",
@@ -566,7 +653,18 @@ class _Binder:
                         span=clause.span,
                     )
         nodes.sort(key=lambda node: node.id)
-        return tuple(nodes), tuple(rels), tuple(inferred), predicates, variables
+        self._variables = variables
+        return tuple(nodes), tuple(rels), tuple(inferred), tuple(properties), variables
+
+    def _declare(self, name: Name, clash: bool) -> None:
+        """A node may be named twice in one pattern; a node and a relationship may not share."""
+        if clash:
+            raise CypherSemanticError(
+                f"variable {name.text} is already declared",
+                query=self._text,
+                span=name.span,
+                hint="give each node and relationship its own name",
+            )
 
     # Long parameter list: one relationship step threads the whole build state.
     def _relationship(
@@ -578,7 +676,7 @@ class _Binder:
         nodes: list[BNode],
         rels: list[BRel],
         inferred: list[BInferred],
-        predicates: list[BExpr],
+        properties: list[BExpr],
         next_node: int,
         next_rel: int,
     ) -> tuple[int, int]:
@@ -599,7 +697,7 @@ class _Binder:
                 rel = BRel(next_rel, edge, previous.id, right_id, orientations, carrier(edge))
                 next_rel += 1
                 rels.append(rel)
-                predicates.extend(self._rel_properties(rel, pattern))
+                properties.extend(self._rel_properties(rel, pattern))
             case _PathResolution(alternatives=alternatives):
                 if pattern.props:
                     raise UnsupportedCypherError(
@@ -679,7 +777,7 @@ class _Binder:
                     span=entry.key.span,
                     hint=self._property_hint(node.node_type, key),
                 )
-            predicates.append(self._equality(BNodeRef(node.id), column, entry.value))
+            predicates.append(self._mapped_value(BNodeRef(node.id), column, entry.value))
         return predicates
 
     def _rel_properties(self, rel: BRel, pattern: RelPat) -> list[BExpr]:
@@ -703,7 +801,7 @@ class _Binder:
                     span=entry.key.span,
                     hint=self._rel_property_hint(rel.edge_type, key),
                 )
-            predicates.append(self._equality(owner, column, entry.value))
+            predicates.append(self._mapped_value(owner, column, entry.value))
         return predicates
 
     def _rel_owner(self, rel: BRel, pattern: RelPat) -> BOwner:
@@ -720,6 +818,298 @@ class _Binder:
         if rel.carrier is Carrier.SOURCE:
             return BNodeRef(rel.left if orientation is Orientation.FORWARD else rel.right)
         return BNodeRef(rel.right if orientation is Orientation.FORWARD else rel.left)
+
+    # ---------------------------------------------------------------- WHERE
+
+    def _condition(self, expr: Expr) -> BExpr:
+        """Bind one boolean expression; every node is either a predicate or a comparison."""
+        match expr:
+            case And(items=items):
+                return BAnd(tuple(self._condition(item) for item in items))
+            case Or(items=items):
+                return BOr(tuple(self._condition(item) for item in items))
+            case Xor(items=items):
+                # A flat chain stays one n-ary node; only parentheses nest another level.
+                return BXor(tuple(self._condition(item) for item in items))
+            case Not(operand=operand):
+                return BNot(self._condition(operand))
+            case Cmp(op=op, left=left, right=right, op_span=op_span, span=span):
+                return self._comparison(op, left, right, op_span, span)
+            case IsNull(operand=operand, negated=negated):
+                return self._is_null(operand, negated)
+            case HasLabel(operand=operand, label=label):
+                return self._has_label(operand, label)
+            case Prop(owner=owner, key=key, key_span=key_span, span=span):
+                return self._condition_property(owner, key, key_span, span)
+            case Lit(value=value) if value is True:
+                return BConst(ConstValue.TRUE)
+            case Lit(value=value) if value is False:
+                return BConst(ConstValue.FALSE)
+            case Lit(value=None):
+                return BConst(ConstValue.NULL)
+            case Param(name=name, span=span):
+                return self._boolean_param(name, span)
+            case _:
+                raise CypherSemanticError(
+                    "expected a condition",
+                    query=self._text,
+                    span=expr.span,
+                    hint=_NOT_A_CONDITION,
+                )
+
+    def _boolean_param(self, name: str, span: Span) -> BExpr:
+        source = self._param_value(name, span)
+        if source.value is None:
+            return BConst(ConstValue.NULL)
+        if not isinstance(source.value, bool):
+            raise ParameterError(
+                f"parameter ${name} is not a valid bool", query=self._text, span=span
+            )
+        return self._value(source.value, PgType.BOOLEAN)
+
+    def _condition_property(self, owner: str, key: str, key_span: Span, span: Span) -> BExpr:
+        """A boolean property is a condition by itself; anything else is not one."""
+        column = self._property(owner, key, key_span, span)
+        if column.pg_type is not PgType.BOOLEAN:
+            raise CypherSemanticError(
+                "expected a condition",
+                query=self._text,
+                span=key_span,
+                hint="compare it, e.g. n.prop = $value",
+            )
+        return column
+
+    def _is_null(self, operand: Expr, negated: bool) -> BExpr:
+        match operand:
+            case Prop(owner=owner, key=key, key_span=key_span, span=span):
+                return BIsNull(self._property(owner, key, key_span, span), negated)
+            case Param(name=name, span=span):
+                null = self._param_value(name, span).value is None
+            case Lit(value=value):
+                null = value is None
+            case Var(name=name, span=span):
+                # A bound node or relationship is never missing.
+                if name not in self._rel_vars:
+                    self._variable(name, span)
+                null = False
+            case HasLabel(operand=operand, label=label):
+                self._has_label(operand, label)
+                null = False
+            case _:
+                return BIsNull(self._condition(operand), negated)
+        answer = not null if negated else null
+        return BConst(ConstValue.TRUE if answer else ConstValue.FALSE)
+
+    def _has_label(self, operand: Var, label: Name) -> BExpr:
+        """Labels are static: the inferred node type decides the predicate at bind time."""
+        if operand.name in self._rel_vars:
+            raise CypherSemanticError(
+                f"a relationship cannot have a label: {operand.name}",
+                query=self._text,
+                span=operand.span,
+                hint="labels apply to nodes",
+            )
+        node = self._variable(operand.name, operand.span)
+        node_type = self._find_node_type(label)
+        return BConst(
+            ConstValue.TRUE if node.node_type.label == node_type.label else ConstValue.FALSE
+        )
+
+    def _operand(self, expr: Expr) -> _Operand:
+        match expr:
+            case Prop(owner=owner, key=key, key_span=key_span, span=span):
+                return self._property(owner, key, key_span, span)
+            case Lit(value=value, span=span):
+                return _ValueSource(value, None, span)
+            case Param(name=name, span=span):
+                return self._param_value(name, span)
+            case Cmp() | And() | Or() | Xor() | Not() | IsNull() | HasLabel() as condition:
+                return _Conditional(self._condition(condition))
+            case _:
+                raise CypherSemanticError(
+                    "expected a value",
+                    query=self._text,
+                    span=expr.span,
+                    hint="compare a property, a literal or a $parameter",
+                )
+
+    def _comparison(
+        self, op: Comparison, left: Expr, right: Expr, op_span: Span, span: Span
+    ) -> BExpr:
+        operator = _OPS[op]
+        left_operand = self._operand(left)
+        right_operand = self._operand(right)
+        match (left_operand, right_operand):
+            case (BCol() as left_column, BCol() as right_column):
+                return self._column_comparison(operator, left_column, right_column)
+            case (BCol() as column, _ValueSource() as value):
+                return self._value_comparison(operator, column, value)
+            case (_ValueSource() as value, BCol() as column):
+                return self._value_comparison(_flip(operator), column, value)
+            case (_ValueSource() as left_value, _ValueSource() as right_value):
+                return BConst(_fold_values(operator, left_value, right_value, self._text, op_span))
+            case _:
+                return self._conditional_comparison(operator, left_operand, right_operand, span)
+
+    def _conditional_comparison(self, op: Op, left: _Operand, right: _Operand, span: Span) -> BExpr:
+        """Comparing boolean expressions: only equality is Cypher's, ordering is null."""
+        if op not in (Op.EQ, Op.NE):
+            return BConst(ConstValue.NULL)
+        sides: list[BExpr] = []
+        for side in (left, right):
+            match side:
+                case _Conditional(expr=expr):
+                    sides.append(expr)
+                case _ValueSource(value=None):
+                    return BConst(ConstValue.NULL)
+                case _ValueSource(value=value, param=param) if isinstance(value, bool):
+                    sides.append(
+                        BConst(ConstValue.TRUE if value else ConstValue.FALSE)
+                        if param is None
+                        else self._value(value, PgType.BOOLEAN)
+                    )
+                case _:
+                    raise UnsupportedCypherError(
+                        "comparing this expression is not supported yet",
+                        query=self._text,
+                        span=span,
+                    )
+        return BCmp(op, sides[0], sides[1])
+
+    def _column_comparison(self, op: Op, left: BCol, right: BCol) -> BExpr:
+        left_type = property_type(left.pg_type)
+        right_type = property_type(right.pg_type)
+        if left_type is not right_type and not (
+            left_type in _NUMERIC_TYPES and right_type in _NUMERIC_TYPES
+        ):
+            return _mismatch(op, (left, right))
+        if left_type in _UNORDERED and op not in (Op.EQ, Op.NE):
+            # Cypher has no ordering for booleans: it is null, never PostgreSQL's false < true.
+            return BConst(ConstValue.NULL)
+        comparison = BCmp(op, left, right)
+        if left.pg_type not in _NAN_TYPES and right.pg_type not in _NAN_TYPES:
+            return comparison
+        if op is Op.NE:
+            extras = tuple(
+                BAnd((BCmp(Op.EQ, column, BNaN(_nan_cast(column, other))), BIsNull(other, True)))
+                for column, other in ((left, right), (right, left))
+            )
+            return BOr((comparison, *extras))
+        guards = tuple(
+            BOr((BCmp(Op.NE, column, BNaN(_nan_cast(column, other))), BIsNull(other)))
+            for column, other in ((left, right), (right, left))
+        )
+        return BAnd((comparison, *guards))
+
+    def _value_comparison(self, op: Op, column: BCol, value: _ValueSource) -> BExpr:
+        if value.value is None:
+            return BConst(ConstValue.NULL)
+        declared = property_type(column.pg_type)
+        if not _fits(value.value, declared):
+            if value.param is not None:
+                raise ParameterError(
+                    f"parameter ${value.param} is not a valid {_property_type_label(declared)}",
+                    query=self._text,
+                    span=value.span,
+                )
+            return self._literal_mismatch(op, column, value)
+        if _is_nan(value.value):
+            # A NaN value keeps its null-ness: ordering is false on a value row, null on NULL.
+            return _mismatch(Op.NE if op is Op.NE else Op.EQ, (column,))
+        if declared in _UNORDERED and op not in (Op.EQ, Op.NE):
+            # Booleans are not ordered in Cypher, so `active > true` is null, not PostgreSQL's
+            # `TRUE > FALSE`.
+            return BConst(ConstValue.NULL)
+        if isinstance(value.value, bool) and value.param is None:
+            return BCmp(op, column, BConst(ConstValue.TRUE if value.value else ConstValue.FALSE))
+        comparison = BCmp(op, column, self._value(value.value, column.pg_type))
+        if op in (Op.GT, Op.GE) and column.pg_type in _NAN_TYPES:
+            return BAnd((comparison, BCmp(Op.NE, column, BNaN(column.pg_type))))
+        return comparison
+
+    def _literal_mismatch(self, op: Op, column: BCol, value: _ValueSource) -> BExpr:
+        """A literal Cypher decides alone folds; an unstorable string never arrives as SQL."""
+        if (
+            property_type(column.pg_type) is str
+            and isinstance(value.value, str)
+            and not _str_fits(value.value)
+            and op not in (Op.EQ, Op.NE)
+        ):
+            raise UnsupportedCypherError(
+                "a string PostgreSQL cannot store cannot be ordered",
+                query=self._text,
+                span=value.span,
+                hint="compare it with = or <> instead",
+            )
+        return _mismatch(op, (column,))
+
+    def _property(self, owner: str, key: str, key_span: Span, span: Span) -> BCol:
+        node = self._variables.get(owner)
+        if node is not None:
+            column = node.node_type.properties.get(key)
+            if column is None:
+                raise CypherSemanticError(
+                    f"unknown property {key} on :{node.node_type.label}",
+                    query=self._text,
+                    span=key_span,
+                    hint=self._property_hint(node.node_type, key),
+                )
+            return BCol(BNodeRef(node.id), column.name, pg_type(column.type))
+        relation = self._rel_vars.get(owner)
+        if relation is None:
+            raise self._unknown_variable(owner, (span[0], min(span[1], span[0] + len(owner))))
+        rel, pattern = relation
+        if rel is None:
+            raise UnsupportedCypherError(
+                "a property of an inferred relationship is not supported yet",
+                query=self._text,
+                span=key_span,
+            )
+        column = rel.edge_type.properties.get(key)
+        if column is None:
+            raise CypherSemanticError(
+                f"unknown property {key} on :{rel.edge_type.type}",
+                query=self._text,
+                span=key_span,
+                hint=self._rel_property_hint(rel.edge_type, key),
+            )
+        return BCol(self._rel_owner(rel, pattern), column.name, pg_type(column.type))
+
+    def _variable(self, name: str, span: Span) -> BNode:
+        node = self._variables.get(name)
+        if node is None:
+            raise self._unknown_variable(name, span)
+        return node
+
+    def _unknown_variable(self, name: str, span: Span) -> CypherSemanticError:
+        return CypherSemanticError(
+            f"unknown variable {name}", query=self._text, span=span, hint=_DECLARE_IN_MATCH
+        )
+
+    def _param_value(self, name: str, span: Span) -> _ValueSource:
+        if name not in self._params:
+            raise ParameterError(
+                f"missing parameter ${name}",
+                query=self._text,
+                span=span,
+                hint=f'pass it in params: to_sql(cypher, {{"{name}": ...}})',
+            )
+        return _ValueSource(self._params[name], name, span)
+
+    def _mapped_value(self, owner: BOwner, column: Column, expr: Expr) -> BExpr:
+        """A property map's `key: value`: equality with a literal or a `$parameter`."""
+        column_ref = BCol(owner, column.name, pg_type(column.type))
+        match expr:
+            case Lit(value=value, span=span):
+                return self._value_comparison(Op.EQ, column_ref, _ValueSource(value, None, span))
+            case Param(name=name, span=span):
+                return self._value_comparison(Op.EQ, column_ref, self._param_value(name, span))
+            case _:
+                raise UnsupportedCypherError(
+                    "a property map value must be a literal or a $parameter",
+                    query=self._text,
+                    span=expr.span,
+                )
 
     def _find_node_type(self, name: Name) -> NodeType:
         for node in self._schema.nodes:
@@ -743,55 +1133,138 @@ class _Binder:
             return f"`{key}` identifies one :{edge_type.type} relationship; add it to properties"
         return did_you_mean(key, edge_type.properties.keys())
 
-    def _equality(self, owner: BOwner, column: Column, expr: Expr) -> BExpr:
-        expected = pg_type(column.type)
-        column_ref = BCol(owner, column.name, expected)
-        match expr:
-            case Lit(value=value):
-                if _fits(value, column.type) and not _is_nan(value):
-                    return BCmp(column_ref, self._value(value, expected))
-                return _null_fold(column_ref)
-            case Param(name=name, span=span):
-                if name not in self._params:
-                    raise ParameterError(
-                        f"missing parameter ${name}",
-                        query=self._text,
-                        span=span,
-                        hint=f'pass it in params: to_sql(cypher, {{"{name}": ...}})',
-                    )
-                argument = self._params[name]
-                if not _fits(argument, column.type):
-                    raise ParameterError(
-                        f"parameter ${name} is not a valid {_property_type_label(column.type)}",
-                        query=self._text,
-                        span=span,
-                    )
-                if _is_nan(argument):
-                    return _null_fold(column_ref)
-                return BCmp(column_ref, self._value(argument, expected))
-            case _:
-                raise UnsupportedCypherError(
-                    "a property map value must be a literal or a $parameter",
-                    query=self._text,
-                    span=expr.span,
-                )
-
-    def _value(self, value: object, property_type: PgType) -> BValue:
+    def _value(self, value: object, pg: PgType) -> BValue:
         self._values.append(value)
-        return BValue(len(self._values) - 1, property_type)
+        return BValue(len(self._values) - 1, pg)
 
 
-def _conjunction(predicates: list[BExpr]) -> BExpr:
-    if not predicates:
-        return BConst(ConstValue.TRUE)
-    if len(predicates) == 1:
-        return predicates[0]
-    return BAnd(tuple(predicates))
+def _flip(op: Op) -> Op:
+    match op:
+        case Op.LT:
+            return Op.GT
+        case Op.LE:
+            return Op.GE
+        case Op.GT:
+            return Op.LT
+        case Op.GE:
+            return Op.LE
+        case _:
+            return op
 
 
-def _null_fold(column: BCol) -> BExpr:
-    """False on a non-null row, null on a null one, matching Cypher's comparison to null."""
-    return BNullFold(column)
+def _mismatch(op: Op, columns: tuple[BCol, ...]) -> BExpr:
+    """A comparison Cypher decides alone, keeping its null-ness: false/true on a value row."""
+    guard: BExpr = (
+        BIsNull(columns[0])
+        if len(columns) == 1
+        else BOr(tuple(BIsNull(column) for column in columns))
+    )
+    match op:
+        case Op.EQ:
+            return BFold(guard)
+        case Op.NE:
+            return BFold(guard, negated=True)
+        case _:
+            return BConst(ConstValue.NULL)
+
+
+def _nan_cast(column: BCol, other: BCol) -> PgType:
+    """The NaN literal's type: the column's own if PostgreSQL has NaN for it, else its peer's."""
+    return column.pg_type if column.pg_type in _NAN_TYPES else other.pg_type
+
+
+def _fold_values(
+    op: Op, left: _ValueSource, right: _ValueSource, text: str, span: Span
+) -> ConstValue:
+    """Compare two values Cypher decides alone (two literals, or two `$parameters`)."""
+    if left.value is None or right.value is None:
+        return ConstValue.NULL
+    for side in (left, right):
+        if side.param is not None and _category(side.value) is None:
+            raise ParameterError(
+                f"parameter ${side.param} has unsupported type {type(side.value).__name__}",
+                query=text,
+                span=side.span,
+            )
+    if _is_nan(left.value) or _is_nan(right.value):
+        return ConstValue.TRUE if op is Op.NE else ConstValue.FALSE
+    left_category = _category(left.value)
+    if left_category is None or left_category != _category(right.value):
+        match op:
+            case Op.EQ:
+                return ConstValue.FALSE
+            case Op.NE:
+                return ConstValue.TRUE
+            case _:
+                return ConstValue.NULL
+    if isinstance(left.value, bool) and op not in (Op.EQ, Op.NE):
+        # Booleans are not ordered in Cypher, whatever PostgreSQL says about false < true.
+        return ConstValue.NULL
+    if left_category == "str" and op not in (Op.EQ, Op.NE):
+        unstorable = next(
+            (
+                side
+                for side in (left, right)
+                if isinstance(side.value, str) and not _str_fits(side.value)
+            ),
+            None,
+        )
+        if unstorable is not None:
+            raise UnsupportedCypherError(
+                "a string PostgreSQL cannot store cannot be ordered",
+                query=text,
+                span=unstorable.span,
+                hint="compare it with = or <> instead",
+            )
+    try:
+        answer = _compare(op, left.value, right.value)
+    except TypeError:
+        # Two values of one kind can still be incomparable in Python (naive vs aware datetimes).
+        raise CypherSemanticError(
+            "values cannot be compared",
+            query=text,
+            span=span,
+            hint=_incomparable_hint(left, right),
+        ) from None
+    return ConstValue.TRUE if answer else ConstValue.FALSE
+
+
+def _incomparable_hint(left: _ValueSource, right: _ValueSource) -> str | None:
+    """Name the parameters only; their values never enter a message."""
+    names = [f"${side.param}" for side in (left, right) if side.param is not None]
+    if not names:
+        return None
+    return f"{' and '.join(names)} must hold values of the same kind"
+
+
+def _compare(op: Op, left: Any, right: Any) -> bool:  # Any: both sides share one _category
+    if op is Op.EQ:
+        return bool(left == right)
+    if op is Op.NE:
+        return bool(left != right)
+    if op is Op.LT:
+        return bool(left < right)
+    if op is Op.LE:
+        return bool(left <= right)
+    if op is Op.GT:
+        return bool(left > right)
+    return bool(left >= right)
+
+
+def _category(value: object) -> str | None:
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, (int, float, Decimal)):
+        return "number"
+    if isinstance(value, str):
+        return "str"
+    if isinstance(value, datetime):
+        return "datetime"
+    if isinstance(value, date):
+        return "date"
+    if isinstance(value, UUID):
+        return "uuid"
+    return None
 
 
 def _labels(candidates: tuple[NodeType, ...], pattern: NodePat) -> str:
@@ -870,13 +1343,14 @@ def _canonical(
     forward = tuple((indexes[id(edge)], str(orientation)) for edge, orientation in steps)
     if direction is Direction.BOTH:
         backwards = tuple(
-            (indexes[id(edge)], _flip(orientation).value) for edge, orientation in reversed(steps)
+            (indexes[id(edge)], _flip_orientation(orientation).value)
+            for edge, orientation in reversed(steps)
         )
         return min(forward, backwards)
     return forward
 
 
-def _flip(orientation: Orientation) -> Orientation:
+def _flip_orientation(orientation: Orientation) -> Orientation:
     return Orientation.BACKWARD if orientation is Orientation.FORWARD else Orientation.FORWARD
 
 

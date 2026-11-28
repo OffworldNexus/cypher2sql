@@ -11,6 +11,11 @@ two nodes. A named type must resolve to exactly one declared edge between the en
 direction when undirected), else binding fails. An untyped relationship whose endpoints no single
 edge joins becomes one or more *inferred* paths, kept as `BInferred`: each alternative is a chain
 of intermediate nodes and edges that a plan can compile into an `EXISTS` of its own.
+
+The predicate tree mirrors the query's boolean structure: `BAnd`/`BOr`/`BXor` are n-ary, `BNot`
+and `BIsNull` wrap one operand, and comparisons carry their operator. A comparison Cypher decides
+alone stays a `BFold` over its `IS NULL` guard, so it keeps Cypher's three-valued answer; `BNaN`
+is the `'NaN'::<type>` literal a NaN guard compares a column with.
 """
 
 from __future__ import annotations
@@ -48,19 +53,36 @@ _PG_TYPES: dict[PropertyType, PgType] = {
     UUID: PgType.UUID,
 }
 
+_PROPERTY_TYPES: dict[PgType, PropertyType] = {pg: name for name, pg in _PG_TYPES.items()}
+
 
 def pg_type(property_type: PropertyType) -> PgType:
     """The cast a value of a property declared with this type travels as."""
     return _PG_TYPES[property_type]
 
 
+def property_type(pg: PgType) -> PropertyType:
+    """The declared Python type a column's PostgreSQL type stands for."""
+    return _PROPERTY_TYPES[pg]
+
+
+class Op(StrEnum):
+    """The comparison operators, mirroring the query's `Comparison`."""
+
+    EQ = "="
+    NE = "<>"
+    LT = "<"
+    LE = "<="
+    GT = ">"
+    GE = ">="
+
+
 class ConstValue(StrEnum):
-    """The constants an expression can fold to; `NAN` is PostgreSQL's `'NaN'` text."""
+    """The constants an expression can fold to, written as SQL keywords."""
 
     TRUE = "TRUE"
     FALSE = "FALSE"
     NULL = "NULL"
-    NAN = "NaN"
 
 
 class Orientation(StrEnum):
@@ -152,15 +174,23 @@ class BValue:
 
 @dataclass(frozen=True, slots=True)
 class BConst:
-    """A folded constant, used by comparisons Cypher decides without PostgreSQL."""
+    """A constant Cypher decides alone: TRUE, FALSE or NULL."""
 
     value: ConstValue
 
 
 @dataclass(frozen=True, slots=True)
-class BCmp:
-    """Equality of a column with a value; a property map is the only producer in this slice."""
+class BNaN:
+    """PostgreSQL's `'NaN'` text, cast to a column's type by a NaN guard."""
 
+    pg_type: PgType
+
+
+@dataclass(frozen=True, slots=True)
+class BCmp:
+    """A comparison of two operands; `COLLATE "C"` is chosen by the planner."""
+
+    op: Op
     left: BExpr
     right: BExpr
 
@@ -173,17 +203,44 @@ class BAnd:
 
 
 @dataclass(frozen=True, slots=True)
-class BIsNull:
-    """`operand IS NULL`."""
+class BOr:
+    """Disjunction, n-ary like `BAnd`."""
+
+    items: tuple[BExpr, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BXor:
+    """Exclusive disjunction, n-ary: a flat chain is one level, emitted as one `<>` chain."""
+
+    items: tuple[BExpr, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BNot:
+    """`NOT operand`; SQL's three-valued negation is Cypher's."""
 
     operand: BExpr
 
 
 @dataclass(frozen=True, slots=True)
-class BNullFold:
-    """A comparison Cypher decides alone: NULL when the operand is NULL, FALSE otherwise."""
+class BIsNull:
+    """`operand IS [NOT] NULL`."""
 
     operand: BExpr
+    negated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class BFold:
+    """A comparison Cypher decides alone, keeping its null-ness.
+
+    `guard` is `N`, the OR of `IS NULL` over the comparison's column operands: the fold is
+    `(N AND NULL)` (false on a value row) or, negated, `(NOT N OR NULL)` (true on a value row).
+    """
+
+    guard: BExpr
+    negated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,8 +251,9 @@ class Bound:
     nodes: tuple[BNode, ...]
     rels: tuple[BRel, ...]
     inferred: tuple[BInferred, ...]
+    properties: tuple[BExpr, ...]
     where: BExpr
     values: tuple[object, ...]
 
 
-type BExpr = BCol | BValue | BConst | BCmp | BAnd | BIsNull | BNullFold
+type BExpr = BCol | BValue | BConst | BNaN | BCmp | BAnd | BOr | BXor | BNot | BIsNull | BFold

@@ -109,7 +109,6 @@ WHERE EXISTS (
 ```
 ## 6. Filter with WHERE
 Any node can be the answer. Here: products French customers bought at least two of. The relationship variable `line` exposes the join table's `quantity`.
-<!-- pending: #14 -->
 ```python
 bulk = shop.to_sql("MATCH (c:Customer)-[:PLACED]->(:Order)-[line:CONTAINS]->(p:Product) "
                    "WHERE c.country = $country AND line.quantity >= 2 RETURN p", {"country": "FR"})
@@ -132,7 +131,6 @@ WHERE EXISTS (
 ```
 ### Missing values
 Missing values behave as in Cypher: Alan has no country, and comparing with a missing value is neither true nor false, so he is not "outside France" unless you ask with `IS NULL`.
-<!-- pending: #14 -->
 ```python
 print(keys(shop.to_sql("MATCH (c:Customer) WHERE c.country <> 'FR' RETURN c")))
 print(keys(shop.to_sql("MATCH (c:Customer) WHERE c.country <> 'FR' OR c.country IS NULL RETURN c")))

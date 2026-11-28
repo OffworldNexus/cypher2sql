@@ -135,10 +135,7 @@ def test_an_unsupported_clause_carries_its_own_span() -> None:
     )
 
 
-def test_where_optional_and_extra_patterns_are_unsupported() -> None:
-    assert str(error_of("MATCH (c:Customer) WHERE c.country = 'FR' RETURN c")).startswith(
-        "WHERE is not supported yet (line 1, column 20)"
-    )
+def test_optional_and_extra_patterns_are_unsupported() -> None:
     assert str(error_of("MATCH (c:Customer) OPTIONAL MATCH (d:Order) RETURN c")).startswith(
         "OPTIONAL MATCH is not supported yet (line 1, column 20)"
     )

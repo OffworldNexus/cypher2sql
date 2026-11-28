@@ -148,20 +148,22 @@ class Var:
 
 @dataclass(frozen=True, slots=True)
 class Prop:
-    """`owner.key`, a property read."""
+    """`owner.key`, a property read; `key_span` points at the property name alone."""
 
     owner: str
     key: str
+    key_span: Span
     span: Span
 
 
 @dataclass(frozen=True, slots=True)
 class Cmp:
-    """A binary comparison."""
+    """A binary comparison; `op_span` points at the operator token alone."""
 
     op: Comparison
     left: Expr
     right: Expr
+    op_span: Span
     span: Span
 
 
