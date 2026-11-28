@@ -77,7 +77,7 @@ print(q.params, q.columns)
 
 ## `SQLQuery`
 ```text
-SQLQuery.to_template() -> Template  # coming in 0.1.0 (Python >= 3.14)
+SQLQuery.to_template() -> Template  # needs Python >= 3.14
 ```
 | Attribute | Type | Meaning |
 |---|---|---|
@@ -88,15 +88,13 @@ SQLQuery.to_template() -> Template  # coming in 0.1.0 (Python >= 3.14)
 `len(q.params) == q.sql.count("%s")`, with no other `%` and a cast on every placeholder; `sql` is our own generated text, never
 caller input — a plain `str`, not `LiteralString`; pyright users cast it where they pass it on (`cast(LiteralString, q.sql)`), that call being the trust boundary. It runs with psycopg 3 `conn.execute`, psycopg 2 `cur.execute`, Django `RawSQL`, SQLAlchemy `exec_driver_sql`; pass `q.params` even when empty.
 
-To embed it, best first once `to_template()` lands in 0.1.0 — only `q.sql`/`to_template()` is spliced, never a value:
+To embed it, best first — only `q.sql`/`to_template()` is spliced, never a value:
 
-1. t-string (Python ≥ 3.14, psycopg ≥ 3.3, coming in 0.1.0): `{q.to_template():q}` nests the fragment and continues `$n`; only a nested Template composes — a `%s` string can never enter a t-string.
+1. t-string (Python ≥ 3.14, psycopg ≥ 3.3 to execute it): `{q.to_template():q}` nests the fragment and continues `$n`; only a nested Template composes — a `%s` string can never enter a t-string.
 2. `psycopg.sql` (or any wrapper): splices `q.sql` unchanged, but the final statement still doubles your own literal `%` as `%%`; params in textual order.
 3. f-string splice (portable, available now): params in textual order, your own `%` as `%%`, best as a parenthesised CTE ([tutorial §7](tutorial.md#7-use-the-keys-in-a-bigger-query)).
 
-From 0.1.0, `to_template()` returns a Template: each `%s` becomes one `Interpolation` carrying `params[i]` in order and `%%` becomes `%`. Python ≥ 3.14 only (else `RuntimeError` naming it); psycopg ≥ 3.3 executes `{q.to_template():q}`; floor 3.12, zero dependencies.
-
-<!-- pending: #19 -->
+`to_template()` returns a Template built only from `sql` and `params`: each `%s` becomes one `Interpolation` carrying `params[i]` in order, so every value stays a server parameter and the same `SQLQuery` always yields the same strings and values. Today's SQL has no literal `%` at all; if the emitter ever writes one as `%%`, it becomes `%` here. It needs Python 3.14 (below it the call raises `RuntimeError` naming 3.14) and psycopg ≥ 3.3 to execute `{q.to_template():q}`; the library itself still runs on 3.12 with zero dependencies.
 ```python requires: py3.14
 q = shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c", {"country": "FR"})
 print(q.to_template().values, q.params)

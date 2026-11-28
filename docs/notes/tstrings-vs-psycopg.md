@@ -2,7 +2,8 @@
 
 Decides whether `Schema.to_sql()` may accept a PEP 750 template and whether `SQLQuery.sql`
 may be composed into a larger statement. Probed on CPython 3.12.16/3.13.18/3.14.10/3.15.2,
-psycopg 3.3.9 (and 3.2.13), PostgreSQL 18.7. `SQLQuery` is designed, not built yet.
+psycopg 3.3.9 (and 3.2.13), PostgreSQL 18.7. `SQLQuery` and `SQLQuery.to_template()` are built
+(#19).
 
 ## 1. PEP 750 — Python 3.14+, stdlib only
 
@@ -85,7 +86,7 @@ order; reject non-empty `conversion`/`format_spec`; never treat one as Cypher te
 
 If owners still want (b) with t-strings, the only working channel is a `to_template()`
 conversion (3.14 + psycopg 3.3): rebuild our `%s` text as `Template(str, Interpolation(v)…)`,
-`%%`→`%`, then nest with `{fragment:q}` and let psycopg renumber. Keep the Template out of `SQLQuery.sql`; the converter is a deferred method on `SQLQuery` (#19).
+`%%`→`%`, then nest with `{fragment:q}` and let psycopg renumber. Keep the Template out of `SQLQuery.sql`; the converter is `SQLQuery.to_template()` (#19).
 
 ## 5. Probes (exact)
 

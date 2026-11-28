@@ -2,17 +2,26 @@
 
 from __future__ import annotations
 
+import importlib
+import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from types import MappingProxyType
-from typing import Protocol, cast, get_args, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, cast, get_args, runtime_checkable
 from uuid import UUID
 
 from ._errors import SchemaError
 from ._lexer import _TemplateLike, lex
 from ._limits import Limits, _copy_limits
+
+if TYPE_CHECKING:
+    if sys.version_info >= (3, 14):
+        from string.templatelib import Template
+    else:
+        # No `string.templatelib` before 3.14; `SQLQuery.to_template()` raises before it is built.
+        Template = Any
 
 type PropertyType = (
     type[str]
@@ -235,6 +244,43 @@ class SQLQuery:
     sql: str
     params: tuple[object, ...]
     columns: tuple[str, ...]
+
+    def to_template(self) -> Template:
+        """This query as a PEP 750 `Template`, to nest into a psycopg ≥ 3.3 t-string query.
+
+        Built from an emitted query: `sql` carries one `%s` per param and no other `%`; `%%`,
+        if ever emitted for a literal `%`, becomes `%`. Each `%s` becomes one `Interpolation`
+        carrying `params[i]`, in textual order, and no value ever becomes text. The result is
+        deterministic — the same `SQLQuery` always yields the same `.strings` and interpolation
+        values. Needs Python 3.14; below it, this raises `RuntimeError`.
+        """
+        if sys.version_info < (3, 14):
+            version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+            raise RuntimeError(
+                "SQLQuery.to_template() requires Python 3.14 (PEP 750 t-strings); this is "
+                f"Python {version}. Use q.sql with q.params instead."
+            )
+        templatelib = importlib.import_module("string.templatelib")
+        parts: list[object] = []
+        buffer: list[str] = []
+        bound = 0
+        index = 0
+        while index < len(self.sql):
+            if self.sql.startswith("%s", index):
+                parts.append("".join(buffer))
+                buffer.clear()
+                parts.append(templatelib.Interpolation(self.params[bound], f"q.params[{bound}]"))
+                bound += 1
+                index += 2
+            elif self.sql.startswith("%%", index):
+                buffer.append("%")
+                index += 2
+            else:
+                buffer.append(self.sql[index])
+                index += 1
+        parts.append("".join(buffer))
+        template: Template = templatelib.Template(*parts)
+        return template
 
 
 @dataclass(frozen=True, slots=True, init=False)

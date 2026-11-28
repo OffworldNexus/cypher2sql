@@ -1,11 +1,12 @@
-"""t-string queries: `Schema.to_sql(str | Template)` end to end on real PostgreSQL.
+"""t-string queries: `to_sql(str | Template)` and `SQLQuery.to_template()` on real PostgreSQL.
 
 `string.templatelib.Template` only exists on Python 3.14, and a `t"..."` literal is a
 `SyntaxError` before it, so nothing here writes one: the front end is driven through a tiny
 structural template (`FakeTemplate`, with exactly the read-only `strings`/`interpolations` shape
-PEP 750 gives), which Python 3.12/3.13 and 3.14 all accept. One 3.14-only test builds the real
+PEP 750 gives), which Python 3.12/3.13 and 3.14 all accept. The 3.14-only tests build the real
 stdlib object through `importlib`, and `tests/test_docs.py` runs the documented `t"..."` blocks on
-3.14.
+3.14. `SQLQuery.to_template()` has one test for every interpreter: on < 3.14 it must raise
+`RuntimeError` naming 3.14, and on 3.14 the rest build and execute a real `Template`.
 
 Every test that emits SQL executes it on real PostgreSQL and asserts the exact primary-key set;
 values that must not match (injection payloads, NULL, the wrong type) are inserted on purpose.
@@ -16,7 +17,7 @@ from __future__ import annotations
 import importlib
 import sys
 from dataclasses import dataclass
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 
 import psycopg
 import pytest
@@ -37,6 +38,15 @@ from cypher2sql import (
 NEEDS_PYTHON_3_14 = pytest.mark.skipif(
     sys.version_info < (3, 14), reason="t-strings need Python 3.14"
 )
+BELOW_PYTHON_3_14 = pytest.mark.skipif(
+    sys.version_info >= (3, 14), reason="to_template() only refuses to run below Python 3.14"
+)
+
+
+def load_templatelib() -> Any:
+    """The 3.14-only stdlib module, imported lazily so 3.12/3.13 can collect this file."""
+    return importlib.import_module("string.templatelib")
+
 
 CUSTOMER = Node(
     "Customer",
@@ -526,7 +536,7 @@ def test_the_length_limit_does_not_count_the_rendered_expression(
 def test_the_stdlib_template_is_accepted_structurally(
     shop: psycopg.Connection[tuple[object, ...]],
 ) -> None:
-    templatelib = importlib.import_module("string.templatelib")
+    templatelib = load_templatelib()
     source = templatelib.Template(
         "MATCH (c:Customer {country: ",
         templatelib.Interpolation("FR", "country"),
@@ -541,7 +551,7 @@ def test_the_stdlib_template_is_accepted_structurally(
 
 @NEEDS_PYTHON_3_14
 def test_the_stdlib_interpolation_conversion_is_rejected() -> None:
-    templatelib = importlib.import_module("string.templatelib")
+    templatelib = load_templatelib()
     source = templatelib.Template(
         "MATCH (c:Customer) WHERE c.country = ",
         templatelib.Interpolation("FR", "country", conversion="r"),
@@ -553,3 +563,114 @@ def test_the_stdlib_interpolation_conversion_is_rejected() -> None:
 
     assert type(caught.value) is CypherSyntaxError
     assert caught.value.reason == "interpolation {country!r} cannot use a conversion"
+
+
+# ---------------------------------------------------------------- SQLQuery.to_template()
+
+
+@NEEDS_PYTHON_3_14
+def test_to_template_interpolates_every_placeholder_with_its_param_in_order() -> None:
+    query = SHOP.to_sql(
+        template(
+            "MATCH (c:Customer {name: ",
+            value("Ada", "name"),
+            "})--(p:Product {sku: ",
+            value("MUG", "sku"),
+            "}) RETURN p",
+        )
+    )
+
+    built = query.to_template()
+
+    # The planner emitted the target's own condition first, so `params` is already textual order.
+    assert query.params == ("MUG", "Ada")
+    assert tuple(item.value for item in built.interpolations) == query.params
+    assert built.values == query.params
+    assert {(item.conversion, item.format_spec) for item in built.interpolations} == {(None, "")}
+    assert "".join(built.strings) == query.sql.replace("%s", "")
+    assert "%s" not in "".join(built.strings)
+
+
+@NEEDS_PYTHON_3_14
+def test_to_template_turns_a_double_percent_into_a_literal_percent(
+    shop: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    # The emitter writes only `%s` today; a future LIKE emission would write `%%`, and psycopg
+    # t-strings have no `%%` rule of their own, so the Template has to carry one `%`.
+    query = SQLQuery("SELECT '100%%' AS p, %s::text AS kept", ("value",), ("p", "kept"))
+
+    built = query.to_template()
+
+    assert "".join(built.strings) == "SELECT '100%' AS p, ::text AS kept"
+    assert tuple(item.value for item in built.interpolations) == ("value",)
+    # psycopg executes the Template directly; left as `%%`, the server would return '100%%'.
+    assert shop.execute(built).fetchall() == [("100%", "value")]
+
+
+@NEEDS_PYTHON_3_14
+def test_a_nested_template_binds_outer_and_inner_values_in_textual_order(
+    shop: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    buyers = SHOP.to_sql("MATCH (c:Customer {name: $name}) RETURN c", {"name": "Ada"})
+    lib = load_templatelib()
+    before, after = "FR", "Grace"
+    outer = lib.Template(
+        "SELECT name FROM customer WHERE country = ",
+        lib.Interpolation(before, "before"),
+        " AND EXISTS (SELECT 1 FROM (",
+        lib.Interpolation(buyers.to_template(), "q", format_spec="q"),
+        ") AS b WHERE b.id = customer.id) AND name <> ",
+        lib.Interpolation(after, "after"),
+    )
+
+    assert buyers.params == ("Ada",)
+    # The statement binds `(before, *buyers.params, after)`. Any other order matches nothing:
+    # no country is 'Ada' and no name is 'FR'.
+    assert shop.execute(outer).fetchall() == [("Ada",)]
+
+
+@NEEDS_PYTHON_3_14
+def test_a_query_without_params_builds_a_template_without_interpolations() -> None:
+    query = SHOP.to_sql("MATCH (c:Customer) RETURN c")
+
+    built = query.to_template()
+
+    assert query.params == ()
+    assert built.interpolations == ()
+    assert built.values == ()
+    assert built.strings == (query.sql,)
+
+
+@NEEDS_PYTHON_3_14
+def test_to_template_is_deterministic_for_one_query() -> None:
+    query = SHOP.to_sql(
+        "MATCH (c:Customer {country: $country}) WHERE c.name <> $name RETURN c",
+        {"country": "FR", "name": "Ada"},
+    )
+
+    first = query.to_template()
+    second = query.to_template()
+
+    # PEP 750's `Interpolation` has no `__eq__`, so `Template.__eq__` compares interpolation
+    # identity; determinism is the strings and every interpolation field.
+    assert first.strings == second.strings
+    fields = [
+        (item.value, item.expression, item.conversion, item.format_spec)
+        for item in first.interpolations
+    ]
+    assert fields == [
+        (item.value, item.expression, item.conversion, item.format_spec)
+        for item in second.interpolations
+    ]
+    assert query.params == ("FR", "Ada")
+
+
+@BELOW_PYTHON_3_14
+def test_to_template_requires_python_3_14() -> None:
+    query = SHOP.to_sql("MATCH (c:Customer) RETURN c")
+
+    with pytest.raises(RuntimeError) as caught:
+        query.to_template()
+
+    assert "Python 3.14" in str(caught.value)
+    assert "q.sql" in str(caught.value)

@@ -300,9 +300,9 @@ so it can never be mistaken for the expected error and promoted early.
 1. **Schema:** protocols + reference classes + one validated `Schema`; uniform edge model; tuple keys; typed
    properties. Rejected: one class per table with class attributes (metaclass tricks).
 2. **Entry point:** `to_sql(cypher: str | Template, params)`, target = the `RETURN` variable; not `target=`.
-   Template acceptance is additive; `SQLQuery.to_template()` is deferred to its own follow-up (#19); `SQLQuery.sql`
-   stays `str`: schema-derived text, not a literal, so the pyright `LiteralString` cast at the `execute` call is the
-   documented trust boundary. Reachability and emission tiers are inferred from the schema, never a query hint.
+   Template acceptance is additive; `SQLQuery.to_template()` (Python ≥ 3.14) rebuilds the emitted text as a
+   `Template` with one `Interpolation` per bound parameter, and `SQLQuery.sql` stays `str`: schema-derived text,
+   not a literal, so the pyright `LiteralString` cast at the `execute` call is the documented trust boundary. Reachability and emission tiers are inferred from the schema, never a query hint.
 3. **Parameters:** positional `%s::type`; not `%(name)s` (breaks `RawSQL`, collides when composed).
 4. **Limits** are declared once on `Schema`, beside what they protect; rejected: per-call overrides (a
    second way).

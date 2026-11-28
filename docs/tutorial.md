@@ -149,10 +149,9 @@ print(fr.params, keys(fr))
 ('FR',) [(1,)]
 ```
 ## 7. Use the keys in a bigger query
-Three ways; only `q.sql`/`to_template()` is ever spliced, never a value. 1. t-string (Python ≥ 3.14, psycopg ≥ 3.3, coming in 0.1.0): a nested Template is the only value-carrying channel, and a `%s` string can never enter a t-string.
+Three ways; only `q.sql`/`to_template()` is ever spliced, never a value. 1. t-string (Python ≥ 3.14, psycopg ≥ 3.3 to execute it): a nested Template is the only value-carrying channel, and a `%s` string can never enter a t-string.
 2. `psycopg.sql` composition: splices `q.sql` unchanged, but the final statement still doubles your own literal `%` as `%%`; params in textual order.
 3. f-string splice (portable, available now): params in textual order, your own `%` as `%%`, best as a parenthesised CTE.
-<!-- pending: #19 -->
 ```python requires: py3.14
 name = "Grace"
 rows = conn.execute(t"WITH b AS ({buyers.to_template():q}) SELECT name FROM customer JOIN b USING (id) WHERE name <> {name}").fetchall()
