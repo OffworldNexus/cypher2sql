@@ -684,15 +684,15 @@ def test_report_first_line_is_exact_when_everything_ran() -> None:
 
 
 def test_report_says_how_many_items_a_filtered_run_left_out() -> None:
-    report = _report(in_total=12, planned_total=220)
+    report = _report(in_total=4, planned_total=7)
     report.record(Category.IN, True)
 
     lines = report.summary_lines()
 
-    assert lines[0] == "in-scope passing: 1 / 12, out-of-scope: 5 (by category)"
-    assert lines[1] == "planned: 220 (must not pass)"
-    assert lines[2] == "in-scope not run: 11 / 12 (filtered or stopped early)"
-    assert lines[3] == "planned not run: 220 / 220 (filtered or stopped early)"
+    assert lines[0] == "in-scope passing: 1 / 4, out-of-scope: 5 (by category)"
+    assert lines[1] == "planned: 7 (must not pass)"
+    assert lines[2] == "in-scope not run: 3 / 4 (filtered or stopped early)"
+    assert lines[3] == "planned not run: 7 / 7 (filtered or stopped early)"
 
 
 # ---------------------------------------------------------------- error expectation units

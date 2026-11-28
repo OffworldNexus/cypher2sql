@@ -212,7 +212,7 @@ a developer would declare and compares node identities.
 in_scope_floor = 12   # must equal the number of "in" entries; lowering it needs review
 ["clauses/match/Match1.feature"]
 "[1] Match non-existent nodes returns empty" = "in"
-"[2] Matching all nodes" = "schemaless-only"
+"[2] Matching all nodes" = "planned"
 ```
 
 | Category | Meaning | Ever in scope? |
@@ -223,7 +223,7 @@ in_scope_floor = 12   # must equal the number of "in" entries; lowering it needs
 | `projection` | returns anything but one node variable (properties, relationships, paths, several columns) | no |
 | `aggregation` | depends on aggregates (`count`, `collect`, …) | not in 0.1.0 |
 | `ordering-paging` | depends on `ORDER BY`, `SKIP`, `LIMIT` | no (keys are a set) |
-| `unsupported-clause` | `UNWIND`, `UNION`, `CALL`, `FOREACH`, procedures and a named path (`MATCH p = …`) are not in 0.1.0. A second `MATCH`, `WITH` and a variable-length relationship are promised: a row-returning query using one is `planned`, while an *error-expecting* one is here because its construct is not compiled and the expected error is never reached. A query that returns something other than one node variable is `projection` even when it also has one of those, e.g. `MATCH (a)-[r*1..1]->(b) RETURN r` (13 rows) | no while the construct is uncompiled |
+| `unsupported-clause` | `UNWIND`, `UNION`, `CALL`, `FOREACH`, procedures and a named path (`MATCH p = …`) are not in 0.1.0. A second `MATCH`, `WITH` and a variable-length relationship are promised: a row-returning query using one is `planned`, while an *error-expecting* one is here only when its construct is the first thing that stops compilation; a query that also needs an out-of-scope feature (an aggregate, ordering, a write, an unsupported setup) lands in that category. A query that returns something other than one node variable is `projection` even when it also has one of those, e.g. `MATCH (a)-[r*1..1]->(b) RETURN r` | no while the construct is uncompiled |
 | `unsupported-expression` | functions/operators outside our expression language that 0.1.0 does not promise (temporal, maps, `CASE`, comprehensions, type conversion), and an *error-expecting* scenario on a promised string/list predicate, `EXISTS` or a pattern predicate, whose construct is not compiled so the expected error is never reached. A row-returning query using one of those promised features is `planned` | no while the construct is uncompiled |
 | `schemaless-only` | the graph or query has no static-schema equivalent (multi-label nodes, mixed property types, ambiguous or untyped unlabeled matches, runtime `labels()`/`type()`) | no |
 | `runtime-error` | expects an error raised at run time | no |
