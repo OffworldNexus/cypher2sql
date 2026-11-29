@@ -17,7 +17,6 @@ query.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import cast
 
 import psycopg
@@ -32,9 +31,7 @@ from cypher2sql import (
     SQLQuery,
     UnsupportedCypherError,
 )
-
-REPO = Path(__file__).resolve().parent.parent
-SNAPSHOTS = REPO / "tests" / "snapshots"
+from tests.helpers import snapshot
 
 ITEM = Node(
     "Item",
@@ -81,10 +78,6 @@ def keys(
 
 def ids(connection: psycopg.Connection[tuple[object, ...]], query: SQLQuery) -> list[int]:
     return [cast(int, key[0]) for key in keys(connection, query)]
-
-
-def snapshot(name: str) -> str:
-    return (SNAPSHOTS / name).read_text(encoding="utf-8").rstrip("\n")
 
 
 # ---------------------------------------------------------------- IN

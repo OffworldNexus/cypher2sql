@@ -34,6 +34,7 @@ from cypher2sql import (
     Schema,
     SQLQuery,
 )
+from tests import ddl
 
 NEEDS_PYTHON_3_14 = pytest.mark.skipif(
     sys.version_info < (3, 14), reason="t-strings need Python 3.14"
@@ -82,21 +83,7 @@ SHOP = Schema(
     ],
 )
 
-DDL = """
-CREATE TABLE customer (id int PRIMARY KEY, name text NOT NULL, country text, active boolean);
-CREATE TABLE product (sku text PRIMARY KEY);
-CREATE TABLE "order" (id int PRIMARY KEY, customer_id int REFERENCES customer);
-CREATE TABLE order_line (
-    order_id int REFERENCES "order",
-    product_sku text REFERENCES product,
-    PRIMARY KEY (order_id, product_sku)
-);
-CREATE TABLE wishlist (id int PRIMARY KEY, customer_id int REFERENCES customer);
-CREATE TABLE wishlist_line (
-    wishlist_id int REFERENCES wishlist,
-    product_sku text REFERENCES product,
-    PRIMARY KEY (wishlist_id, product_sku)
-);
+SHOP_ROWS = """
 INSERT INTO customer VALUES (1, 'Ada', 'FR', TRUE), (2, 'Grace', 'US', FALSE),
                             (3, 'Alan', NULL, TRUE), (4, 'Zoe', 'FR', NULL);
 INSERT INTO product VALUES ('MUG'), ('LAMP'), ('BOOK'), ('PEN');
@@ -168,7 +155,36 @@ def template(*parts: str | FakeInterpolation) -> FakeTemplate:
 @pytest.fixture
 def shop(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
     """The shop database: two countries, a NULL country, a NULL boolean and an orphan order."""
-    db.execute(DDL)
+    ddl.create_shop_tables(
+        db,
+        include=("customer", "product", "order", "order_line"),
+        customer={
+            "id": "int",
+            "name": "text NOT NULL",
+            "country": "text",
+            "active": "boolean",
+        },
+        product={"sku": "text"},
+        order_line={"order_id": "int", "product_sku": "text"},
+    )
+    ddl.create_table(
+        db,
+        "wishlist",
+        {"id": "int", "customer_id": "int"},
+        primary_key="id",
+        constraints=[ddl.foreign_key("customer_id", "customer", "id")],
+    )
+    ddl.create_table(
+        db,
+        "wishlist_line",
+        {"wishlist_id": "int", "product_sku": "text"},
+        primary_key=("wishlist_id", "product_sku"),
+        constraints=[
+            ddl.foreign_key("wishlist_id", "wishlist", "id"),
+            ddl.foreign_key("product_sku", "product", "sku"),
+        ],
+    )
+    db.execute(SHOP_ROWS)
     return db
 
 

@@ -29,6 +29,7 @@ pattern and the scopes before it.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -79,8 +80,8 @@ def text_key(owner: NodeType | EdgeType, column: str) -> bool:
     """Whether a key column is declared as a text property, so it compares by code point.
 
     A key column the declaration does not list as a property has no declared type; its own
-    column collation then decides, so no `COLLATE "C"` is pinned for it. `edge_key_text` adds the
-    one thing a declaration does say about undeclared foreign keys: the key they point at.
+    column collation then decides, so no `COLLATE "C"` is pinned for it. `edge_side_text` adds
+    the one thing a declaration does say about undeclared foreign keys: the key they point at.
     """
     return any(
         entry.name == column and pg_type(entry.type) is PgType.TEXT
@@ -88,19 +89,34 @@ def text_key(owner: NodeType | EdgeType, column: str) -> bool:
     )
 
 
+def edge_side_text(edge: EdgeType, column: str, node: NodeType, key: str) -> bool:
+    """Whether one edge row's column compares as text against the node key it points at.
+
+    A column the edge declares as a property decides its own type. An undeclared foreign-key
+    column holds the referenced node's key value, so it is text exactly when that node declares
+    its key column as text: an FK-carried text key is pinned like a declared one, and a collation
+    cannot make two different edge rows look like one.
+    """
+    return text_key(edge, column) or text_key(node, key)
+
+
 def edge_key_text(edge: EdgeType) -> tuple[bool, ...]:
     """Whether each column naming one edge row compares as text, so a trail pins code points.
 
-    A key column the edge declares as a property decides its own type. An undeclared foreign-key
-    column holds the referenced node's key value at the same position, so it is text exactly when
-    that node declares its key column as text: an FK-carried text key is pinned like a declared
-    one, and a collation cannot make two different edge rows look like one.
+    A column that names both ends is decided by the first end that names it, in source-then-target
+    order, and each side's answer comes from `edge_side_text`.
     """
-    carried: dict[str, bool] = {}
+    carried: dict[str, tuple[NodeType, str]] = {}
     for columns, node in ((edge.source_columns, edge.source), (edge.target_columns, edge.target)):
         for column, key in zip(columns, node.key, strict=True):
-            carried.setdefault(column, text_key(node, key))
-    return tuple(text_key(edge, column) or carried.get(column, False) for column in edge.key)
+            carried.setdefault(column, (node, key))
+    texts: list[bool] = []
+    for column in edge.key:
+        side = carried.get(column)
+        texts.append(
+            text_key(edge, column) if side is None else edge_side_text(edge, column, *side)
+        )
+    return tuple(texts)
 
 
 class Op(StrEnum):
@@ -262,6 +278,20 @@ class BUntypedRecursive:
 
 
 type BWalk = BRecursive | BUntypedRecursive
+
+
+def edge_identity(edge: EdgeType) -> tuple[str, str, str]:
+    """What makes two occurrences of a relationship stand for the same declared rows."""
+    return (edge.type, edge.source.label, edge.target.label)
+
+
+def walk_identities(walk: BWalk) -> tuple[tuple[str, str, str], ...]:
+    """The declared edges one walk can read, in written order: its trail identities."""
+    match walk:
+        case BRecursive(edge_type=edge):
+            return (edge_identity(edge),)
+        case BUntypedRecursive(base=base, steps=steps):
+            return tuple(dict.fromkeys(edge_identity(hop.edge_type) for hop in (*base, *steps)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -578,3 +608,41 @@ type BExpr = (
     | BNullWhen
     | BExists
 )
+
+
+def expr_children(expr: BExpr) -> tuple[BExpr, ...]:
+    """The sub-expressions of one predicate node, in written order; empty for a leaf.
+
+    An `EXISTS` body's children are its `properties` and its `where`: its nodes, relationships and
+    trails are pattern elements, not expressions, so a walk over expressions never visits them.
+    """
+    match expr:
+        case BCol() | BPresent() | BValue() | BArray() | BConst() | BNaN():
+            return ()
+        case BCmp(left=left, right=right):
+            return (left, right)
+        case BIn(column=column):
+            return (column,)
+        case BString(column=column, operand=operand):
+            return (column, operand)
+        case BRegex(column=column):
+            return (column,)
+        case BAnd(items=items) | BOr(items=items) | BXor(items=items):
+            return items
+        case BNot(operand=operand):
+            return (operand,)
+        case BIsNull(operand=operand):
+            return (operand,)
+        case BFold(guard=guard):
+            return (guard,)
+        case BNullWhen(guard=guard, operand=operand):
+            return (guard, operand)
+        case BExists(properties=properties, where=where):
+            return (*properties, where)
+
+
+def walk_expr(expr: BExpr) -> Iterator[BExpr]:
+    """Every node of one predicate tree, pre-order, in written order: a node before its children."""
+    yield expr
+    for child in expr_children(expr):
+        yield from walk_expr(child)

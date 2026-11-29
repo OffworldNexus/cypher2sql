@@ -15,8 +15,6 @@ SQL snapshot in `tests/snapshots/tutorial_order_limit.sql`.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import psycopg
 import pytest
 
@@ -31,9 +29,8 @@ from cypher2sql import (
     SQLQuery,
     UnsupportedCypherError,
 )
-
-REPO = Path(__file__).resolve().parent.parent
-SNAPSHOTS = REPO / "tests" / "snapshots"
+from tests import ddl
+from tests.helpers import snapshot
 
 CUSTOMER = Node("Customer", table="customer", key="id", properties={"name": str, "country": str})
 PRODUCT = Node(
@@ -68,22 +65,7 @@ SHOP = Schema(
 
 # The tutorial's rows, plus two products that make a code-point order differ from a
 # case-insensitive one and a second review of the MUG so the composite key repeats a prefix.
-SHOP_DDL = """
-CREATE TABLE customer (id int PRIMARY KEY, name text NOT NULL, country text);
-CREATE TABLE product (sku text PRIMARY KEY, price_cents int NOT NULL);
-CREATE TABLE "order" (id int PRIMARY KEY, customer_id int NOT NULL REFERENCES customer);
-CREATE TABLE order_line (
-    order_id int REFERENCES "order",
-    product_sku text REFERENCES product,
-    quantity int NOT NULL,
-    PRIMARY KEY (order_id, product_sku)
-);
-CREATE TABLE review (
-    customer_id int REFERENCES customer,
-    product_sku text REFERENCES product,
-    stars int NOT NULL,
-    PRIMARY KEY (customer_id, product_sku)
-);
+SHOP_ROWS = """
 INSERT INTO customer VALUES (1, 'Ada', 'FR'), (2, 'Grace', 'US'), (3, 'Alan', NULL);
 INSERT INTO product VALUES ('MUG', 900), ('LAMP', 4500), ('BOOK', 1500), ('a', 100), ('B', 200);
 INSERT INTO "order" VALUES (10, 1), (11, 2), (12, 3);
@@ -95,7 +77,8 @@ INSERT INTO review VALUES (1, 'LAMP', 5), (2, 'MUG', 2), (3, 'BOOK', 4), (1, 'MU
 @pytest.fixture
 def shop(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
     """The tutorial's shop, with the rows an order or a page has to distinguish."""
-    db.execute(SHOP_DDL)
+    ddl.create_shop_tables(db, order={"id": "int", "customer_id": "int NOT NULL"})
+    db.execute(SHOP_ROWS)
     return db
 
 
@@ -111,10 +94,6 @@ def keys(
 ) -> list[tuple[object, ...]]:
     """Execute a compiled query and return the sorted primary keys (the result is a set)."""
     return sorted(rows(connection, query))
-
-
-def snapshot(name: str) -> str:
-    return (SNAPSHOTS / name).read_text(encoding="utf-8").rstrip("\n")
 
 
 # ---------------------------------------------------------------- single and composite keys

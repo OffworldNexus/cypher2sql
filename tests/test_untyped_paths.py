@@ -11,8 +11,6 @@ an untyped bound never charges `max_pattern_size`, and the walk's `SELECT` branc
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import psycopg
 import pytest
 
@@ -26,9 +24,8 @@ from cypher2sql import (
     SQLQuery,
     UnsupportedCypherError,
 )
-
-REPO = Path(__file__).resolve().parent.parent
-SNAPSHOTS = REPO / "tests" / "snapshots"
+from tests import ddl
+from tests.helpers import snapshot
 
 STEP = Node("Node", table="node", key="id", properties={"id": int, "name": str})
 STEP_EDGE = Edge("NEXT", STEP, STEP, source_columns="next_id")
@@ -54,10 +51,6 @@ def keys(
 ) -> list[tuple[object, ...]]:
     """Execute a compiled query with its parameters and return the sorted primary keys."""
     return sorted(connection.execute(query.sql, query.params).fetchall())
-
-
-def snapshot(name: str) -> str:
-    return (SNAPSHOTS / name).read_text(encoding="utf-8").rstrip("\n")
 
 
 # ---------------------------------------------------------------- cycles and self-loops
@@ -364,16 +357,15 @@ SHOP = Schema(
 def test_an_untyped_walk_composes_with_a_typed_path(
     db: psycopg.Connection[tuple[object, ...]],
 ) -> None:
+    ddl.create_shop_tables(
+        db,
+        include=("customer", "product", "order", "order_line"),
+        customer={"id": "int"},
+        product={"sku": "text"},
+        order_line={"order_id": "int", "product_sku": "text"},
+    )
     db.execute(
         """
-        CREATE TABLE customer (id int PRIMARY KEY);
-        CREATE TABLE "order" (id int PRIMARY KEY, customer_id int REFERENCES customer);
-        CREATE TABLE product (sku text PRIMARY KEY);
-        CREATE TABLE order_line (
-            order_id int REFERENCES "order",
-            product_sku text REFERENCES product,
-            PRIMARY KEY (order_id, product_sku)
-        );
         INSERT INTO customer VALUES (1);
         INSERT INTO "order" VALUES (10, 1);
         INSERT INTO product VALUES ('MUG');

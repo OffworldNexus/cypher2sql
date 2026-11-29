@@ -33,7 +33,7 @@ import psycopg
 
 from cypher2sql import Edge, Limits, Schema
 from tests import ddl
-from tests._shop import CONTAINS, CUSTOMER, ORDER, PRODUCT, SHOP, create_shop_tables
+from tests._shop import CONTAINS, CUSTOMER, ORDER, PRODUCT, SHOP
 
 #: Row counts of the fixture. They scale together: 5 orders per customer, 2 lines per order.
 SIZES: Final[Mapping[str, int]] = {
@@ -241,7 +241,7 @@ def build_fixture(
     apply_timeouts(conn)
     quoted = ", ".join(ddl.quote(table) for table in _TABLES)
     conn.execute(f"DROP TABLE IF EXISTS {quoted} CASCADE")
-    create_shop_tables(conn)
+    ddl.create_shop_tables(conn)
     ddl.create_table(
         conn,
         SUBSTITUTE.table,

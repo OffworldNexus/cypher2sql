@@ -32,15 +32,15 @@ from cypher2sql import (
 )
 from tests._var_length import (
     COMPOSED,
-    COMPOSED_DDL,
     NODE,
     RECURSIVE,
     STEP,
     STEP_WITH_GHOST,
     keys,
-    snapshot,
+    load_composed,
 )
 from tests._var_length import chain as chain
+from tests.helpers import snapshot
 
 # ---------------------------------------------------------------- the spellings
 
@@ -316,7 +316,7 @@ def test_a_declared_undirected_row_seeds_only_the_row_it_binds(
 def test_an_inferred_path_and_a_typed_expansion_compose(
     db: psycopg.Connection[tuple[object, ...]],
 ) -> None:
-    db.execute(COMPOSED_DDL)
+    load_composed(db)
     query = COMPOSED.to_sql("MATCH (c:Customer)--(p:Product)-[:LINK*1..2]->(q:Product) RETURN c")
 
     # Customer--Product has two shortest declared paths (orders and wishlists), so they stay

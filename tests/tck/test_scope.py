@@ -7,6 +7,7 @@ classified, and re-rendering the manifest is byte-identical to the committed fil
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 
@@ -493,6 +494,18 @@ def test_real_manifest_is_exactly_what_the_generator_produces(
     assert render_manifest(update_manifest(manifest, features)) == SCOPE_PATH.read_text(
         encoding="utf-8"
     )
+
+
+def test_design_document_quotes_the_manifest_floor() -> None:
+    """The fenced `[ratchet]` example in design.md states the manifest's own floor."""
+    design = Path(__file__).resolve().parents[2] / "docs" / "design.md"
+    fences = re.findall(r"```toml\n(.*?)```", design.read_text(encoding="utf-8"), re.DOTALL)
+    ratchet = [block for block in fences if re.search(r"(?m)^\[ratchet\]$", block)]
+
+    assert len(ratchet) == 1
+    match = re.search(r"(?m)^\s*in_scope_floor\s*=\s*(\d+)\s*(?:#.*)?$", ratchet[0])
+    assert match is not None
+    assert int(match.group(1)) == load_manifest(SCOPE_PATH).in_scope_floor
 
 
 def test_auto_classifier_never_promotes_a_scenario(

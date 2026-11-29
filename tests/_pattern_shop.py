@@ -8,8 +8,6 @@ module imports another.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import psycopg
 import pytest
 
@@ -20,9 +18,7 @@ from cypher2sql import (
     Schema,
     SQLQuery,
 )
-
-REPO = Path(__file__).resolve().parent.parent
-SNAPSHOTS = REPO / "tests" / "snapshots"
+from tests import ddl
 
 
 def shop(limits: Limits | None = None) -> Schema:
@@ -77,25 +73,31 @@ def db(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[o
     a referrer. Customer 6 has no edge at all. Order 10 is the only shipped order; order 13 is the
     only order with no products, so it is the row a negated pattern predicate keeps.
     """
-    db.execute(
-        "CREATE TABLE customer (id int PRIMARY KEY, name text NOT NULL, "
-        "country text, referrer_id int REFERENCES customer)"
+    ddl.create_shop_tables(
+        db,
+        customer={
+            "id": "int",
+            "name": "text NOT NULL",
+            "country": "text",
+            "referrer_id": "int REFERENCES customer",
+        },
+        order={"id": "int", "customer_id": "int NOT NULL", "total": "int"},
+        product={"sku": "text"},
+        order_line={"order_id": "int", "product_sku": "text"},
     )
-    db.execute(
-        'CREATE TABLE "order" (id int PRIMARY KEY, customer_id int NOT NULL '
-        "REFERENCES customer, total int)"
+    ddl.create_table(
+        db,
+        "shipment",
+        {"id": "int", "order_id": "int NOT NULL"},
+        primary_key="id",
+        constraints=[ddl.foreign_key("order_id", "order", "id")],
     )
-    db.execute("CREATE TABLE product (sku text PRIMARY KEY)")
-    db.execute(
-        'CREATE TABLE order_line (order_id int REFERENCES "order", '
-        "product_sku text REFERENCES product, PRIMARY KEY (order_id, product_sku))"
-    )
-    db.execute(
-        'CREATE TABLE shipment (id int PRIMARY KEY, order_id int NOT NULL REFERENCES "order")'
-    )
-    db.execute(
-        "CREATE TABLE cancelled_order (id int PRIMARY KEY, "
-        "customer_id int NOT NULL REFERENCES customer)"
+    ddl.create_table(
+        db,
+        "cancelled_order",
+        {"id": "int", "customer_id": "int NOT NULL"},
+        primary_key="id",
+        constraints=[ddl.foreign_key("customer_id", "customer", "id")],
     )
     db.execute(
         "INSERT INTO customer VALUES "
@@ -113,7 +115,3 @@ def db(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[o
 def keys(db: psycopg.Connection[tuple[object, ...]], query: SQLQuery) -> list[tuple[object, ...]]:
     """Run one compiled query and return its keys sorted, the exact set a rewrite must match."""
     return sorted(db.execute(query.sql, query.params).fetchall())
-
-
-def snapshot(name: str) -> str:
-    return (SNAPSHOTS / name).read_text(encoding="utf-8").rstrip("\n")

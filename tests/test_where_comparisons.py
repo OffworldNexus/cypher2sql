@@ -27,7 +27,6 @@ from tests._shop import (
     PAIR,
     RENAMED,
     ids,
-    snapshot,
 )
 
 # Fixtures shared with `test_where`: the redundant aliases keep ruff from
@@ -36,6 +35,7 @@ from tests._shop import big as big
 from tests._shop import measure as measure
 from tests._shop import metric as metric
 from tests._shop import pair as pair
+from tests.helpers import snapshot
 
 # ---------------------------------------------------------------- one numeric domain
 

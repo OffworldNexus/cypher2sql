@@ -8,8 +8,6 @@ query is pinned as a SQL snapshot, and compiling it twice must be byte-identical
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import psycopg
 import pytest
 
@@ -22,9 +20,8 @@ from cypher2sql import (
     UnsupportedCypherError,
 )
 from cypher2sql._unsupported import hint_for
-
-REPO = Path(__file__).resolve().parent.parent
-SNAPSHOTS = REPO / "tests" / "snapshots"
+from tests import ddl
+from tests.helpers import snapshot
 
 CUSTOMER = Node(
     "Customer",
@@ -64,19 +61,18 @@ SHOP = Schema(nodes=[CUSTOMER, ORDER, PRODUCT, CANCELLED], edges=shop_edges())
 @pytest.fixture
 def shop(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
     """The shop graph: customers 3 and 4 have no order; 1 has order 10, 2 has 11 and 12."""
-    db.execute("CREATE TABLE customer (id int PRIMARY KEY, name text NOT NULL, country text)")
-    db.execute(
-        'CREATE TABLE "order" (id int PRIMARY KEY, customer_id int NOT NULL '
-        "REFERENCES customer, total int, reference text)"
+    ddl.create_shop_tables(
+        db,
+        product={"sku": "text"},
+        order={"id": "int", "customer_id": "int NOT NULL", "total": "int", "reference": "text"},
+        order_line={"order_id": "int", "product_sku": "text"},
     )
-    db.execute("CREATE TABLE product (sku text PRIMARY KEY)")
-    db.execute(
-        'CREATE TABLE order_line (order_id int REFERENCES "order", '
-        "product_sku text REFERENCES product, PRIMARY KEY (order_id, product_sku))"
-    )
-    db.execute(
-        "CREATE TABLE cancelled_order (id int PRIMARY KEY, "
-        "customer_id int NOT NULL REFERENCES customer)"
+    ddl.create_table(
+        db,
+        "cancelled_order",
+        {"id": "int", "customer_id": "int NOT NULL"},
+        primary_key="id",
+        constraints=[ddl.foreign_key("customer_id", "customer", "id")],
     )
     db.execute(
         "INSERT INTO customer VALUES (1, 'Ada', 'FR'), (2, 'Grace', 'US'), "
@@ -95,10 +91,6 @@ def shop(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple
 def keys(shop: psycopg.Connection[tuple[object, ...]], query: SQLQuery) -> list[tuple[object, ...]]:
     """Run one compiled query and return its keys sorted, the exact set a rewrite must match."""
     return sorted(shop.execute(query.sql, query.params).fetchall())
-
-
-def snapshot(name: str) -> str:
-    return (SNAPSHOTS / name).read_text(encoding="utf-8").rstrip("\n")
 
 
 # ---------------------------------------------------------------- acceptance: the filter boundary

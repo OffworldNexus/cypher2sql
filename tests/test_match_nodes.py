@@ -7,15 +7,12 @@ predicate that leaks a row (a NULL, another table's row, another country) is a f
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import psycopg
 import pytest
 
 from cypher2sql import Column, Edge, Node, Schema, SQLQuery
-
-REPO = Path(__file__).resolve().parent.parent
-SNAPSHOTS = REPO / "tests" / "snapshots"
+from tests import ddl
+from tests.helpers import snapshot
 
 CUSTOMER = Node("Customer", table="customer", key="id", properties={"name": str, "country": str})
 PRODUCT = Node(
@@ -45,22 +42,7 @@ SHOP = Schema(
     ],
 )
 
-DDL = """
-CREATE TABLE customer (id int PRIMARY KEY, name text NOT NULL, country text);
-CREATE TABLE product (sku text PRIMARY KEY, price_cents int NOT NULL);
-CREATE TABLE "order" (id int PRIMARY KEY, customer_id int NOT NULL REFERENCES customer);
-CREATE TABLE order_line (
-    order_id int REFERENCES "order",
-    product_sku text REFERENCES product,
-    quantity int NOT NULL,
-    PRIMARY KEY (order_id, product_sku)
-);
-CREATE TABLE review (
-    customer_id int REFERENCES customer,
-    product_sku text REFERENCES product,
-    stars int NOT NULL,
-    PRIMARY KEY (customer_id, product_sku)
-);
+SHOP_ROWS = """
 INSERT INTO customer VALUES (1, 'Ada', 'FR'), (2, 'Grace', 'US'), (3, 'Alan', NULL);
 INSERT INTO customer VALUES (4, 'MUG', 'BE');
 INSERT INTO product VALUES ('MUG', 900), ('LAMP', 4500), ('BOOK', 1500);
@@ -73,7 +55,8 @@ INSERT INTO review VALUES (1, 'LAMP', 5), (2, 'MUG', 2), (3, 'BOOK', 4);
 @pytest.fixture
 def shop(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
     """The tutorial's shop database, rows included."""
-    db.execute(DDL)
+    ddl.create_shop_tables(db, order={"id": "int", "customer_id": "int NOT NULL"})
+    db.execute(SHOP_ROWS)
     return db
 
 
@@ -82,10 +65,6 @@ def keys(
 ) -> list[tuple[object, ...]]:
     """Execute a compiled query with its parameters and return the sorted primary keys."""
     return sorted(connection.execute(query.sql, query.params).fetchall())
-
-
-def snapshot(name: str) -> str:
-    return (SNAPSHOTS / name).read_text(encoding="utf-8").rstrip("\n")
 
 
 # ---------------------------------------------------------------- the documented queries

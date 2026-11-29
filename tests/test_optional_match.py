@@ -8,8 +8,6 @@ two-clause query is pinned as a SQL snapshot, and compiling it twice must be byt
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import psycopg
 import pytest
 
@@ -23,9 +21,8 @@ from cypher2sql import (
     SQLQuery,
     UnsupportedCypherError,
 )
-
-REPO = Path(__file__).resolve().parent.parent
-SNAPSHOTS = REPO / "tests" / "snapshots"
+from tests import ddl
+from tests.helpers import snapshot
 
 CUSTOMER = Node(
     "Customer",
@@ -67,22 +64,24 @@ SHOP = Schema(nodes=[CUSTOMER, ORDER, PRODUCT, CANCELLED], edges=shop_edges())
 @pytest.fixture
 def shop(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
     """The shop graph: customers 3 and 4 have no order, 2 is referred by 1, 4 by 2."""
-    db.execute(
-        "CREATE TABLE customer (id int PRIMARY KEY, name text NOT NULL, "
-        "country text, referrer_id int REFERENCES customer)"
+    ddl.create_shop_tables(
+        db,
+        customer={
+            "id": "int",
+            "name": "text NOT NULL",
+            "country": "text",
+            "referrer_id": "int REFERENCES customer",
+        },
+        order={"id": "int", "customer_id": "int NOT NULL", "total": "int", "reference": "text"},
+        product={"sku": "text"},
+        order_line={"order_id": "int", "product_sku": "text"},
     )
-    db.execute(
-        'CREATE TABLE "order" (id int PRIMARY KEY, customer_id int NOT NULL '
-        "REFERENCES customer, total int, reference text)"
-    )
-    db.execute("CREATE TABLE product (sku text PRIMARY KEY)")
-    db.execute(
-        'CREATE TABLE order_line (order_id int REFERENCES "order", '
-        "product_sku text REFERENCES product, PRIMARY KEY (order_id, product_sku))"
-    )
-    db.execute(
-        "CREATE TABLE cancelled_order (id int PRIMARY KEY, "
-        "customer_id int NOT NULL REFERENCES customer)"
+    ddl.create_table(
+        db,
+        "cancelled_order",
+        {"id": "int", "customer_id": "int NOT NULL"},
+        primary_key="id",
+        constraints=[ddl.foreign_key("customer_id", "customer", "id")],
     )
     db.execute(
         "INSERT INTO customer VALUES "
@@ -102,10 +101,6 @@ def shop(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple
 def keys(shop: psycopg.Connection[tuple[object, ...]], query: SQLQuery) -> list[tuple[object, ...]]:
     """Run one compiled query and return its keys sorted, the exact set a rewrite must match."""
     return sorted(shop.execute(query.sql, query.params).fetchall())
-
-
-def snapshot(name: str) -> str:
-    return (SNAPSHOTS / name).read_text(encoding="utf-8").rstrip("\n")
 
 
 # ---------------------------------------------------------------- acceptance: one optional clause
@@ -691,7 +686,7 @@ WIDE_SCHEMA = Schema(
 def test_a_projected_name_over_the_identifier_limit_cannot_collide(
     db: psycopg.Connection[tuple[object, ...]],
 ) -> None:
-    db.execute("CREATE TABLE customer (id int PRIMARY KEY)")
+    ddl.create_shop_tables(db, include=("customer",), customer={"id": "int"})
     db.execute(f'CREATE TABLE wide (id int PRIMARY KEY, customer_id int, "{LONG}" int, c1 int)')
     db.execute("INSERT INTO customer VALUES (1), (2), (3)")
     # Customer 2's thing matches only the long column, 3's only `c1`.

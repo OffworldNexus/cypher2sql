@@ -8,8 +8,6 @@ asserts the exact primary-key set.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import psycopg
 import pytest
 
@@ -20,9 +18,7 @@ from cypher2sql import (
     Schema,
     SQLQuery,
 )
-
-REPO = Path(__file__).resolve().parent.parent
-SNAPSHOTS = REPO / "tests" / "snapshots"
+from tests import ddl
 
 NODE = Node("Node", table="node", key="id", properties={"id": int})
 GHOST = Node("Ghost", table="ghost", key="id")
@@ -72,10 +68,6 @@ def keys(
     return sorted(connection.execute(query.sql, query.params).fetchall())
 
 
-def snapshot(name: str) -> str:
-    return (SNAPSHOTS / name).read_text(encoding="utf-8").rstrip("\n")
-
-
 CUSTOMER = Node("Customer", table="customer", key="id")
 PRODUCT = Node("Product", table="product", key="sku")
 ORDER = Node("Order", table="order", key="id")
@@ -113,26 +105,7 @@ COMPOSED = Schema(
     ],
 )
 
-COMPOSED_DDL = """
-CREATE TABLE customer (id int PRIMARY KEY);
-CREATE TABLE product (sku text PRIMARY KEY);
-CREATE TABLE "order" (id int PRIMARY KEY, customer_id int REFERENCES customer);
-CREATE TABLE order_line (
-    order_id int REFERENCES "order",
-    product_sku text REFERENCES product,
-    PRIMARY KEY (order_id, product_sku)
-);
-CREATE TABLE wishlist (id int PRIMARY KEY, customer_id int REFERENCES customer);
-CREATE TABLE wishlist_line (
-    wishlist_id int REFERENCES wishlist,
-    product_sku text REFERENCES product,
-    PRIMARY KEY (wishlist_id, product_sku)
-);
-CREATE TABLE product_link (
-    from_sku text REFERENCES product,
-    to_sku text REFERENCES product,
-    PRIMARY KEY (from_sku, to_sku)
-);
+COMPOSED_ROWS = """
 INSERT INTO customer VALUES (1), (2), (3);
 INSERT INTO product VALUES ('MUG'), ('LAMP'), ('BOOK'), ('ERASER');
 INSERT INTO "order" VALUES (10, 1), (11, 2), (12, 3);
@@ -141,6 +114,46 @@ INSERT INTO wishlist VALUES (20, 1), (21, 2);
 INSERT INTO wishlist_line VALUES (20, 'LAMP'), (21, 'BOOK');
 INSERT INTO product_link VALUES ('MUG', 'LAMP'), ('LAMP', 'BOOK');
 """
+
+
+def load_composed(db: psycopg.Connection[tuple[object, ...]]) -> None:
+    """The composed-path graph: a customer reaches a product by an order and by a wishlist."""
+    ddl.create_shop_tables(
+        db,
+        include=("customer", "product", "order", "order_line"),
+        customer={"id": "int"},
+        product={"sku": "text"},
+        order_line={"order_id": "int", "product_sku": "text"},
+    )
+    ddl.create_table(
+        db,
+        "wishlist",
+        {"id": "int", "customer_id": "int"},
+        primary_key="id",
+        constraints=[ddl.foreign_key("customer_id", "customer", "id")],
+    )
+    ddl.create_table(
+        db,
+        "wishlist_line",
+        {"wishlist_id": "int", "product_sku": "text"},
+        primary_key=("wishlist_id", "product_sku"),
+        constraints=[
+            ddl.foreign_key("wishlist_id", "wishlist", "id"),
+            ddl.foreign_key("product_sku", "product", "sku"),
+        ],
+    )
+    ddl.create_table(
+        db,
+        "product_link",
+        {"from_sku": "text", "to_sku": "text"},
+        primary_key=("from_sku", "to_sku"),
+        constraints=[
+            ddl.foreign_key("from_sku", "product", "sku"),
+            ddl.foreign_key("to_sku", "product", "sku"),
+        ],
+    )
+    db.execute(COMPOSED_ROWS)
+
 
 RECURSIVE = Schema(
     nodes=[NODE],

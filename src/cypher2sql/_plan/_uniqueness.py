@@ -10,15 +10,14 @@ from collections.abc import Iterable
 
 from cypher2sql._ir import (
     BInferred,
-    BRecursive,
     BRel,
     BTrail,
-    BUntypedRecursive,
     BWalk,
     Carrier,
     Orientation,
+    edge_identity,
+    walk_identities,
 )
-from cypher2sql._schema import EdgeType
 
 
 def _orientations(rel: BRel) -> tuple[Orientation, ...]:
@@ -59,38 +58,19 @@ def _detached_rows(
                 walks = frozenset(
                     identity
                     for index in trail.recursions
-                    for identity in _walk_identities(recursive[index])
+                    for identity in walk_identities(recursive[index])
                 )
                 scopes.append((list(trail.rels), walks))
     detached: set[int] = set()
     for row_rels, walks in scopes:
-        identities = [_identity(rel) for rel in row_rels]
+        identities = [edge_identity(rel.edge_type) for rel in row_rels]
         for rel in row_rels:
             if not _row_varies(rel):
                 continue
-            identity = _identity(rel)
+            identity = edge_identity(rel.edge_type)
             if identity in walks or identities.count(identity) > 1:
                 detached.add(rel.id)
     return frozenset(detached)
-
-
-def _edge_identity(edge: EdgeType) -> tuple[str, str, str]:
-    return (edge.type, edge.source.label, edge.target.label)
-
-
-def _walk_identities(
-    walk: BRecursive | BUntypedRecursive,
-) -> tuple[tuple[str, str, str], ...]:
-    """The declared edges one walk can read, in written order: its trail identities."""
-    match walk:
-        case BRecursive(edge_type=edge):
-            return (_edge_identity(edge),)
-        case BUntypedRecursive(base=base, steps=steps):
-            return tuple(dict.fromkeys(_edge_identity(hop.edge_type) for hop in (*base, *steps)))
-
-
-def _identity(rel: BRel) -> tuple[str, str, str]:
-    return _edge_identity(rel.edge_type)
 
 
 def _identity_pairs(rels: Iterable[BRel]) -> list[tuple[BRel, BRel]]:
@@ -100,5 +80,5 @@ def _identity_pairs(rels: Iterable[BRel]) -> list[tuple[BRel, BRel]]:
         (first, second)
         for index, first in enumerate(items)
         for second in items[index + 1 :]
-        if _identity(first) == _identity(second)
+        if edge_identity(first.edge_type) == edge_identity(second.edge_type)
     ]

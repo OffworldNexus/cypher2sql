@@ -403,7 +403,7 @@ a developer would declare and compares node identities.
 
 ```toml
 [ratchet]
-in_scope_floor = 54   # must equal the number of "in" entries; lowering it needs review
+in_scope_floor = 56   # must equal the number of "in" entries; lowering it needs review
 ["clauses/match/Match1.feature"]
 "[1] Match non-existent nodes returns empty" = "in"
 "[2] Matching all nodes" = "planned"
@@ -412,7 +412,7 @@ in_scope_floor = 54   # must equal the number of "in" entries; lowering it needs
 | Category | Meaning | Ever in scope? |
 |---|---|---|
 | `in` | runs in `make check` and `make tck`, must pass | — |
-| `planned` | needs a feature promised for 0.1.0 and expects rows; runs, and **fails if it passes** (promote it); reported on its own line, never as out-of-scope | yes; none left at release |
+| `planned` | needs a feature promised for 0.1.0 and expects rows; runs, and **fails if it passes** (promote it); reported on its own line, never as out-of-scope | yes; planned rows remain at 0.1.0 and are promoted as slices land (the live split is in [VISION](VISION.md#correctness-bar-the-opencypher-tck)) |
 | `write-query` | the query mutates (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`) | no |
 | `projection` | returns anything but one node variable (properties, relationships, paths, several columns) | no |
 | `aggregation` | depends on aggregates (`count`, `collect`, …) | not in 0.1.0 |

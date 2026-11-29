@@ -7,8 +7,6 @@ their schema and fixtures from here, so no test module imports another."""
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import psycopg
 import pytest
 
@@ -19,9 +17,7 @@ from cypher2sql import (
     Schema,
     SQLQuery,
 )
-
-REPO = Path(__file__).resolve().parent.parent
-SNAPSHOTS = REPO / "tests" / "snapshots"
+from tests import ddl
 
 CUSTOMER = Node("Customer", table="customer", key="id", properties={"name": str, "country": str})
 PRODUCT = Node(
@@ -163,40 +159,18 @@ INSERT INTO person VALUES (1, NULL), (2, 1), (3, 2), (4, NULL);
 INSERT INTO friendship VALUES (1, 2, 2000), (2, 3, 2001), (1, 3, 2002);
 """
 
-BASKET_DDL = """
-CREATE TABLE product (sku text PRIMARY KEY, price_cents int NOT NULL);
-CREATE TABLE "order" (id int PRIMARY KEY);
-CREATE TABLE basket_line (
-    line_id int PRIMARY KEY,
-    order_id int REFERENCES "order",
-    product_sku text REFERENCES product,
-    quantity int NOT NULL
-);
-INSERT INTO product VALUES ('MUG', 900), ('LAMP', 4500);
-INSERT INTO "order" VALUES (10), (11);
-INSERT INTO basket_line VALUES (1, 10, 'MUG', 2), (2, 10, 'MUG', 5), (3, 11, 'LAMP', 4);
-"""
 
-DDL = """
-CREATE TABLE customer (id int PRIMARY KEY, name text NOT NULL, country text);
-CREATE TABLE product (sku text PRIMARY KEY, price_cents int NOT NULL);
-CREATE TABLE "order" (id int PRIMARY KEY, customer_id int REFERENCES customer);
-CREATE TABLE order_line (
-    order_id int REFERENCES "order",
-    product_sku text REFERENCES product,
-    quantity int NOT NULL,
-    PRIMARY KEY (order_id, product_sku)
-);
-CREATE TABLE review (
-    customer_id int REFERENCES customer,
-    product_sku text REFERENCES product,
-    stars int NOT NULL,
-    note text,
-    PRIMARY KEY (customer_id, product_sku)
-);
-CREATE TABLE employee (id int PRIMARY KEY, manager_id int REFERENCES employee,
-                       mentor_id int REFERENCES employee);
-CREATE TABLE ghost (id int PRIMARY KEY);
+@pytest.fixture
+def people(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
+    """Self-type edges: a friendship join table and a knowing foreign key."""
+    db.execute(PERSON_DDL)
+    return db
+
+
+# The shop's review carries a note column here; its row of `DDL` above lists one per key.
+SHOP_REVIEW = {"customer_id": "int", "product_sku": "text", "stars": "int NOT NULL", "note": "text"}
+
+SHOP_ROWS = """
 INSERT INTO customer VALUES (1, 'Ada', 'FR'), (2, 'Grace', 'US'), (3, 'Alan', NULL),
                             (4, 'Zoe', 'FR');
 INSERT INTO product VALUES ('MUG', 900), ('LAMP', 4500), ('BOOK', 1500);
@@ -212,25 +186,23 @@ INSERT INTO ghost VALUES (1);
 @pytest.fixture
 def shop(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
     """The tutorial's shop database plus the edge-case rows, loaded once per test."""
-    db.execute(DDL)
+    ddl.create_shop_tables(db, review=SHOP_REVIEW)
+    ddl.create_table(
+        db,
+        "employee",
+        {"id": "int", "manager_id": "int", "mentor_id": "int"},
+        primary_key="id",
+        constraints=[
+            ddl.foreign_key("manager_id", "employee", "id"),
+            ddl.foreign_key("mentor_id", "employee", "id"),
+        ],
+    )
+    ddl.create_table(db, "ghost", {"id": "int"}, primary_key="id")
+    db.execute(SHOP_ROWS)
     return db
 
 
-CATALOGUE_DDL = """
-CREATE TABLE customer (id int PRIMARY KEY, name text NOT NULL);
-CREATE TABLE product (sku text PRIMARY KEY);
-CREATE TABLE "order" (id int PRIMARY KEY, customer_id int REFERENCES customer);
-CREATE TABLE order_line (
-    order_id int REFERENCES "order",
-    product_sku text REFERENCES product,
-    PRIMARY KEY (order_id, product_sku)
-);
-CREATE TABLE wishlist (id int PRIMARY KEY, customer_id int REFERENCES customer);
-CREATE TABLE wishlist_line (
-    wishlist_id int REFERENCES wishlist,
-    product_sku text REFERENCES product,
-    PRIMARY KEY (wishlist_id, product_sku)
-);
+CATALOGUE_ROWS = """
 INSERT INTO customer VALUES (1, 'Ada'), (2, 'Grace'), (3, 'Zoe');
 INSERT INTO product VALUES ('MUG'), ('BOOK'), ('LAMP'), ('PEN'), ('ERASER');
 INSERT INTO "order" VALUES (10, 1), (11, NULL);
@@ -245,21 +217,56 @@ def catalogue(
     db: psycopg.Connection[tuple[object, ...]],
 ) -> psycopg.Connection[tuple[object, ...]]:
     """Two equal-length paths between Customer and Product, with rows only one path reaches."""
-    db.execute(CATALOGUE_DDL)
+    ddl.create_shop_tables(
+        db,
+        include=("customer", "product", "order", "order_line"),
+        customer={"id": "int", "name": "text NOT NULL"},
+        product={"sku": "text"},
+        order_line={"order_id": "int", "product_sku": "text"},
+    )
+    ddl.create_table(
+        db,
+        "wishlist",
+        {"id": "int", "customer_id": "int"},
+        primary_key="id",
+        constraints=[ddl.foreign_key("customer_id", "customer", "id")],
+    )
+    ddl.create_table(
+        db,
+        "wishlist_line",
+        {"wishlist_id": "int", "product_sku": "text"},
+        primary_key=("wishlist_id", "product_sku"),
+        constraints=[
+            ddl.foreign_key("wishlist_id", "wishlist", "id"),
+            ddl.foreign_key("product_sku", "product", "sku"),
+        ],
+    )
+    db.execute(CATALOGUE_ROWS)
     return db
 
 
-@pytest.fixture
-def people(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
-    """Self-type edges: a friendship join table and a knowing foreign key."""
-    db.execute(PERSON_DDL)
-    return db
+BASKET_ROWS = """
+INSERT INTO product VALUES ('MUG', 900), ('LAMP', 4500);
+INSERT INTO "order" VALUES (10), (11);
+INSERT INTO basket_line VALUES (1, 10, 'MUG', 2), (2, 10, 'MUG', 5), (3, 11, 'LAMP', 4);
+"""
 
 
 @pytest.fixture
 def basket(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
     """A keyed join table with two rows for one pair and one row for another."""
-    db.execute(BASKET_DDL)
+    ddl.create_shop_tables(db, include=("product", "order"), order={"id": "int"})
+    ddl.create_table(
+        db,
+        "basket_line",
+        {"line_id": "int", "order_id": "int", "product_sku": "text", "quantity": "int NOT NULL"},
+        primary_key="line_id",
+        constraints=[
+            ddl.foreign_key("order_id", "order", "id"),
+            ddl.foreign_key("product_sku", "product", "sku"),
+        ],
+    )
+    db.execute(BASKET_ROWS)
     return db
 
 
@@ -268,7 +275,3 @@ def keys(
 ) -> list[tuple[object, ...]]:
     """Execute a compiled query with its parameters and return the sorted primary keys."""
     return sorted(connection.execute(query.sql, query.params).fetchall())
-
-
-def snapshot(name: str) -> str:
-    return (SNAPSHOTS / name).read_text(encoding="utf-8").rstrip("\n")

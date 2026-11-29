@@ -23,9 +23,9 @@ from tests._pattern_shop import (
     SHOP,
     keys,
     shop,
-    snapshot,
 )
 from tests._pattern_shop import db as db
+from tests.helpers import snapshot
 
 # ---------------------------------------------------------------- refusals with hints
 

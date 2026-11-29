@@ -10,28 +10,18 @@ from collections.abc import Iterable, Iterator
 
 from cypher2sql._ir import (
     BAnd,
-    BArray,
-    BCmp,
     BCol,
     BConst,
     BExists,
     BExpr,
-    BFold,
-    BIn,
     BIsNull,
-    BNaN,
-    BNot,
-    BNullWhen,
-    BOr,
     BOwner,
     BPresent,
-    BRegex,
     BRel,
     BScope,
-    BString,
-    BValue,
-    BXor,
     ConstValue,
+    expr_children,
+    walk_expr,
 )
 
 from ._working import _Element
@@ -73,102 +63,33 @@ def _referenced(expr: BExpr) -> set[BOwner]:
     A correlated subquery names only what it reads from outside itself: its own rows are not
     elements the enclosing pattern may be grouped by.
     """
-    match expr:
-        case BCol(owner=owner):
-            return {owner}
-        case BCmp(left=left, right=right):
-            return _referenced(left) | _referenced(right)
-        case BIn(column=column):
-            return _referenced(column)
-        case BString(column=column, operand=operand):
-            return _referenced(column) | _referenced(operand)
-        case BRegex(column=column):
-            return _referenced(column)
-        case BAnd(items=items) | BOr(items=items) | BXor(items=items):
-            owners: set[BOwner] = set()
-            for item in items:
-                owners |= _referenced(item)
-            return owners
-        case BNot(operand=operand) | BIsNull(operand=operand):
-            return _referenced(operand)
-        case BFold(guard=guard):
-            return _referenced(guard)
-        case BNullWhen(guard=guard, operand=operand):
-            return _referenced(guard) | _referenced(operand)
-        case BExists(refs=refs):
-            return set(refs)
-        case BValue() | BArray() | BConst() | BPresent() | BNaN():
-            return set()
+    if isinstance(expr, BExists):
+        return set(expr.refs)
+    owners: set[BOwner] = {expr.owner} if isinstance(expr, BCol) else set()
+    for child in expr_children(expr):
+        owners |= _referenced(child)
+    return owners
 
 
 def _optional_references(expr: BExpr) -> set[int]:
     """Every `OPTIONAL MATCH` group whose presence an expression reads."""
-    match expr:
-        case BPresent(index=index):
-            return {index}
-        case BCmp(left=left, right=right):
-            return _optional_references(left) | _optional_references(right)
-        case BIn(column=column):
-            return _optional_references(column)
-        case BString(column=column, operand=operand):
-            return _optional_references(column) | _optional_references(operand)
-        case BRegex(column=column):
-            return _optional_references(column)
-        case BAnd(items=items) | BOr(items=items) | BXor(items=items):
-            found: set[int] = set()
-            for item in items:
-                found |= _optional_references(item)
-            return found
-        case BNot(operand=operand) | BIsNull(operand=operand):
-            return _optional_references(operand)
-        case BFold(guard=guard):
-            return _optional_references(guard)
-        case BNullWhen(guard=guard, operand=operand):
-            return _optional_references(guard) | _optional_references(operand)
-        case BExists(groups=groups):
-            return set(groups)
-        case BCol() | BValue() | BArray() | BConst() | BNaN():
-            return set()
+    if isinstance(expr, BExists):
+        return set(expr.groups)
+    found: set[int] = {expr.index} if isinstance(expr, BPresent) else set()
+    for child in expr_children(expr):
+        found |= _optional_references(child)
+    return found
 
 
 def _collect_bodies(expressions: Iterable[tuple[BExpr, ...]]) -> tuple[BExists, ...]:
     """Every `EXISTS` body an expression tree holds, outer before nested, in written order."""
-    bodies: list[BExists] = []
-
-    def walk(expr: BExpr) -> None:
-        match expr:
-            case BExists() as body:
-                bodies.append(body)
-                walk_all((*body.properties, body.where))
-            case BCmp(left=left, right=right):
-                walk(left)
-                walk(right)
-            case BIn(column=column):
-                walk(column)
-            case BString(column=column, operand=operand):
-                walk(column)
-                walk(operand)
-            case BRegex(column=column):
-                walk(column)
-            case BAnd(items=items) | BOr(items=items) | BXor(items=items):
-                walk_all(items)
-            case BNot(operand=operand) | BIsNull(operand=operand):
-                walk(operand)
-            case BFold(guard=guard):
-                walk(guard)
-            case BNullWhen(guard=guard, operand=operand):
-                walk(guard)
-                walk(operand)
-            case BCol() | BValue() | BArray() | BConst() | BPresent() | BNaN():
-                pass
-
-    def walk_all(items: Iterable[BExpr]) -> None:
-        for item in items:
-            walk(item)
-
-    for group in expressions:
-        walk_all(group)
-    return tuple(bodies)
+    return tuple(
+        body
+        for group in expressions
+        for expr in group
+        for body in walk_expr(expr)
+        if isinstance(body, BExists)
+    )
 
 
 def _conjuncts(expr: BExpr) -> Iterator[BExpr]:

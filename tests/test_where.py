@@ -19,13 +19,13 @@ from tests._shop import (
     SHOP,
     ids,
     keys,
-    snapshot,
 )
 
 # Fixtures shared with the other WHERE suites: the redundant aliases keep ruff from reading the
 # imports as unused when a test parameter shadows them.
 from tests._shop import metric as metric
 from tests._shop import shop as shop
+from tests.helpers import snapshot
 
 # ---------------------------------------------------------------- the documented queries
 

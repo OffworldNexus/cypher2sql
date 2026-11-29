@@ -7,7 +7,6 @@ their schema and fixtures from here, so no test module imports another."""
 
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from pathlib import Path
 from uuid import UUID
 
 import psycopg
@@ -21,9 +20,6 @@ from cypher2sql import (
     SQLQuery,
 )
 from tests import ddl
-
-REPO = Path(__file__).resolve().parent.parent
-SNAPSHOTS = REPO / "tests" / "snapshots"
 
 CUSTOMER = Node("Customer", table="customer", key="id", properties={"name": str, "country": str})
 PRODUCT = Node(
@@ -116,44 +112,13 @@ RENAMED_NODE = Node(
 RENAMED = Schema(nodes=[RENAMED_NODE])
 
 
-def create_shop_tables(db: psycopg.Connection[tuple[object, ...]]) -> None:
-    """The tutorial's shop tables, empty, built through `tests.ddl`.
-
-    `load_shop` inserts its handful of rows here; the performance fixture of `tests/perf_fixture`
-    loads bulk rows into the same tables, so both describe one shop.
-    """
-    ddl.create_node_table(db, CUSTOMER, {"id": "int", "name": "text NOT NULL", "country": "text"})
-    ddl.create_node_table(db, PRODUCT, {"sku": "text", "price_cents": "int NOT NULL"})
-    ddl.create_node_table(
-        db,
-        ORDER,
-        {"id": "int", "customer_id": "int"},
-        constraints=[ddl.foreign_key("customer_id", CUSTOMER.table, CUSTOMER.key)],
-    )
-    ddl.create_table(
-        db,
-        "order_line",
-        {"order_id": "int", "product_sku": "text", "quantity": "int NOT NULL"},
-        primary_key=("order_id", "product_sku"),
-        constraints=[
-            ddl.foreign_key("order_id", ORDER.table, ORDER.key),
-            ddl.foreign_key("product_sku", PRODUCT.table, PRODUCT.key),
-        ],
-    )
-    ddl.create_node_table(
-        db,
-        REVIEW,
-        {"customer_id": "int", "product_sku": "text", "stars": "int NOT NULL"},
-        constraints=[
-            ddl.foreign_key("customer_id", CUSTOMER.table, CUSTOMER.key),
-            ddl.foreign_key("product_sku", PRODUCT.table, PRODUCT.key),
-        ],
-    )
-
-
 def load_shop(db: psycopg.Connection[tuple[object, ...]]) -> None:
-    """The tutorial's shop tables and rows, built through `tests.ddl`."""
-    create_shop_tables(db)
+    """The tutorial's shop tables and rows, built through `tests.ddl`.
+
+    The performance fixture of `tests/perf_fixture` loads bulk rows into the same tables through
+    the same `ddl.create_shop_tables`, so both describe one shop.
+    """
+    ddl.create_shop_tables(db)
     ddl.insert_rows(
         db,
         CUSTOMER.table,
@@ -436,10 +401,6 @@ def keys(
 ) -> list[tuple[object, ...]]:
     """Execute a compiled query with its parameters and return the sorted primary keys."""
     return sorted(connection.execute(query.sql, query.params).fetchall())
-
-
-def snapshot(name: str) -> str:
-    return (SNAPSHOTS / name).read_text(encoding="utf-8").rstrip("\n")
 
 
 def ids(connection: psycopg.Connection[tuple[object, ...]], query: SQLQuery) -> list[object]:

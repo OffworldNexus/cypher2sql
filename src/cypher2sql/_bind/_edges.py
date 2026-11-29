@@ -19,8 +19,6 @@ from cypher2sql._errors import (
     bounded_text,
 )
 from cypher2sql._ir import (
-    BRecursive,
-    BUntypedRecursive,
     Orientation,
 )
 from cypher2sql._schema import (
@@ -69,11 +67,6 @@ def _expansion_size(length: Length) -> int:
     if high < low:
         return 0
     return (high - low + 1) * (low + high - 1)
-
-
-def _edge_identity(edge: EdgeType) -> tuple[str, str, str]:
-    """What makes two occurrences of a relationship stand for the same declared rows."""
-    return (edge.type, edge.source.label, edge.target.label)
 
 
 def _as_chain(steps: tuple[tuple[EdgeType, Orientation], ...]) -> _Chain:
@@ -222,15 +215,6 @@ def _labels(candidates: tuple[NodeType, ...], slot: _NodeSlot) -> str:
 def _only(candidates: tuple[NodeType, ...], allowed: list[NodeType]) -> tuple[NodeType, ...]:
     labels = {node.label for node in allowed}
     return tuple(node for node in candidates if node.label in labels)
-
-
-def _walk_identities(walk: BRecursive | BUntypedRecursive) -> tuple[tuple[str, str, str], ...]:
-    """The declared edges one walk can read, in written order: its trail identities."""
-    match walk:
-        case BRecursive(edge_type=edge):
-            return (_edge_identity(edge),)
-        case BUntypedRecursive(base=base, steps=steps):
-            return tuple(dict.fromkeys(_edge_identity(hop.edge_type) for hop in (*base, *steps)))
 
 
 def _untyped_hops(

@@ -46,8 +46,6 @@ from cypher2sql._errors import (
 )
 from cypher2sql._ir import (
     BAnd,
-    BArray,
-    BCmp,
     BCol,
     BConst,
     BExists,
@@ -56,7 +54,6 @@ from cypher2sql._ir import (
     BIn,
     BInferred,
     BIsNull,
-    BNaN,
     BNode,
     BNodeRef,
     BNot,
@@ -69,12 +66,12 @@ from cypher2sql._ir import (
     BRelRef,
     BString,
     BTrail,
-    BValue,
     BWalk,
     BXor,
     ConstValue,
     Op,
     PgType,
+    expr_children,
     property_type,
 )
 
@@ -118,37 +115,17 @@ def _body_refs(
     groups: set[int] = set()
 
     def walk(expr: BExpr) -> None:
-        match expr:
-            case BCol(owner=owner):
-                if owner not in own:
-                    owners.add(owner)
-            case BCmp(left=left, right=right):
-                walk(left)
-                walk(right)
-            case BIn(column=column):
-                walk(column)
-            case BString(column=column, operand=operand):
-                walk(column)
-                walk(operand)
-            case BRegex(column=column):
-                walk(column)
-            case BAnd(items=items) | BOr(items=items) | BXor(items=items):
-                for item in items:
-                    walk(item)
-            case BNot(operand=operand) | BIsNull(operand=operand):
-                walk(operand)
-            case BFold(guard=guard):
-                walk(guard)
-            case BNullWhen(guard=guard, operand=operand):
-                walk(guard)
-                walk(operand)
-            case BExists(refs=refs, groups=presences):
-                owners.update(owner for owner in refs if owner not in own)
-                groups.update(presences)
-            case BPresent(index=index):
-                groups.add(index)
-            case BValue() | BArray() | BConst() | BNaN():
-                pass
+        if isinstance(expr, BExists):
+            owners.update(owner for owner in expr.refs if owner not in own)
+            groups.update(expr.groups)
+            return
+        if isinstance(expr, BPresent):
+            groups.add(expr.index)
+            return
+        if isinstance(expr, BCol) and expr.owner not in own:
+            owners.add(expr.owner)
+        for child in expr_children(expr):
+            walk(child)
 
     for expression in expressions:
         walk(expression)

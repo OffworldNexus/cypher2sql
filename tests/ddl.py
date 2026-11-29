@@ -3,9 +3,11 @@
 A suite that needs its own rows should not paste a `CREATE TABLE` string. These helpers write the
 statement from an ordered column-type map, double quote every identifier, add a collation where a
 test is about collation, express a foreign key as a named constraint, and keep every inserted
-value a bound parameter. `tests/_shop.py` builds all of its fixtures through them, so
-`tests/test_where.py` and the other `WHERE` suites share one DDL vocabulary with the hardening
-matrix instead of carrying copies of the same SQL.
+value a bound parameter. `create_shop_tables` goes one level up: it writes the tutorial's shop
+(customer, product, `"order"`, order_line, review) with the keys and foreign keys its declaration
+implies, and lets a suite replace one table's columns when it needs another column or a nullable
+foreign key. Every suite that runs on the shop goes through it, so no module carries its own copy
+of that DDL and the shop means one thing everywhere.
 
 The library's `quote_ident` is deliberately not imported: a test that creates a table must quote
 names independently of the code under test, or a quoting bug would hide itself.
@@ -14,6 +16,8 @@ names independently of the code under test, or a quoting bug would hide itself.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Final
 
 import psycopg
 
@@ -88,6 +92,106 @@ def create_node_table(
         collation=collation,
         constraints=constraints,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _ShopTable:
+    """One shop table: its canonical columns, its key and the foreign keys its row carries.
+
+    `foreign_keys` holds one `(referenced table, local columns, constraint SQL)` triple per named
+    constraint, so a table whose end is not part of this fixture is skipped rather than emitted
+    against a table that does not exist, and an override that drops a local column is reported
+    before PostgreSQL rejects the statement.
+    """
+
+    columns: Mapping[str, str]
+    primary_key: str | tuple[str, ...]
+    foreign_keys: tuple[tuple[str, tuple[str, ...], str], ...] = ()
+
+
+SHOP_TABLES: Final[tuple[str, ...]] = ("customer", "product", "order", "order_line", "review")
+
+_SHOP: Final[Mapping[str, _ShopTable]] = {
+    "customer": _ShopTable({"id": "int", "name": "text NOT NULL", "country": "text"}, "id"),
+    "product": _ShopTable({"sku": "text", "price_cents": "int NOT NULL"}, "sku"),
+    "order": _ShopTable(
+        {"id": "int", "customer_id": "int"},
+        "id",
+        (("customer", ("customer_id",), foreign_key("customer_id", "customer", "id")),),
+    ),
+    "order_line": _ShopTable(
+        {"order_id": "int", "product_sku": "text", "quantity": "int NOT NULL"},
+        ("order_id", "product_sku"),
+        (
+            ("order", ("order_id",), foreign_key("order_id", "order", "id")),
+            ("product", ("product_sku",), foreign_key("product_sku", "product", "sku")),
+        ),
+    ),
+    "review": _ShopTable(
+        {"customer_id": "int", "product_sku": "text", "stars": "int NOT NULL"},
+        ("customer_id", "product_sku"),
+        (
+            ("customer", ("customer_id",), foreign_key("customer_id", "customer", "id")),
+            ("product", ("product_sku",), foreign_key("product_sku", "product", "sku")),
+        ),
+    ),
+}
+
+
+def create_shop_tables(
+    db: psycopg.Connection[tuple[object, ...]],
+    *,
+    include: Sequence[str] = SHOP_TABLES,
+    customer: Mapping[str, str] | None = None,
+    product: Mapping[str, str] | None = None,
+    order: Mapping[str, str] | None = None,
+    order_line: Mapping[str, str] | None = None,
+    review: Mapping[str, str] | None = None,
+) -> None:
+    """The tutorial's shop tables, in the order their foreign keys require.
+
+    Every table keeps the key and foreign-key constraints its declaration implies. A suite that
+    needs another column set — a nullable `customer_id`, a `total`/`reference` pair, no
+    `quantity`, an `active` flag — passes that table's column map, which replaces the canonical
+    one outright. A foreign key whose local column the override drops, while its referenced table
+    is still included, raises `ValueError` instead of emitting a constraint PostgreSQL would
+    reject. Tables outside the shop (an employee, a wishlist, a cancellation) stay local
+    `create_table` calls next to the fixture that needs them.
+    """
+    wanted = set(include)
+    unknown = wanted - set(SHOP_TABLES)
+    if unknown:
+        raise ValueError(f"not a shop table: {sorted(unknown)}")
+    columns = {
+        "customer": customer,
+        "product": product,
+        "order": order,
+        "order_line": order_line,
+        "review": review,
+    }
+    for name in SHOP_TABLES:
+        if name not in wanted:
+            continue
+        table = _SHOP[name]
+        declared = columns[name] or table.columns
+        constraints: list[str] = []
+        for end, local, sql in table.foreign_keys:
+            if end not in wanted:
+                continue
+            dropped = [column for column in local if column not in declared]
+            if dropped:
+                raise ValueError(
+                    f"{name}: the foreign key to {end} needs {dropped}, which the column "
+                    "override drops; keep those columns, or leave the table out of include"
+                )
+            constraints.append(sql)
+        create_table(
+            db,
+            name,
+            declared,
+            primary_key=table.primary_key,
+            constraints=constraints,
+        )
 
 
 def insert_rows(
