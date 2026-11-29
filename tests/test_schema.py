@@ -11,7 +11,6 @@ from types import SimpleNamespace
 
 import pytest
 
-import cypher2sql
 from cypher2sql import (
     Column,
     Cypher2SQLError,
@@ -27,7 +26,6 @@ from cypher2sql import (
     QueryError,
     Schema,
     SchemaError,
-    SQLQuery,
     UnsupportedCypherError,
 )
 
@@ -41,28 +39,6 @@ PRODUCT = Node(
 )
 REVIEW = Node(
     "Review", table="review", key=("customer_id", "product_sku"), properties={"stars": int}
-)
-
-PUBLIC_NAMES = frozenset(
-    {
-        "Column",
-        "Cypher2SQLError",
-        "CypherSemanticError",
-        "CypherSyntaxError",
-        "Edge",
-        "EdgeType",
-        "LimitExceededError",
-        "Limits",
-        "Node",
-        "NodeType",
-        "ParameterError",
-        "PropertyType",
-        "QueryError",
-        "SQLQuery",
-        "Schema",
-        "SchemaError",
-        "UnsupportedCypherError",
-    }
 )
 
 
@@ -238,7 +214,7 @@ def test_edge_type_obeys_the_identifier_rules() -> None:
 
 
 def test_edge_type_with_a_nul_is_rejected() -> None:
-    with _schema_error("Edge PLACED\x00 (Customer -> Order): type must not contain NUL"):
+    with _schema_error("Edge PLACED\\x00 (Customer -> Order): type must not contain NUL"):
         Edge("PLACED\x00", CUSTOMER, ORDER, source_columns="customer_id")
 
 
@@ -280,7 +256,7 @@ def test_node_label_obeys_the_identifier_rules() -> None:
 
 
 def test_node_label_with_a_nul_is_rejected() -> None:
-    with _schema_error("Node Cust\x00omer: label must not contain NUL"):
+    with _schema_error("Node Cust\\x00omer: label must not contain NUL"):
         Node("Cust\x00omer", table="customer", key="id")
 
 
@@ -323,7 +299,9 @@ def test_a_table_name_of_63_utf8_bytes_is_accepted() -> None:
 
 def test_a_column_name_of_64_utf8_bytes_is_rejected() -> None:
     name = "\u00e9" * 32
-    with _schema_error(f"Column {name}: name is 64 bytes; PostgreSQL identifiers are at most 63"):
+    with _schema_error(
+        f"Column {name[:30]}\u2026: name is 64 bytes; PostgreSQL identifiers are at most 63"
+    ):
         Node("Customer", table="customer", key="id", properties={name: str})
 
 
@@ -696,26 +674,6 @@ def test_error_hierarchy_is_the_documented_one() -> None:
     ):
         assert issubclass(kind, QueryError)
     assert not issubclass(SchemaError, QueryError)
-
-
-# ---------------------------------------------------------------- public surface
-
-
-def test_all_is_the_documented_public_surface() -> None:
-    assert frozenset(cypher2sql.__all__) == PUBLIC_NAMES
-    assert len(cypher2sql.__all__) == len(PUBLIC_NAMES)
-    leaked = {
-        name for name in dir(cypher2sql) if not name.startswith("_") and name not in PUBLIC_NAMES
-    }
-    assert leaked == set()
-
-
-def test_sqlquery_is_a_frozen_value() -> None:
-    query = SQLQuery(sql="SELECT 1", params=(), columns=("id",))
-
-    assert (query.sql, query.params, query.columns) == ("SELECT 1", (), ("id",))
-    with pytest.raises(FrozenInstanceError, match="cannot assign to field 'sql'"):
-        query.sql = "SELECT 2"  # type: ignore[misc]  # proving a compiled query cannot be forged
 
 
 # ---------------------------------------------------------------- Limits

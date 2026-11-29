@@ -19,7 +19,7 @@ Before the AST, the front-end checks `len(.strings) == len(.interpolations) + 1`
 | `__init__.py` | re-exports + `__all__` | logic |
 | `_schema.py`, `_limits.py` | `Node`, `Edge`, `Column`, `Schema`, protocols, `Limits`, validation, `to_sql` orchestration | SQL text |
 | `_errors.py` | exceptions, caret formatting, "did you mean" (edit distance ≤ 3, ties by name; suggested names within 63 bytes), escaped query line | — |
-| `_lexer.py`, `_parser.py`, `_ast.py` | text → AST, syntax errors, `max_query_length`, `max_nesting` | schema lookups |
+| `_lexer.py`, `_parser/` (`_base`, `_grammar`, `_clauses`), `_ast.py` | text → AST, syntax errors, `max_query_length`, `max_nesting` | schema lookups |
 | `_bind/` (`_base`, `_values`, `_edges`, `_patterns`, `_build`, `_predicates`, `_binder`), `_ir.py` | name resolution, type inference, param typing, semantic errors, `max_pattern_size`, `max_edge_branches` | SQL text |
 | `_infer.py` | inferred untyped paths: label BFS distance, shortest-path DAG count and walk, `max_path_length`/`max_inferred_paths` diagnostics | SQL text |
 | `_compare.py` | value-vs-value numeric comparison, fitting and folds | SQL text |
@@ -28,7 +28,7 @@ Before the AST, the front-end checks `len(.strings) == len(.interpolations) + 1`
 
 Stages are pure functions over frozen, slotted dataclasses dispatched with `match`; `a AND b AND c` parses to n-ary nodes and every recursive descent is counted, so tree depth is ≤ `max_nesting`.
 
-One stage, one module family. `bind` and `plan` are packages whose `__init__` re-exports the stage's entry point (`bind` / `plan`, plus the plan's node types), while each member owns one part of that stage: in `_bind`, `_base` holds the binder state and schema lookups, `_values` property values, `_edges` path arithmetic, `_patterns` edge and label resolution, `_build` path → IR, `_predicates` conditions and `EXISTS` bodies, `_binder` clause order; in `_plan`, `_nodes` the plan dataclasses, `_helpers` queries over bound IR, `_groups` `EXISTS` groups, `_rows` aliases, uniqueness and projections, `_planner` the outer `SELECT`. Outside a family only its `__init__` is imported (`_schema` calls `bind`/`plan`, `_emit` reads plan nodes), so moving a member never crosses a stage boundary.
+One stage, one module family. `parse`, `bind` and `plan` are packages whose `__init__` re-exports the stage's entry point (`parse` / `bind` / `plan`, plus the plan's node types), while each member owns one part of that stage: in `_parser`, `__init__` is the entry point (`parse`, which closes the operator-nesting budget), `_base` the parser state and token access (with the recursive-descent nesting guard), `_grammar` the patterns, expressions and `EXISTS` bodies, `_clauses` the clauses in order; in `_bind`, `_base` holds the binder state and schema lookups, `_values` property values, `_edges` path arithmetic, `_patterns` edge and label resolution, `_build` path → IR, `_predicates` conditions and `EXISTS` bodies, `_binder` clause order; in `_plan`, `_nodes` the plan dataclasses, `_helpers` queries over bound IR, `_groups` `EXISTS` groups, `_rows` aliases, uniqueness and projections, `_planner` the outer `SELECT`. Outside a family only its `__init__` is imported (`_schema` calls `parse`/`bind`/`plan`, `_emit` reads plan nodes), so moving a member never crosses a stage boundary.
 
 - **AST** (`_ast.py`), each node has `span: Span` (0-based `[start, end)`): `Query(clauses)`; `Match(paths, where, optional)`,
   `With(items, where, distinct)` (`WithItem(name, alias)` is one whole variable, optionally renamed),
@@ -486,7 +486,7 @@ query needs before the error check is even reached — never `planned`.
 ### Compile-error expectations
 
 A `Then a <Type> should be raised at compile time: <Detail>` step asserts an error type *and* a detail code.
-We verify both, from two tables in `tests/tck/test_tck.py`; a step without a detail is a runner error, and a
+We verify both, from two tables in `tests/tck/_cases.py`; a step without a detail is a runner error, and a
 scenario whose type or detail is absent from the tables is out of scope. Matching the class alone was the old
 rule and inflated the ratchet, so the floor was lowered from 172 to 12 as a correction, not a regression; later
 promotions (`Match3 [20]–[21]`, and Pattern1 [10] #1–#14, whose pattern predicates now report the undefined
