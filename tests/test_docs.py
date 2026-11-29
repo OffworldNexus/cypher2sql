@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 if TYPE_CHECKING:
-    from conftest import DocumentDatabase
+    from tests.conftest import DocumentDatabase
 
 REPO = Path(__file__).resolve().parent.parent
 DOCUMENTS: tuple[Path, ...] = (Path("docs/tutorial.md"), Path("docs/api.md"), Path("README.md"))

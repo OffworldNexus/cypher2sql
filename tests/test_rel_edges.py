@@ -1,0 +1,381 @@
+"""Relationship patterns end to end: directions, groups, uniqueness and join-table properties.
+
+Every test creates real tables, inserts rows that must *not* match (the wrong direction, the other
+orientation, the extra row uniqueness forbids), compiles through `Schema.to_sql` and executes the
+emitted SQL, asserting the exact set of primary keys. The three tutorial queries are pinned as SQL
+snapshots so readability and determinism stay visible. The shared schemas, DDL, fixtures and
+helpers live in `_rel_shop`."""
+
+from __future__ import annotations
+
+import psycopg
+import pytest
+
+from cypher2sql import (
+    CypherSemanticError,
+    Edge,
+    Schema,
+)
+from tests._rel_shop import (
+    BASKET,
+    FRIENDSHIP,
+    ORDER,
+    PRODUCT,
+    SHOP,
+    STAFF,
+    keys,
+    snapshot,
+)
+
+# Fixtures shared with the path suite: the redundant aliases keep ruff from reading the imports
+# as unused when a test parameter shadows them.
+from tests._rel_shop import basket as basket
+from tests._rel_shop import people as people
+from tests._rel_shop import shop as shop
+
+# ---------------------------------------------------------------- the documented queries
+
+
+def test_the_schema_finds_the_two_hop_path(
+    shop: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = SHOP.to_sql("MATCH (c:Customer {country: 'FR'})--(p:Product {sku: 'MUG'}) RETURN p")
+
+    assert query.sql == snapshot("tutorial_schema_path.sql")
+    # Target predicates are written first, so 'MUG' is the first parameter even though 'FR' is
+    # the first literal in the query.
+    assert query.params == ("MUG", "FR")
+    assert query.columns == ("sku",)
+    assert keys(shop, query) == [("MUG",)]
+
+
+def test_follow_foreign_keys(shop: psycopg.Connection[tuple[object, ...]]) -> None:
+    query = SHOP.to_sql(
+        "MATCH (c:Customer)-[:PLACED]->(:Order)-[:CONTAINS]->(:Product {sku: $sku}) RETURN c",
+        {"sku": "MUG"},
+    )
+
+    assert query.sql == snapshot("tutorial_buyers.sql")
+    assert query.params == ("MUG",)
+    assert keys(shop, query) == [(1,), (2,)]
+
+
+def test_the_keys_splice_into_a_cte(shop: psycopg.Connection[tuple[object, ...]]) -> None:
+    buyers = SHOP.to_sql(
+        "MATCH (c:Customer)-[:PLACED]->(:Order)-[:CONTAINS]->(:Product {sku: $sku}) RETURN c",
+        {"sku": "MUG"},
+    )
+    # The tutorial's portable splice, built by concatenation so the only string ever
+    # interpolated is q.sql (never a value).
+    sql = (
+        "WITH b AS ("  # noqa: S608 - only q.sql is spliced; every value stays a parameter
+        + buyers.sql
+        + ") SELECT name FROM customer JOIN b USING (id) WHERE name <> %s"
+    )
+
+    assert sql == snapshot("tutorial_buyers_cte.sql")
+    assert shop.execute(sql, (*buyers.params, "Grace")).fetchall() == [("Ada",)]
+
+
+# ------------------------------------------------ two-orientation and rel-only groups
+
+
+def test_two_undirected_join_table_hops_scope_every_alias(
+    people: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = FRIENDSHIP.to_sql("MATCH (a:Person)-[:FRIEND]-(b:Person)-[:FRIEND]-(c:Person) RETURN a")
+
+    # The second friendship cannot name the still-unjoined third person: it is cross joined and
+    # gets its ON from that join instead.
+    assert query.sql.count("CROSS JOIN") == 1
+    # Person 4 has no friendship at all.
+    assert keys(people, query) == [(1,), (2,), (3,)]
+
+
+def test_an_undirected_edge_over_a_cross_joined_pair_is_valid(
+    people: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = FRIENDSHIP.to_sql("MATCH (p1:Person)-[:FRIEND]-(p2:Person), (t:Person) RETURN t")
+
+    assert keys(people, query) == [(1,), (2,), (3,), (4,)]
+
+
+def test_an_undirected_foreign_key_chain_keeps_its_aliases_in_scope(
+    people: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = FRIENDSHIP.to_sql(
+        "MATCH (x:Person), (t:Person), (b:Person)-[:KNOWS]-(c:Person), "
+        "(x:Person)-[:KNOWS]-(b:Person) RETURN t"
+    )
+
+    assert keys(people, query) == [(1,), (2,), (3,), (4,)]
+
+
+def test_self_loop_uniqueness_stays_inside_its_exists(
+    people: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    people.execute("INSERT INTO friendship VALUES (3, 3, 1990)")
+    query = FRIENDSHIP.to_sql("MATCH (a:Person)-[:FRIEND]->(a)-[:FRIEND]->(a) RETURN a")
+
+    # Both occurrences read the same friendship row, so no row can satisfy the pair.
+    assert query.sql.count(") <> (") == 1
+    assert query.sql.index(") <> (") > query.sql.index("EXISTS (")
+    assert keys(people, query) == []
+
+
+def test_a_rel_only_group_keeps_the_relationship_property(
+    people: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    people.execute("INSERT INTO friendship VALUES (3, 3, 1990), (4, 4, 2020)")
+
+    recent = FRIENDSHIP.to_sql("MATCH (a:Person)-[r:FRIEND {since: 2020}]->(a) RETURN a")
+    old = FRIENDSHIP.to_sql("MATCH (a:Person)-[r:FRIEND {since: 1990}]->(a) RETURN a")
+    future = FRIENDSHIP.to_sql("MATCH (a:Person)-[r:FRIEND {since: 2021}]->(a) RETURN a")
+
+    assert recent.params == (2020,)
+    assert keys(people, recent) == [(4,)]
+    assert keys(people, old) == [(3,)]
+    assert keys(people, future) == []
+
+
+def test_uniqueness_between_the_same_row_is_false(
+    shop: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = STAFF.to_sql("MATCH (o1:Employee)-[:MANAGES]->(p)<-[:MANAGES]-(o2:Employee) RETURN o1")
+
+    # Both occurrences can only bind the report's row, so the pair is unsatisfiable.
+    assert "FALSE" in query.sql
+    assert ") <> (" not in query.sql
+    assert keys(shop, query) == []
+
+
+def test_undirected_foreign_key_occurrences_compare_the_rows_they_use(
+    people: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = FRIENDSHIP.to_sql("MATCH (a:Person)-[:KNOWS]-(b:Person)-[:KNOWS]-(a) RETURN a")
+
+    # Either person's row can be the relationship, so each occurrence gets its own alias.
+    assert '(r1."id") <> (r2."id")' in query.sql
+    # 1-2 and 2-3 are one row each: going there and back would reuse it.
+    assert keys(people, query) == []
+
+    # Now 1 and 2 know each other through two rows, one in each person's table row.
+    people.execute("UPDATE person SET knows_id = 2 WHERE id = 1")
+    assert keys(people, query) == [(1,), (2,)]
+
+
+def test_an_undirected_foreign_key_chain_needs_two_distinct_rows(
+    people: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = FRIENDSHIP.to_sql("MATCH (x:Person)-[:KNOWS]-(a:Person)-[:KNOWS]-(y:Person) RETURN a")
+
+    # Person 2 sits between rows 2 (knows 1) and 3 (knows 2); 1 and 3 have one row each, which
+    # x and y cannot both use; 4 knows nobody.
+    assert keys(people, query) == [(2,)]
+
+
+def test_uniqueness_across_a_target_self_loop_shares_one_exists(
+    people: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    people.execute("INSERT INTO friendship VALUES (3, 3, 1990), (1, 1, 1991)")
+    query = FRIENDSHIP.to_sql("MATCH (t:Person)-[:FRIEND]->(t)-[:FRIEND]->(x:Person) RETURN t")
+
+    # The comparison names both friendship rows, so it lives once, where both are joined.
+    assert query.sql.count("EXISTS (") == 1
+    assert query.sql.count(") <> (") == 1
+    # 1 loops and also befriends 2; 3's only friendship is its loop, which cannot count twice;
+    # 2 has no loop.
+    assert keys(people, query) == [(1,)]
+
+
+# ---------------------------------------------------------------- orientation and nulls
+
+
+def test_a_null_foreign_key_is_never_a_relationship(
+    shop: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    forward = SHOP.to_sql("MATCH (c:Customer)-[:PLACED]->(o:Order) RETURN o")
+    reverse = SHOP.to_sql("MATCH (o:Order)<-[:PLACED]-(c:Customer) RETURN o")
+
+    assert keys(shop, forward) == [(10,), (11,)]
+    assert keys(shop, reverse) == [(10,), (11,)]
+
+    # Order 12 exists but names no customer, so it matches no customer at all.
+    assert shop.execute('SELECT count(*) FROM "order"').fetchone() == (3,)
+    ada = SHOP.to_sql("MATCH (c:Customer {name: 'Ada'})-[:PLACED]->(o:Order) RETURN o")
+    assert keys(shop, ada) == [(10,)]
+
+
+def test_a_wrong_direction_row_is_excluded(shop: psycopg.Connection[tuple[object, ...]]) -> None:
+    reports = STAFF.to_sql("MATCH (m:Employee)-[:MANAGES]->(r:Employee) RETURN r")
+    managers = STAFF.to_sql("MATCH (m:Employee)-[:MANAGES]->(r:Employee) RETURN m")
+    either_way = STAFF.to_sql("MATCH (a:Employee)-[:MANAGES]-(b:Employee) RETURN a")
+
+    assert keys(shop, reports) == [(2,), (4,)]
+    # Employee 4 has no report; 5 has neither a manager nor a report.
+    assert keys(shop, managers) == [(1,), (3,)]
+    assert keys(shop, either_way) == [(1,), (2,), (3,), (4,)]
+
+
+def test_another_edge_type_is_not_matched(shop: psycopg.Connection[tuple[object, ...]]) -> None:
+    mentored = STAFF.to_sql("MATCH (m:Employee)-[:MENTORS]->(r:Employee) RETURN r")
+    managed = STAFF.to_sql("MATCH (m:Employee)-[:MANAGES]->(r:Employee) RETURN r")
+
+    assert keys(shop, mentored) == [(2,)]
+    assert keys(shop, managed) == [(2,), (4,)]
+
+
+# ---------------------------------------------------------------- uniqueness
+
+
+def test_relationship_uniqueness_never_reuses_one_row(
+    shop: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = SHOP.to_sql(
+        "MATCH (o1:Order)-[:CONTAINS]->(p:Product)<-[:CONTAINS]-(o2:Order) RETURN o1"
+    )
+
+    # MUG is in orders 10 and 11, so both appear. BOOK is only in order 12: matching it would
+    # bind one order_line row twice, which uniqueness forbids.
+    assert keys(shop, query) == [(10,), (11,)]
+    assert ') <> (r2."order_id", r2."product_sku")' in query.sql
+
+
+# ---------------------------------------------------------------- join-table properties
+
+
+def test_an_inline_relationship_property_map_reads_the_join_table(
+    shop: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    two = SHOP.to_sql(
+        "MATCH (c:Customer)-[:PLACED]->(:Order)-[l:CONTAINS {quantity: 2}]->(p:Product) RETURN p"
+    )
+    five = SHOP.to_sql(
+        "MATCH (c:Customer)-[:PLACED]->(:Order)-[l:CONTAINS {quantity: 5}]->(p:Product) RETURN p"
+    )
+
+    # The map is an equality on order_line's own row, and that row is the only quantity named.
+    assert 'r1."quantity" = %s::bigint' in two.sql
+    assert two.sql.count('"quantity"') == 1
+    assert two.params == (2,)
+    # Order 10's MUG line holds 2; order 11's MUG line holds 1, so it cannot match.
+    assert keys(shop, two) == [("MUG",)]
+    assert keys(shop, five) == []
+
+
+def test_a_parameter_on_the_left_of_an_edge_property_comparison(
+    shop: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    text = "MATCH (o:Order)-[l:CONTAINS]->(p:Product) WHERE $q <= l.quantity RETURN p"
+    at_least_two = SHOP.to_sql(text, {"q": 2})
+    nothing = SHOP.to_sql(text, {"q": None})
+
+    # The flipped comparison keeps the column on the left, so the cast sees the column type.
+    assert 'r1."quantity" >= %s::bigint' in at_least_two.sql
+    assert at_least_two.params == (2,)
+    # Order 10's MUG (2) and order 12's BOOK (3); both LAMP and order 11's MUG are 1.
+    assert keys(shop, at_least_two) == [("BOOK",), ("MUG",)]
+    # A NULL parameter folds the comparison to NULL, which no row satisfies.
+    assert "NULL" in nothing.sql
+    assert nothing.params == ()
+    assert keys(shop, nothing) == []
+
+
+def test_a_keyed_join_table_exposes_one_property_row_per_relationship(
+    basket: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    text = "MATCH (o:Order)-[l:ADDED]->(p:Product) WHERE l.quantity = {} RETURN p"
+    two = BASKET.to_sql(text.format(2))
+    five = BASKET.to_sql(text.format(5))
+    missing = BASKET.to_sql(text.format(3))
+    single = BASKET.to_sql(text.format(4))
+
+    # The predicate reads basket_line's own row, so two lines for one (order, product) pair
+    # cannot multiply the target: only the matching line survives.
+    assert 'JOIN "basket_line" AS r1' in two.sql
+    assert 'r1."quantity" = %s::bigint' in two.sql
+    assert 'n1."quantity"' not in two.sql
+    assert 'n2."quantity"' not in two.sql
+    assert (two.params, five.params, missing.params, single.params) == ((2,), (5,), (3,), (4,))
+    assert keys(basket, two) == [("MUG",)]
+    assert keys(basket, five) == [("MUG",)]
+    assert keys(basket, missing) == []
+    # The second pair has a single line, so its one quantity still matches.
+    assert keys(basket, single) == [("LAMP",)]
+
+
+def test_an_unknown_edge_property_without_a_close_match_lists_the_declared_ones() -> None:
+    edge = Edge(
+        "ADDED",
+        ORDER,
+        PRODUCT,
+        source_columns="order_id",
+        target_columns="product_sku",
+        table="basket_line",
+        properties={"gift_wrap": bool, "quantity": int},
+    )
+    schema = Schema(nodes=[ORDER, PRODUCT], edges=[edge])
+
+    with pytest.raises(CypherSemanticError) as caught:
+        schema.to_sql("MATCH (o:Order)-[l:ADDED]->(p:Product) WHERE l.zzz = 1 RETURN p")
+
+    # `zzz` is not close to any declared property, so the hint teaches the declared ones.
+    assert caught.value.reason == "unknown property zzz on :ADDED"
+    assert caught.value.hint == "its properties: gift_wrap, quantity"
+
+    # A list longer than the 63-byte hint cap is truncated with an ellipsis, never cut mid-char.
+    wide = Edge(
+        "ADDED",
+        ORDER,
+        PRODUCT,
+        source_columns="order_id",
+        target_columns="product_sku",
+        table="basket_line",
+        properties={
+            "gift_wrap": bool,
+            "quantity": int,
+            "requested_delivery_date": str,
+            "gift_message": str,
+        },
+    )
+    with pytest.raises(CypherSemanticError) as caught_long:
+        Schema(nodes=[ORDER, PRODUCT], edges=[wide]).to_sql(
+            "MATCH (o:Order)-[l:ADDED]->(p:Product) WHERE l.zzz = 1 RETURN p"
+        )
+
+    hint = caught_long.value.hint
+    assert hint == "its properties: gift_wrap, quantity, requested_delivery_date\u2026"
+    assert len(hint.encode("utf-8")) == 63
+
+
+# ---------------------------------------------------------------- groups and parameters
+
+
+def test_disconnected_pattern_parts_are_separate_exists_groups(
+    shop: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    connected = SHOP.to_sql("MATCH (c:Customer), (o:Order) RETURN c")
+    absent = SHOP.to_sql("MATCH (c:Customer), (g:Ghost) RETURN c")
+
+    assert connected.sql.count("EXISTS (") == 1
+    assert keys(shop, connected) == [(1,), (2,), (3,), (4,)]
+    assert keys(shop, absent) == [(1,), (2,), (3,), (4,)]
+
+    shop.execute("DELETE FROM ghost")
+    assert keys(shop, absent) == []
+
+
+def test_parameters_follow_the_text_across_two_exists_groups(
+    shop: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = SHOP.to_sql(
+        "MATCH (c:Customer {country: $country})-[:PLACED]->(:Order)-[:CONTAINS]->"
+        "(:Product {sku: $sku}), (c)-[:WROTE]->(:Review {note: $note}) RETURN c",
+        {"country": "FR", "sku": "MUG", "note": "gift"},
+    )
+
+    assert query.params == ("FR", "MUG", "gift")
+    assert query.sql.count("EXISTS (") == 2
+    assert query.sql.count("%s") == len(query.params)
+    # Ada is French, bought a MUG and wrote a 'gift' review; Grace is not French.
+    assert keys(shop, query) == [(1,)]
