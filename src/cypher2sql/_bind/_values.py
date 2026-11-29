@@ -198,6 +198,7 @@ def _fold_string(
                 f"parameter {bounded_text(side.shown)} is not a valid str",
                 query=text,
                 span=side.span,
+                hint=_property_type_hint(str),
             )
     if not isinstance(left.value, str) or not isinstance(right.value, str):
         return ConstValue.NULL
@@ -616,6 +617,7 @@ class _Values(_BindBase):
             f"parameter {bounded_text(source.shown)} is not a valid str",
             query=self._text,
             span=source.span,
+            hint=_property_type_hint(str),
         )
 
     def _has_label(self, operand: Var, label: Name) -> BExpr:

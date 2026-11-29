@@ -19,6 +19,8 @@ _QUERY_LINE_LIMIT = 120
 _LEADING_CONTEXT = 24
 _ELLIPSIS = "\u2026"
 _MAX_SUGGESTION_BYTES = 63
+#: The whole `str(SchemaError)`, so no declaration can make a message caller-sized.
+_MAX_SCHEMA_MESSAGE_BYTES = 200
 _MAX_DISTANCE = 3
 _CONTROL_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
 # Line separators and bidi controls can forge a message line or reorder what follows, so they
@@ -33,6 +35,11 @@ class Cypher2SQLError(Exception):
 
 class SchemaError(Cypher2SQLError):
     """`Schema(...)` rejected a declaration, or a declaration rejected itself."""
+
+    def __init__(self, message: str) -> None:
+        # One escaped line within the documented whole-message budget: a declared name can make
+        # the message name itself, never decide its length or forge a second line.
+        super().__init__(bounded_text(message, budget=_MAX_SCHEMA_MESSAGE_BYTES))
 
 
 class QueryError(Cypher2SQLError):
@@ -220,17 +227,19 @@ def bounded_names(
     *,
     prefix: str = "",
     lead: str = "",
+    separator: str = ", ",
     budget: int = _MAX_SUGGESTION_BYTES,
 ) -> str:
     """Declared names in declaration order, inside a hint budget of UTF-8 bytes.
 
-    `lead` introduces the list and `prefix` is written before each name (e.g. `:`). Names are
-    kept whole; a list that does not fit ends with an ellipsis instead of being cut mid-name.
+    `lead` introduces the list, `prefix` is written before each name (e.g. `:`) and `separator`
+    joins them. Names are kept whole; a list that does not fit ends with an ellipsis instead of
+    being cut mid-name.
     """
     items = [f"{prefix}{name}" for name in names]
     if not items:
         return ""
-    listed = f"{lead}{', '.join(items)}"
+    listed = f"{lead}{separator.join(items)}"
     if len(listed.encode("utf-8", errors="ignore")) <= budget:
         return listed
     ellipsis = len(_ELLIPSIS.encode("utf-8"))
@@ -240,12 +249,14 @@ def bounded_names(
     kept: list[str] = []
     size = lead_size
     for item in items:
-        added = len(item.encode("utf-8", errors="ignore")) + (2 if kept else 0)
+        added = len(item.encode("utf-8", errors="ignore")) + (
+            len(separator.encode("utf-8", errors="ignore")) if kept else 0
+        )
         if size + added + ellipsis > budget:
             break
         kept.append(item)
         size += added
-    return f"{lead}{', '.join(kept)}{_ELLIPSIS}"
+    return f"{lead}{separator.join(kept)}{_ELLIPSIS}"
 
 
 def did_you_mean(token: str, candidates: Iterable[str], *, prefix: str = "") -> str | None:

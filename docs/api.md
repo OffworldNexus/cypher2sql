@@ -511,6 +511,81 @@ shown within the same hint budget (a long list is cut with `…`). An unknown la
 property hint lists what the schema declares — or the size clause when the name is over 63 bytes; a
 missing variable or parameter gets its own static hint. Control characters in the shown line are
 escaped, so the carets stay under the token.
+
+### Error catalog
+Every message below is pinned by `tests/test_error_catalog.py`: the type, a stable case id (its
+pytest id), the hint shape (`none`, or a regular expression), and an example that also runs in
+`make check`. The examples share the schema declared at the top of this page.
+<!-- error-catalog -->
+| Type | Case | Hint | Example |
+|---|---|---|---|
+| `CypherSyntaxError` | `expected-token` | none | `shop.to_sql("MATCH (c:Customer RETURN c")` |
+| `CypherSemanticError` | `unknown-label` | `^did you mean :Customer\?$` | `shop.to_sql("MATCH (c:Custmer) RETURN c")` |
+| `CypherSemanticError` | `unknown-property` | `^did you mean country\?$` | `shop.to_sql("MATCH (c:Customer {countri: 'FR'}) RETURN c")` |
+| `CypherSemanticError` | `unknown-variable` | `^declare it in MATCH$` | `shop.to_sql("MATCH (c:Customer) RETURN x")` |
+| `CypherSemanticError` | `ambiguous-node-type` | `^add a label$` | `shop.to_sql("MATCH (c) RETURN c")` |
+| `CypherSemanticError` | `unknown-relationship` | `^relationship types: :PLACED$` | `edged.to_sql("MATCH (c:Customer)-[:LIKES]->(o:Order) RETURN c")` |
+| `UnsupportedCypherError` | `unsupported-write` | none | `shop.to_sql("CREATE (c:Customer {name: 'Ada'})")` |
+| `UnsupportedCypherError` | `unsupported-order` | `^the result is a key set: order by` | `shop.to_sql("MATCH (c:Customer) RETURN c ORDER BY c.name")` |
+| `UnsupportedCypherError` | `mixed-property-types` | `^PostgreSQL compares the pair through double precision` | `mixed.to_sql("MATCH (p:Product) WHERE p.price = p.weight RETURN p")` |
+| `ParameterError` | `missing-parameter` | `^pass it in params: to_sql` | `shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c")` |
+| `ParameterError` | `parameter-type` | `^pass a str with no NUL or surrogate$` | `shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c", {"country": b"SECRET"})` |
+| `ParameterError` | `selector-unknown-label` | `^labels: :Customer, :Order$` | `shop.to_sql("MATCH (c:$kind) RETURN c", {"kind": "Xyzzy"})` |
+| `LimitExceededError` | `query-too-long` | none | `limited.to_sql("MATCH (c:Customer) RETURN c")` |
+| `LimitExceededError` | `nesting-too-deep` | none | `nested.to_sql("MATCH (c:Customer) WHERE (((c.name = 'x'))) RETURN c")` |
+| `SchemaError` | `edge-no-side` | none | `Edge("PLACED", customer, order)` |
+| `SchemaError` | `invalid-identifier` | none | `Node("a" * 4096, table="t", key="id")` |
+| `SchemaError` | `duplicate-label` | none | `Schema(nodes=[customer, customer])` |
+| `SchemaError` | `limits-not-positive` | none | `Limits(max_query_length=0)` |
+<!-- /error-catalog -->
+```python
+from cypher2sql import Column, Cypher2SQLError, Edge, Limits, Node, QueryError, Schema
+
+
+def show_error(run):
+    try:
+        run()
+    except Cypher2SQLError as error:
+        reason = error.reason if isinstance(error, QueryError) else str(error)
+        print(f"{type(error).__name__}: {reason}")
+
+
+show_error(lambda: shop.to_sql("MATCH (c:Customer RETURN c"))
+show_error(lambda: shop.to_sql("MATCH (c:Custmer) RETURN c"))
+show_error(lambda: shop.to_sql("MATCH (c:Customer {countri: 'FR'}) RETURN c"))
+show_error(lambda: shop.to_sql("MATCH (c:Customer) RETURN x"))
+show_error(lambda: shop.to_sql("MATCH (c) RETURN c"))
+
+placed = Edge("PLACED", customer, order, source_columns="customer_id")
+edged = Schema(nodes=[customer, order], edges=[placed])
+show_error(lambda: edged.to_sql("MATCH (c:Customer)-[:LIKES]->(o:Order) RETURN c"))
+
+show_error(lambda: shop.to_sql("CREATE (c:Customer {name: 'Ada'})"))
+show_error(lambda: shop.to_sql("MATCH (c:Customer) RETURN c ORDER BY c.name"))
+
+product = Node(
+    "Product",
+    table="product",
+    key="sku",
+    properties={"price": Column("price_cents", int), "weight": Column("weight_grams", float)},
+)
+mixed = Schema(nodes=[product])
+show_error(lambda: mixed.to_sql("MATCH (p:Product) WHERE p.price = p.weight RETURN p"))
+
+show_error(lambda: shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c"))
+show_error(lambda: shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c", {"country": b"SECRET"}))
+show_error(lambda: shop.to_sql("MATCH (c:$kind) RETURN c", {"kind": "Xyzzy"}))
+
+limited = Schema(nodes=[customer, order], limits=Limits(max_query_length=10))
+nested = Schema(nodes=[customer, order], limits=Limits(max_nesting=2))
+show_error(lambda: limited.to_sql("MATCH (c:Customer) RETURN c"))
+show_error(lambda: nested.to_sql("MATCH (c:Customer) WHERE (((c.name = 'x'))) RETURN c"))
+
+show_error(lambda: Edge("PLACED", customer, order))
+show_error(lambda: Node("a" * 4096, table="t", key="id"))
+show_error(lambda: Schema(nodes=[customer, customer]))
+show_error(lambda: Limits(max_query_length=0))
+```
 ```python
 from cypher2sql import ParameterError
 
@@ -526,6 +601,7 @@ missing parameter $country (line 1, column 29)
 hint: pass it in params: to_sql(cypher, {"country": ...})
 ```
 `SchemaError` messages start with the declaration (`Schema`, `Node Customer`, `Edge PLACED (Customer -> Order)`, `Column price` or `Limits`).
+Every declared name in one is escaped and cut to the same 63-byte budget, and the whole message is one line of at most 200 characters.
 `Node`, `Edge`, `Column` raise it for: an edge naming neither side, both without `table`, or one plus `table`; column counts
 differing from the referenced key; an empty key, label or type; an unsupported property type; a table/column name that is empty,
 over 63 UTF-8 bytes, has NUL or `%`, or is not valid UTF-8 text (a surrogate), and a label or type

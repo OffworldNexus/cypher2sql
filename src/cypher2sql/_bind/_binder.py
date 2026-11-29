@@ -275,21 +275,21 @@ class _Binder(_Predicates):
                 page_value = source.value
                 if type(page_value) is not int:
                     raise ParameterError(
-                        f"parameter {source.shown} must be an integer",
+                        f"parameter {bounded_text(source.shown)} must be an integer",
                         query=self._text,
                         span=span,
                         hint="pass a non-negative int for SKIP or LIMIT",
                     )
                 if page_value < 0:
                     raise ParameterError(
-                        f"parameter {source.shown} must be non-negative",
+                        f"parameter {bounded_text(source.shown)} must be non-negative",
                         query=self._text,
                         span=span,
                         hint="a page value is zero or more",
                     )
                 if page_value > _INT64_MAX:
                     raise ParameterError(
-                        f"parameter {source.shown} is beyond bigint",
+                        f"parameter {bounded_text(source.shown)} is beyond bigint",
                         query=self._text,
                         span=span,
                         hint=f"pass at most {_INT64_MAX}",

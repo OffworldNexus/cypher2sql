@@ -22,9 +22,10 @@ from cypher2sql import (
     ParameterError,
     QueryError,
     Schema,
+    SchemaError,
     UnsupportedCypherError,
 )
-from cypher2sql._errors import _pointer
+from cypher2sql._errors import _MAX_SCHEMA_MESSAGE_BYTES, _pointer
 from cypher2sql._lexer import _InterpolationLike
 
 CUSTOMER = Node("Customer", table="customer", key="id", properties={"name": str, "country": str})
@@ -218,7 +219,7 @@ def test_a_parameter_with_a_nul_is_rejected_without_echoing_it() -> None:
 
     assert type(error) is ParameterError
     assert "\x00" not in str(error)
-    assert error.hint is None
+    assert error.hint == "pass a str with no NUL or surrogate"
 
 
 def test_a_non_mapping_params_is_a_clear_type_error() -> None:
@@ -425,6 +426,165 @@ def test_a_control_character_before_the_span_cannot_forge_the_caret_line() -> No
     start = lines[2].index("^")
     assert lines[1][start:] == "mystery"
     assert lines[2][start:] == "^" * len("mystery")
+
+
+# ---------------------------------------------------------------- the 4 KiB position audit
+
+#: A query-derived name is injected in every position that reaches a message. The static text
+#: around it may vary, but the echo must be the 63-byte-bounded one: no 64-byte run, no
+#: multi-line message, and a fixed ceiling independent of the injected name.
+_AUDIT_BUDGET = 160
+AUDIT_NAME = "z" * 4_096
+
+
+def assert_position_audit(error: QueryError) -> None:
+    assert error.reason
+    assert "\n" not in error.reason
+    assert AUDIT_NAME not in error.reason
+    assert "z" * 64 not in error.reason
+    assert len(error.reason) <= _AUDIT_BUDGET
+    hint = error.hint or ""
+    assert "\n" not in hint
+    assert AUDIT_NAME not in hint
+    assert "z" * 64 not in hint
+    assert len(hint) <= _AUDIT_BUDGET
+
+
+@pytest.mark.parametrize(
+    ("query", "params", "schema"),
+    [
+        pytest.param(f"MATCH (c:{AUDIT_NAME}) RETURN c", None, SHOP, id="label"),
+        pytest.param(
+            f"MATCH (c:Customer)-[:{AUDIT_NAME}]->(o:Order) RETURN c",
+            None,
+            EDGED,
+            id="relationship-type",
+        ),
+        pytest.param(
+            f"MATCH (c:Customer {{{AUDIT_NAME}: 'FR'}}) RETURN c",
+            None,
+            SHOP,
+            id="property-map",
+        ),
+        pytest.param(
+            f"MATCH (c:Customer) WHERE c.{AUDIT_NAME} = 'FR' RETURN c",
+            None,
+            SHOP,
+            id="property-where",
+        ),
+        pytest.param(f"MATCH (c:Customer) RETURN {AUDIT_NAME}", None, SHOP, id="variable"),
+        pytest.param("MATCH (c:$kind) RETURN c", {"kind": AUDIT_NAME}, SHOP, id="selector-label"),
+        pytest.param(
+            "MATCH (c:Customer)-[:$rel]->(o:Order) RETURN c",
+            {"rel": AUDIT_NAME},
+            EDGED,
+            id="selector-type",
+        ),
+        pytest.param(
+            f"MATCH (c:Customer)-[{AUDIT_NAME}:PLACED]->(o:Order) "
+            f"MATCH (o)-[{AUDIT_NAME}:PLACED]->(c) RETURN c",
+            None,
+            EDGED,
+            id="relationship-name",
+        ),
+        pytest.param(
+            f"MATCH (c:Customer) MATCH (c:{AUDIT_NAME}) RETURN c",
+            None,
+            SHOP,
+            id="label-reuse-hint",
+        ),
+        pytest.param(
+            f"MATCH (c:Customer)-[:PLACED*0..0]->(o:{AUDIT_NAME}) RETURN c",
+            None,
+            EDGED,
+            id="zero-length-labels",
+        ),
+        pytest.param(
+            f"MATCH (c:Customer) RETURN c LIMIT ${AUDIT_NAME}",
+            {AUDIT_NAME: 1.5},
+            SHOP,
+            id="page-parameter",
+        ),
+        pytest.param(
+            f"MATCH (c:Customer {{country: ${AUDIT_NAME}}}) RETURN c",
+            None,
+            SHOP,
+            id="property-parameter",
+        ),
+    ],
+)
+def test_a_4kb_name_in_every_position_stays_inside_the_message_budget(
+    query: str,
+    params: dict[str, object] | None,
+    schema: Schema,
+) -> None:
+    assert_position_audit(error_of(query, params, schema))
+
+
+def test_a_declared_name_with_a_control_character_is_escaped_in_a_hint() -> None:
+    hostile = Schema(nodes=[Node("bad\nlabel", table="t", key="id"), CUSTOMER])
+
+    error = error_of("MATCH (c:Xyzzy) RETURN c", schema=hostile)
+
+    assert type(error) is CypherSemanticError
+    assert "\n" not in error.reason
+    assert "\n" not in (error.hint or "")
+    assert "bad\\nlabel" in error.reason or "bad\\nlabel" in (error.hint or "")
+
+
+def test_a_declared_name_list_stays_inside_the_hint_budget() -> None:
+    names = [f"L{index:02d}" + "x" * 58 for index in range(40)]
+    schema = Schema(
+        nodes=[Node(name, table=f"t{index}", key="id") for index, name in enumerate(names)]
+    )
+
+    error = error_of("MATCH (c:Nope) RETURN c", schema=schema)
+
+    assert type(error) is CypherSemanticError
+    assert error.hint is not None
+    assert len(error.hint.encode("utf-8")) <= 63
+    assert error.hint.endswith("\u2026")
+
+
+# ---------------------------------------------------------------- bounded schema messages
+
+
+def test_a_4kb_declared_label_is_one_bounded_schema_line() -> None:
+    huge = "z" * 4_096
+
+    with pytest.raises(SchemaError) as caught:
+        Node(huge, table="t", key="id")
+
+    message = str(caught.value)
+    assert huge not in message
+    assert "z" * 64 not in message
+    assert "\u2026" in message
+    assert "\n" not in message
+    assert len(message) <= _MAX_SCHEMA_MESSAGE_BYTES
+
+
+def test_a_control_character_in_a_declared_name_stays_one_schema_line() -> None:
+    with pytest.raises(SchemaError) as caught:
+        Node("bad\nlabel\x1b" + "z" * 64, table="t", key="id")
+
+    message = str(caught.value)
+    assert "\n" not in message
+    assert "\x1b" not in message
+    assert "bad\\nlabel\\x1b" in message
+    assert len(message) <= _MAX_SCHEMA_MESSAGE_BYTES
+
+
+def test_a_key_column_name_is_bounded_and_escaped_in_a_schema_error() -> None:
+    huge = "k\n" * 2_048
+
+    with pytest.raises(SchemaError) as caught:
+        Node("Node", table="t", key=huge)
+
+    message = str(caught.value)
+    assert huge not in message
+    assert "\n" not in message
+    assert "k\\n" in message
+    assert len(message) <= _MAX_SCHEMA_MESSAGE_BYTES
 
 
 # ---------------------------------------------------------------- the shown line window

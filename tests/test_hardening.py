@@ -318,18 +318,16 @@ def test_a_declared_name_of_64_bytes_is_rejected_not_truncated(
         make()
 
 
-def test_two_names_differing_only_at_byte_64_raise_separately_instead_of_colliding() -> None:
+def test_names_differing_only_after_the_echo_budget_are_still_rejected() -> None:
     first, second = "a" * 63 + "1", "a" * 63 + "2"
-    messages: list[str] = []
     for name in (first, second):
         with pytest.raises(SchemaError) as caught:
             Node(name, table="t", key="id")
-        messages.append(str(caught.value))
-    # The label is echoed in full, so each failure names its own 64-byte input: had either been
-    # truncated to 63 bytes, both would have "succeeded" as the same name.
-    assert first in messages[0]
-    assert second in messages[1]
-    assert messages[0] != messages[1]
+        message = str(caught.value)
+        # Validation sees every byte, so neither 64-byte name is accepted; the echo is bounded,
+        # so the message names the size rather than the whole input.
+        assert "label is 64 bytes" in message
+        assert "a" * 64 not in message
     assert Node("a" * 63, table="t", key="id").label == "a" * 63
 
 

@@ -27,6 +27,7 @@ from cypher2sql._errors import (
     ParameterError,
     Span,
     UnsupportedCypherError,
+    bounded_names,
     bounded_text,
 )
 from cypher2sql._infer import _columns
@@ -84,7 +85,7 @@ class _Patterns(_Values):
                 f"variable {bounded_text(name.text)} is already :{bound.node_type.label}",
                 query=self._text,
                 span=label.span,
-                hint=f"use another variable for the :{label.text} node",
+                hint=f"use another variable for the :{bounded_text(label.text)} node",
             )
         return bound
 
@@ -318,7 +319,10 @@ class _Patterns(_Values):
                 if node_slot.pattern.var is not None
                 else "the pattern"
             )
-            listed = " or ".join(f":{node.label}" for node in candidates) or "none declared"
+            listed = (
+                bounded_names((node.label for node in candidates), prefix=":", separator=" or ")
+                or "none declared"
+            )
             raise CypherSemanticError(
                 f"cannot tell which node type {subject} is: {listed}",
                 query=self._text,
@@ -449,7 +453,9 @@ class _Patterns(_Values):
                 if slot.pattern.var is not None
                 else "the relationship"
             )
-            listed = " or ".join(f":{edge.type}" for edge in _unique_types(allowed))
+            listed = bounded_names(
+                (edge.type for edge in _unique_types(allowed)), prefix=":", separator=" or "
+            )
             raise CypherSemanticError(
                 f"cannot tell which relationship type {subject} is: {listed}",
                 query=self._text,
@@ -591,7 +597,8 @@ class _Patterns(_Values):
             if slot.label is not None and slot.label.text != label.text:
                 raise CypherSemanticError(
                     "a zero-length path makes both ends one node, but "
-                    f":{slot.label.text} and :{label.text} are different node types",
+                    f":{bounded_text(slot.label.text)} and :{bounded_text(label.text)} are "
+                    "different node types",
                     query=self._text,
                     span=label.span,
                     hint="give both ends the same label, or use a bound of at least one hop",

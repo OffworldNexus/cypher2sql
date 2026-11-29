@@ -12,7 +12,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, cast, get_args, runtime_checkable
 from uuid import UUID
 
-from ._errors import SchemaError
+from ._errors import SchemaError, bounded_text
 from ._lexer import _TemplateLike, lex
 from ._limits import Limits, _copy_limits
 
@@ -166,7 +166,7 @@ class Node:
         if not key_columns:
             raise SchemaError(f"{prefix}: key must not be empty")
         for column in key_columns:
-            _require_identifier(column, f'key column "{column}"', prefix)
+            _require_identifier(column, f'key column "{_shown(column)}"', prefix)
         object.__setattr__(self, "label", label)
         object.__setattr__(self, "table", table)
         object.__setattr__(self, "key", key_columns)
@@ -205,8 +205,8 @@ class Edge:
         target_columns = _column_tuple(target_columns, "target_columns", prefix)
         if not source_columns and not target_columns:
             raise SchemaError(
-                f"{prefix}: name source_columns (foreign key in {target.label}'s table), "
-                f"target_columns (foreign key in {source.label}'s table), or both with "
+                f"{prefix}: name source_columns (foreign key in {_shown(target.label)}'s table), "
+                f"target_columns (foreign key in {_shown(source.label)}'s table), or both with "
                 "table= (join table)"
             )
         table, source_columns, target_columns = _resolve_table(
@@ -214,9 +214,9 @@ class Edge:
         )
         _require_identifier(table, "table", prefix)
         for column in source_columns:
-            _require_identifier(column, f'source_columns entry "{column}"', prefix)
+            _require_identifier(column, f'source_columns entry "{_shown(column)}"', prefix)
         for column in target_columns:
-            _require_identifier(column, f'target_columns entry "{column}"', prefix)
+            _require_identifier(column, f'target_columns entry "{_shown(column)}"', prefix)
         _require_same_width(prefix, "source_columns", source_columns, source)
         _require_same_width(prefix, "target_columns", target_columns, target)
         if key is None:
@@ -226,7 +226,7 @@ class Edge:
         if not key_columns:
             raise SchemaError(f"{prefix}: key must not be empty")
         for column in key_columns:
-            _require_identifier(column, f'key column "{column}"', prefix)
+            _require_identifier(column, f'key column "{_shown(column)}"', prefix)
         object.__setattr__(self, "type", type)
         object.__setattr__(self, "source", source)
         object.__setattr__(self, "target", target)
@@ -307,7 +307,7 @@ class Schema:
         labels: set[str] = set()
         for node in copied_nodes:
             if node.label in labels:
-                raise SchemaError(f"Schema: duplicate node label {node.label}")
+                raise SchemaError(f"Schema: duplicate node label {_shown(node.label)}")
             labels.add(node.label)
         copied_by_identity = {
             id(original): copy for original, copy in zip(declared_nodes, copied_nodes, strict=True)
@@ -318,7 +318,9 @@ class Schema:
             source = copied_by_identity.get(id(edge.source))
             target = copied_by_identity.get(id(edge.target))
             if source is None or target is None:
-                raise SchemaError(f"Schema: edge {edge.type} has an endpoint that is not in nodes")
+                raise SchemaError(
+                    f"Schema: edge {_shown(edge.type)} has an endpoint that is not in nodes"
+                )
             copied = Edge(
                 edge.type,
                 source,
@@ -332,8 +334,8 @@ class Schema:
             identity = (copied.type, source.label, target.label)
             if identity in identities:
                 raise SchemaError(
-                    f"Schema: duplicate edge {copied.type} between "
-                    f"{source.label} and {target.label}"
+                    f"Schema: duplicate edge {_shown(copied.type)} between "
+                    f"{_shown(source.label)} and {_shown(target.label)}"
                 )
             identities.add(identity)
             copied_edges.append(copied)
@@ -390,12 +392,12 @@ def _resolve_table(
         if not source_columns:
             raise SchemaError(
                 f"{prefix}: table is implied by target_columns (the foreign key is in "
-                f'"{source.table}"); remove table='
+                f'"{_shown(source.table)}"); remove table='
             )
         if not target_columns:
             raise SchemaError(
                 f"{prefix}: table is implied by source_columns (the foreign key is in "
-                f'"{target.table}"); remove table='
+                f'"{_shown(target.table)}"); remove table='
             )
         return table, source_columns, target_columns
     if source_columns and target_columns:
@@ -412,7 +414,7 @@ def _require_same_width(prefix: str, what: str, columns: tuple[str, ...], node: 
     if len(columns) != len(node.key):
         raise SchemaError(
             f"{prefix}: {what} has {len(columns)} {_plural(len(columns))} but the key of "
-            f"{node.label} has {len(node.key)} {_plural(len(node.key))}"
+            f"{_shown(node.label)} has {len(node.key)} {_plural(len(node.key))}"
         )
 
 
@@ -490,7 +492,7 @@ def _require_property_type(property_type: object, prefix: str) -> None:
         return
     raise SchemaError(
         f"{prefix}: type must be one of {_PROPERTY_TYPE_HELP}, "
-        f"not {_property_type_label(property_type)}"
+        f"not {bounded_text(_property_type_label(property_type))}"
     )
 
 
@@ -498,14 +500,19 @@ def _plural(count: int) -> str:
     return "column" if count == 1 else "columns"
 
 
+def _shown(name: object) -> str:
+    """A declared name in a message: escaped and cut to the documented name budget."""
+    return bounded_text(name if isinstance(name, str) else repr(name))
+
+
 def _node_prefix(label: str) -> str:
-    return f"Node {label}" if label else "Node"
+    return f"Node {_shown(label)}" if label else "Node"
 
 
 def _edge_prefix(edge_type: str, source: NodeType, target: NodeType) -> str:
-    name = f"Edge {edge_type}" if edge_type else "Edge"
-    return f"{name} ({source.label} -> {target.label})"
+    name = f"Edge {_shown(edge_type)}" if edge_type else "Edge"
+    return f"{name} ({_shown(source.label)} -> {_shown(target.label)})"
 
 
 def _column_prefix(name: str) -> str:
-    return f"Column {name}" if name else "Column"
+    return f"Column {_shown(name)}" if name else "Column"

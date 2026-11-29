@@ -83,7 +83,9 @@ def _nan_fold(op: Op, column: BCol) -> BExpr:
 
 
 def _property_type_hint(declared: PropertyType) -> str | None:
-    """The one static hint an unfit numeric `$param` gets, per declared property type."""
+    """The one static hint an unfit `$param` gets, per declared property type."""
+    if declared is str:
+        return "pass a str with no NUL or surrogate"
     if declared in (int, float):
         return "pass an int in int64 range or a float"
     if declared is Decimal:

@@ -45,7 +45,14 @@ from cypher2sql._ast import (
 from cypher2sql._errors import SchemaError
 from cypher2sql._schema import quote_ident
 
-from ._graph import Graph, GraphError, GraphNode, GraphRel, GraphValue, parse_cypher
+from ._graph import (
+    Graph,
+    GraphError,
+    GraphNode,
+    GraphRel,
+    GraphValue,
+    parse_cypher,
+)
 from ._scope import Category
 
 UNLABELED = "_Unlabeled"

@@ -26,7 +26,7 @@ from types import MappingProxyType
 
 from cypher2sql import Limits
 from cypher2sql._ast import Create, Direction, ListLit, Lit, NodePat, Path, PropEntry, Query, RelPat
-from cypher2sql._errors import Cypher2SQLError, CypherSyntaxError
+from cypher2sql._errors import Cypher2SQLError, CypherSyntaxError, bounded_text
 from cypher2sql._lexer import tokenize
 from cypher2sql._parser import parse
 
@@ -199,6 +199,48 @@ def build_graph(statements: Sequence[str]) -> Graph:
     builder = _Builder()
     for statement in statements:
         builder.add(statement)
+    return builder.build()
+
+
+#: The most bytes one line of a setup diagnostic may use, so a caller-sized statement or reason
+#: cannot decide the failure line's length.
+SETUP_LINE_BUDGET = 200
+
+
+def bounded_first_line(text: str, *, budget: int = SETUP_LINE_BUDGET) -> str:
+    """The first line of `text`, escaped and cut to a UTF-8 byte budget."""
+    return bounded_text(text.splitlines()[0] if text else "", budget=budget)
+
+
+class SetupStatementError(GraphError):
+    """A ``having executed:`` statement the adapter cannot read, with its 1-based index.
+
+    ``index`` is the position among the scenario's setup steps. The message is one line: the
+    statement text and the reason are escaped and cut with ``bounded_text``, so a caller-sized
+    setup cannot decide the failure line's length.
+    """
+
+    index: int
+
+    def __init__(self, index: int, text: str, error: GraphError) -> None:
+        self.index = index
+        setup = bounded_text(text, budget=SETUP_LINE_BUDGET)
+        reason = bounded_first_line(str(error))
+        super().__init__(f"having executed #{index}: {setup}: {reason}", error.category)
+
+
+def build_setup(statements: Sequence[str]) -> Graph:
+    """Interpret each setup statement in order, naming the one that fails.
+
+    ``build_graph`` answers the same question for a whole list; this keeps the statement index
+    so a failure can point at the ``having executed:`` step that caused it.
+    """
+    builder = _Builder()
+    for index, text in enumerate(statements, start=1):
+        try:
+            builder.add(text)
+        except GraphError as error:
+            raise SetupStatementError(index, text, error) from error
     return builder.build()
 
 
