@@ -395,5 +395,32 @@ WHERE o1."found" IS NULL
 (12,) [(1,), (2,)]
 ```
 No row disappeared for a customer without order 12: the optional side contributes nothing, and the `LEFT JOIN LATERAL` still yields that customer's row. The group projects one `found` column, which is NULL exactly when it matched nothing — not the node's own columns — so `o IS NULL` reads `o1."found" IS NULL`. The `WHERE` written inside `OPTIONAL MATCH` filters that optional expansion only (`o.id = 12`), never the required rows; the later `MATCH (c)` gives the outer `WHERE` a clause to attach to, and that outer `WHERE` is what keeps only the customers the optional side missed. There is no `DISTINCT` here because `o IS NULL` pins the only optional group to its null row; a group left able to multiply rows adds it.
-**Coming before 0.1.0:** `WITH`, `EXISTS { ... }` and `NOT` patterns, `p.sku IN $skus`,
+
+## 13. Filter, then keep going
+`WITH` does what that dummy `MATCH (c)` did, in one clause: it starts a new variable scope, and a `WHERE` written after it filters the rows produced so far — including rows an `OPTIONAL MATCH` left missing. Edsger has never ordered anything, so `o IS NULL` keeps exactly him:
+```sql
+INSERT INTO customer VALUES (4, 'Edsger', 'NL');
+```
+```python
+never = shop.to_sql(
+    "MATCH (c:Customer) OPTIONAL MATCH (c)-[:PLACED]->(o:Order) "
+    "WITH c, o WHERE o IS NULL RETURN c"
+)
+print(never.sql)
+print(never.params, keys(never))
+```
+```text output
+SELECT n1."id"
+FROM "customer" AS n1
+LEFT JOIN LATERAL (
+  SELECT TRUE AS "found"
+  FROM "order" AS n2
+  WHERE n2."customer_id" = n1."id"
+) AS o1 ON TRUE
+WHERE o1."found" IS NULL
+() [(4,)]
+```
+The `WHERE` is a boundary, not a predicate pushed into the optional body: written inside the `OPTIONAL MATCH`, `o IS NULL` would filter the orders it found, match nothing for every customer and bring all four back. Outside, the optional side's `found` column decides, and since `o IS NULL` pins that group to its one null row no `DISTINCT` is needed.
+`WITH c, o` keeps exactly those variables; anything bound earlier is gone afterwards, and a later reference to it is a `CypherSemanticError` naming it. Rename with `WITH c AS customer` — the keys do not change — and chain clauses with another `WITH` to rebind again. `WITH DISTINCT` is accepted and does nothing: the result is a key set already. Only whole variables are supported for 0.1.0: aggregation, a function call, a property projection, `WITH *`, `ORDER BY`, `SKIP` and `LIMIT` raise `UnsupportedCypherError` with a hint. The `WHERE` after the `WITH` may also name variables bound before it — `WITH c WHERE o IS NULL` compiles and keeps the customers without orders.
+**Coming before 0.1.0:** `EXISTS { ... }` and `NOT` patterns, `p.sku IN $skus`,
 `STARTS WITH`, `ENDS WITH`, `CONTAINS`.

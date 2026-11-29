@@ -63,6 +63,7 @@ from ._ast import (
     Return,
     Selector,
     Var,
+    With,
     Xor,
 )
 from ._compare import (
@@ -139,6 +140,8 @@ from ._schema import (
 )
 
 _DECLARE_IN_MATCH = "declare it in MATCH"
+_DROPPED_BY_WITH = "it was dropped by WITH; list it there to keep it"
+_WITH_ITEMS_SEE_BEFORE = "a WITH item sees the scope before WITH; chain another WITH"
 _NOT_A_CONDITION = "a WHERE clause filters with a condition, e.g. n.prop = $value"
 _OPS: dict[Comparison, Op] = {
     Comparison.EQ: Op.EQ,
@@ -281,6 +284,8 @@ class _Binder:
         self._variables: dict[str, BNode] = {}
         self._rel_vars: dict[str, tuple[BRel | None, RelPat]] = {}
         self._optional_of: dict[str, int] = {}
+        # Names a `WITH` dropped: a later reference names the drop instead of blaming MATCH.
+        self._dropped: set[str] = set()
         # Groups a later mandatory clause forces to be present, whichever variable it names.
         self._present_groups: set[int] = set()
         self._used = 0
@@ -306,22 +311,7 @@ class _Binder:
     # ---------------------------------------------------------------- the query
 
     def bind(self, query: Query) -> Bound:
-        matches: list[Match] = []
         target_return: Return | None = None
-        for clause in query.clauses:
-            match clause:
-                case Create():
-                    raise UnsupportedCypherError(
-                        "CREATE is not supported yet", query=self._text, span=clause.span
-                    )
-                case Match():
-                    matches.append(clause)
-                case Return():
-                    target_return = clause
-        if target_return is None:
-            raise CypherSemanticError(
-                "a query must end with RETURN", query=self._text, span=query.span
-            )
         nodes: list[BNode] = []
         rels: list[BRel] = []
         inferred: list[BInferred] = []
@@ -331,8 +321,30 @@ class _Binder:
         wheres: list[BExpr] = []
         scopes: list[BScope] = []
         unsatisfiable = False
-        for clause_index, clause in enumerate(matches):
+        clause_index = 0
+        for clause in query.clauses:
+            match clause:
+                case Create():
+                    raise UnsupportedCypherError(
+                        "CREATE is not supported yet", query=self._text, span=clause.span
+                    )
+                case With():
+                    # A `WITH` is a variable-scope boundary, not a pattern clause: its `WHERE`
+                    # filters the rows produced so far, so it joins the outer `WHERE` and is
+                    # never folded into an optional expansion's body.
+                    filter_expr = self._with(clause)
+                    if not (
+                        isinstance(filter_expr, BConst) and filter_expr.value is ConstValue.TRUE
+                    ):
+                        wheres.append(filter_expr)
+                    continue
+                case Return():
+                    target_return = clause
+                    continue
+                case Match():
+                    pass
             self._clause = clause_index
+            clause_index += 1
             self._optional_group = len(scopes) if clause.optional else None
             rel_names = set(self._rel_vars)
             self._start_clause()
@@ -401,14 +413,13 @@ class _Binder:
         wheres.extend(
             BIsNull(BPresent(group), negated=True) for group in sorted(self._present_groups)
         )
+        if target_return is None:
+            raise CypherSemanticError(
+                "a query must end with RETURN", query=self._text, span=query.span
+            )
         target = self._variables.get(target_return.var.text)
         if target is None:
-            raise CypherSemanticError(
-                f"unknown variable {bounded_text(target_return.var.text)}",
-                query=self._text,
-                span=target_return.var.span,
-                hint=_DECLARE_IN_MATCH,
-            )
+            raise self._unknown_variable(target_return.var.text, target_return.var.span)
         if any(node.id == target.id for scope in scopes if scope.optional for node in scope.nodes):
             raise UnsupportedCypherError(
                 "cannot return a variable an OPTIONAL MATCH may leave unbound",
@@ -439,6 +450,83 @@ class _Binder:
             tuple(self._values),
             tuple(scopes),
         )
+
+    def _with(self, clause: With) -> BExpr:
+        """Apply one `WITH`: resolve its items, bind its filter, then commit the new scope.
+
+        Cypher evaluates a `WITH`'s `WHERE` against the names it projects *and* the names still
+        bound when the clause starts (the TCK's "WHERE sees a variable bound before but not after
+        WITH"), so the filter is bound over both; only the projected names survive it. A name
+        absent from the items is unbound afterwards, and a later reference is a semantic error
+        naming it. `DISTINCT` is accepted and changes nothing: the result is a key set already.
+        """
+        self._optional_group = None
+        kept_nodes: dict[str, BNode] = {}
+        kept_rels: dict[str, tuple[BRel | None, RelPat]] = {}
+        kept_optional: dict[str, int] = {}
+        projected: set[str] = set()
+        for item in clause.items:
+            source = item.name.text
+            target = (item.alias if item.alias is not None else item.name).text
+            if target in kept_nodes or target in kept_rels:
+                raise CypherSemanticError(
+                    f"variable {bounded_text(target)} is declared twice by WITH",
+                    query=self._text,
+                    span=(item.alias if item.alias is not None else item.name).span,
+                    hint="give each projected name its own variable",
+                )
+            node = self._variables.get(source)
+            if node is not None:
+                kept_nodes[target] = node
+            else:
+                relation = self._rel_vars.get(source)
+                if relation is None:
+                    raise self._unknown_variable(
+                        source, item.name.span, self._with_item_hint(source, projected)
+                    )
+                kept_rels[target] = relation
+            group = self._optional_of.get(source)
+            if group is not None:
+                kept_optional[target] = group
+            projected.add(target)
+        dropped = (set(self._variables) | set(self._rel_vars)) - set(kept_nodes) - set(kept_rels)
+        before = (self._variables, self._rel_vars, self._optional_of)
+        # A projected name replaces whatever it shadowed, in every scope map: an alias may take
+        # the name of a variable the WITH does not keep, and must not inherit its null-ness.
+        self._variables = {
+            name: node for name, node in self._variables.items() if name not in projected
+        } | kept_nodes
+        self._rel_vars = {
+            name: rel for name, rel in self._rel_vars.items() if name not in projected
+        } | kept_rels
+        self._optional_of = {
+            name: group for name, group in self._optional_of.items() if name not in projected
+        } | kept_optional
+        try:
+            where = (
+                self._condition(clause.where.expr)
+                if clause.where is not None
+                else BConst(ConstValue.TRUE)
+            )
+        finally:
+            self._variables, self._rel_vars, self._optional_of = before
+        self._variables = kept_nodes
+        self._rel_vars = kept_rels
+        self._optional_of = kept_optional
+        self._dropped |= dropped
+        self._dropped -= projected
+        return where
+
+    def _with_item_hint(self, source: str, projected: set[str]) -> str:
+        """Why a `WITH` item's name did not resolve.
+
+        The items read the scope the clause starts with, so a name only an earlier item of the
+        same `WITH` introduced (`WITH a AS b, b AS c`) is not visible to a later one; a name an
+        earlier `WITH` dropped keeps the drop's own hint.
+        """
+        if source in self._dropped:
+            return _DROPPED_BY_WITH
+        return _WITH_ITEMS_SEE_BEFORE if source in projected else _DECLARE_IN_MATCH
 
     def _pattern(self, clause: Match) -> _Parts:
         """Flatten, resolve and build one clause; the parts, names, trails and satisfiability."""
@@ -1311,6 +1399,9 @@ class _Binder:
                 span=name.span,
                 hint="give each node and relationship its own name",
             )
+        # A name a WITH dropped can be declared again by a later clause; from then on it is not
+        # a dropped name any more, so a later unknown reference gets the ordinary hint.
+        self._dropped.discard(name.text)
 
     # Long parameter list: one relationship step threads the whole build state.
     def _relationship(
@@ -1947,12 +2038,14 @@ class _Binder:
             raise self._unknown_variable(name, span)
         return node
 
-    def _unknown_variable(self, name: str, span: Span) -> CypherSemanticError:
+    def _unknown_variable(
+        self, name: str, span: Span, hint: str | None = None
+    ) -> CypherSemanticError:
+        """`hint` replaces the default one for a clause that resolves names its own way."""
+        if hint is None:
+            hint = _DROPPED_BY_WITH if name in self._dropped else _DECLARE_IN_MATCH
         return CypherSemanticError(
-            f"unknown variable {bounded_text(name)}",
-            query=self._text,
-            span=span,
-            hint=_DECLARE_IN_MATCH,
+            f"unknown variable {bounded_text(name)}", query=self._text, span=span, hint=hint
         )
 
     def _param_value(self, name: str, span: Span) -> _ValueSource:

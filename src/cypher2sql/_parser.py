@@ -15,6 +15,7 @@ from typing import Never, cast
 
 from ._ast import (
     And,
+    Clause,
     Cmp,
     Comparison,
     Create,
@@ -40,6 +41,8 @@ from ._ast import (
     Selector,
     Var,
     Where,
+    With,
+    WithItem,
     Xor,
 )
 from ._errors import (
@@ -69,7 +72,6 @@ _UNSUPPORTED_CLAUSES: dict[str, str] = {
     "UNION": "UNION",
     "UNWIND": "UNWIND",
     "USING": "USING",
-    "WITH": "WITH",
     "YIELD": "YIELD",
 }
 
@@ -81,6 +83,22 @@ _UNSUPPORTED_OPERATORS: dict[str, str] = {
 }
 
 _LITERAL_KEYWORDS = frozenset({"TRUE", "FALSE", "NULL"})
+_AGGREGATE_FUNCTIONS = frozenset(
+    {
+        "AVG",
+        "COLLECT",
+        "COUNT",
+        "MAX",
+        "MIN",
+        "PERCENTILECONT",
+        "PERCENTILEDISC",
+        "STDEV",
+        "STDEVP",
+        "SUM",
+    }
+)
+_WITH_ITEM_HINT = "WITH keeps whole variables: list them, optionally renaming one with AS"
+_WITH_ORDER_HINT = "filter with WHERE instead; a key set has no order or page in this compiler"
 _OPERATOR_KEYWORDS = frozenset(
     {"AND", "OR", "XOR", "NOT", "IS", "IN", "STARTS", "ENDS", "CONTAINS"}
 )
@@ -100,7 +118,7 @@ def parse(tokens: tuple[Token, ...], query: str, limits: Limits) -> Query:
     parsed = _Parser(tokens, query, limits).parse_query()
     for clause in parsed.clauses:
         if (
-            isinstance(clause, Match)
+            isinstance(clause, Match | With)
             and clause.where is not None
             and _depth_of(clause.where.expr) > limits.max_nesting
         ):
@@ -210,10 +228,12 @@ class _Parser:
     # ---------------------------------------------------------------- clauses
 
     def parse_query(self) -> Query:
-        clauses: list[Match | Return | Create] = []
+        clauses: list[Clause] = []
         while self._peek().kind is not TokenKind.EOF:
             if self._at_keyword("MATCH", "OPTIONAL"):
                 clauses.append(self._match())
+            elif self._at_keyword("WITH"):
+                clauses.append(self._with())
             elif self._at_keyword("CREATE"):
                 clauses.append(self._create())
             elif self._at_keyword("RETURN"):
@@ -260,6 +280,77 @@ class _Parser:
         start = self._advance()
         paths = tuple(self._paths())
         return Create(paths, (start.span[0], paths[-1].span[1]))
+
+    def _with(self) -> With:
+        """`WITH [DISTINCT] var [AS name], ... [WHERE expression]`.
+
+        Only whole variables survive a `WITH`: a projection, an aggregate, an ordering or a page
+        would change what the result is, so each is refused by name before it reaches the binder.
+        """
+        start = self._advance()
+        distinct = False
+        if self._at_keyword("DISTINCT"):
+            self._advance()
+            distinct = True
+        items = [self._with_item()]
+        while self._peek().kind is TokenKind.COMMA:
+            self._advance()
+            items.append(self._with_item())
+        self._reject_with_ordering()
+        where = self._where() if self._at_keyword("WHERE") else None
+        self._reject_with_ordering()
+        end = where.span[1] if where is not None else items[-1].span[1]
+        return With(tuple(items), where, distinct, (start.span[0], end))
+
+    def _with_item(self) -> WithItem:
+        token = self._peek()
+        if token.kind is TokenKind.STAR:
+            raise UnsupportedCypherError(
+                "WITH * is not supported yet",
+                query=self._query,
+                span=token.span,
+                hint=_WITH_ITEM_HINT,
+            )
+        var = self._name("a variable")
+        if self._peek().kind is TokenKind.LPAREN:
+            feature = (
+                "aggregation in WITH"
+                if var.text.upper() in _AGGREGATE_FUNCTIONS
+                else "a function call in WITH"
+            )
+            raise UnsupportedCypherError(
+                f"{feature} is not supported yet",
+                query=self._query,
+                span=var.span,
+                hint=_WITH_ITEM_HINT,
+            )
+        if self._peek().kind is TokenKind.DOT:
+            self._advance()
+            key = self._name("a property name")
+            raise UnsupportedCypherError(
+                "projecting a property in WITH is not supported yet",
+                query=self._query,
+                span=(var.span[0], key.span[1]),
+                hint="keep the variable itself and compare its property in WHERE",
+            )
+        alias = None
+        if self._at_keyword("AS"):
+            self._advance()
+            alias = self._name("a variable")
+        end = alias.span[1] if alias is not None else var.span[1]
+        return WithItem(var, alias, (var.span[0], end))
+
+    def _reject_with_ordering(self) -> None:
+        """`ORDER BY`/`SKIP`/`LIMIT` after `WITH` are out of the subset, with the reason."""
+        token = self._peek()
+        for word in ("ORDER", "SKIP", "LIMIT"):
+            if self._at_keyword(word):
+                raise UnsupportedCypherError(
+                    f"{_UNSUPPORTED_CLAUSES[word]} in WITH is not supported yet",
+                    query=self._query,
+                    span=token.span,
+                    hint=_WITH_ORDER_HINT,
+                )
 
     def _return(self) -> Return:
         start = self._advance()

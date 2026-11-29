@@ -275,6 +275,19 @@ The result is a key set, so `RETURN` of any variable an `OPTIONAL MATCH` introdu
 `UnsupportedCypherError`, even when a later mandatory `MATCH` requires it to be present: a null row is not a
 key set, so return the variable the optional side hangs off.
 
+`WITH` starts a new variable scope: `WITH a, b` keeps exactly those variables, `WITH a AS x` renames one, and
+`WITH` may be chained. A later clause referencing a variable the `WITH` did not keep — in `RETURN`,
+`WHERE` or a predicate — raises a `CypherSemanticError` naming it, with the span on the use; a later
+pattern may still declare a fresh variable of that name. A `WHERE` written after `WITH` filters the
+rows the query has produced so far — including rows an earlier `OPTIONAL MATCH` left NULL — and can
+name both the projected variables and the ones still bound when the clause starts. It is a real
+boundary: the conjunct joins the outer `WHERE` and is never folded into an optional expansion, so
+`WITH b WHERE b IS NULL` keeps the rows the optional side missed. `WITH DISTINCT` is accepted and is
+a no-op, because the result is already a key set.
+Only whole variables are supported: each item is a bound node or relationship variable, optionally `AS` a new
+name. Aggregation, a function call, a property projection, `WITH *`, `ORDER BY`, `SKIP` or `LIMIT` inside `WITH`
+raises `UnsupportedCypherError` with a hint.
+
 Missing labels and types are inferred (ambiguity is an error). A named relationship type must resolve to
 exactly one declared edge between the endpoints (either direction when undirected), else a
 `CypherSemanticError`. An untyped relationship first tries any declared edge joining the endpoints in the
@@ -284,7 +297,7 @@ single-relationship `--`, emitted as OR-of-`EXISTS`; no path at all is a `Cypher
 foreign keys that would relate them (a longer path, or more than `max_inferred_paths` equally short paths —
 declare an `Edge` or raise the limit — is a `LimitExceededError`).
 
-Before 0.1.0: `WITH`, `EXISTS`/pattern predicates, lists, `IN`, string predicates. Writes and other
+Before 0.1.0: `EXISTS`/pattern predicates, lists, `IN`, string predicates. Writes and other
 projections are not planned.
 
 ## Errors

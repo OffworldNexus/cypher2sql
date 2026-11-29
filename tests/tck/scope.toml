@@ -11,7 +11,7 @@
 # else in this file are not preserved by the next run.
 
 [ratchet]
-in_scope_floor = 14
+in_scope_floor = 20
 
 ["clauses/call/Call1.feature"]
 "[1] Standalone call to procedure that takes no arguments and yields no results" = "setup-unsupported"
@@ -1375,10 +1375,10 @@ in_scope_floor = 14
 "[3] Limiting amount of rows when there are fewer left than the LIMIT argument" = "setup-unsupported"
 
 ["clauses/with-where/WithWhere1.feature"]
-"[1] Filter node with property predicate on a single variable with multiple bindings" = "planned"
+"[1] Filter node with property predicate on a single variable with multiple bindings" = "in"
 "[2] Filter node with property predicate on a single variable with multiple distinct bindings" = "projection"
-"[3] Filter for an unbound relationship variable" = "planned"
-"[4] Filter for an unbound node variable" = "planned"
+"[3] Filter for an unbound relationship variable" = "in"
+"[4] Filter for an unbound node variable" = "in"
 
 ["clauses/with-where/WithWhere2.feature"]
 "[1] Filter nodes with conjunctive two-part property predicate on multi variables with multiple bindings" = "planned"
@@ -1394,9 +1394,9 @@ in_scope_floor = 14
 "[2] Join with disjunctive multi-part predicates including patterns" = "planned"
 
 ["clauses/with-where/WithWhere5.feature"]
-"[1] Filter out on null" = "planned"
-"[2] Filter out on null if the AND'd predicate evaluates to false" = "planned"
-"[3] Filter out on null if the AND'd predicate evaluates to true" = "planned"
+"[1] Filter out on null" = "in"
+"[2] Filter out on null if the AND'd predicate evaluates to false" = "in"
+"[3] Filter out on null if the AND'd predicate evaluates to true" = "in"
 "[4] Do not filter out on null if the OR'd predicate evaluates to true" = "planned"
 
 ["clauses/with-where/WithWhere6.feature"]

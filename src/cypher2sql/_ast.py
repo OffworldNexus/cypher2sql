@@ -40,6 +40,28 @@ class Match:
 
 
 @dataclass(frozen=True, slots=True)
+class WithItem:
+    """One `WITH` item: a bound variable, optionally renamed by `AS`.
+
+    `alias` is `None` when the item has no `AS`, so the variable keeps its name.
+    """
+
+    name: Name
+    alias: Name | None
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class With:
+    """`WITH [DISTINCT] item, ... [WHERE expression]`: a new variable scope plus a filter."""
+
+    items: tuple[WithItem, ...]
+    where: Where | None
+    distinct: bool
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
 class Return:
     """`RETURN [DISTINCT] var`; the variable names the table whose keys come back."""
 
@@ -258,5 +280,5 @@ class HasLabel:
     span: Span
 
 
-type Clause = Match | Return | Create
+type Clause = Match | With | Return | Create
 type Expr = Lit | Param | Var | Prop | Cmp | And | Or | Xor | Not | IsNull | HasLabel
