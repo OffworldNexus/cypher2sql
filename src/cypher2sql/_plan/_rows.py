@@ -27,6 +27,7 @@ from cypher2sql._ir import (
     Carrier,
     ConstValue,
     Orientation,
+    edge_side_text,
     text_key,
 )
 from cypher2sql._schema import EdgeType, NodeType
@@ -35,7 +36,6 @@ from ._nodes import (
     _MAX_IDENT,
     And,
     Bool,
-    Collate,
     ColRef,
     Conjunct,
     Eq,
@@ -48,6 +48,7 @@ from ._nodes import (
     SqlExpr,
     TupleNe,
     WalkHop,
+    _keyed,
 )
 from ._scopes import (
     _absent_groups,
@@ -70,11 +71,6 @@ from ._working import (
     _Unit,
     _WalkPlan,
 )
-
-
-def _keyed(reference: SqlExpr, text: bool) -> SqlExpr:
-    """A key column as a code-point comparison: collated when its declared type is text."""
-    return Collate(reference) if text else reference
 
 
 class _PlanRows:
@@ -344,10 +340,17 @@ class _PlanRows:
         """One key column, collated when its declared type is text."""
         return _keyed(self._ref(element, column), text_key(owner, column))
 
-    def _node_keys(self, node_id: int) -> tuple[ColRef, ...]:
-        """The key columns of the pattern node at this position, as this scope reads them."""
+    def _node_keys(self, node_id: int) -> tuple[SqlExpr, ...]:
+        """The key columns of the pattern node at this position, as this scope reads them.
+
+        A text key column is a `Collate` operand, exactly like a trail key, so a walk's endpoint
+        identity and its hop joins compare code points even when the column's collation is
+        nondeterministic.
+        """
+        node_type = self._nodes[node_id].node_type
         return tuple(
-            self._ref(("node", node_id), column) for column in self._nodes[node_id].node_type.key
+            _keyed(self._ref(("node", node_id), column), text_key(node_type, column))
+            for column in node_type.key
         )
 
     def _order(self) -> tuple[OrderColumn, ...]:
@@ -384,7 +387,13 @@ class _PlanRows:
         )
 
     def links(self, rel: BRel, orientation: Orientation) -> tuple[_Link, ...]:
-        """The equalities that make `rel` hold in one orientation, row side first."""
+        """The equalities that make `rel` hold in one orientation, row side first.
+
+        Each side of a link says whether it is text: the edge row's column when the edge declares
+        it as a text property or carries a foreign key to a text node key, and the pattern node's
+        key column when it is declared text. A text side is pinned to code points, so neither the
+        column's collation nor a nondeterministic one can make two different keys look equal.
+        """
         edge = rel.edge_type
         row = self._row_element(rel, orientation)
         if orientation is Orientation.FORWARD:
@@ -403,6 +412,8 @@ class _PlanRows:
                         len(links),
                         self._ref(row, column),
                         self._ref(("node", source), key),
+                        row_text=edge_side_text(edge, column, edge.source, key),
+                        key_text=text_key(edge.source, key),
                     )
                 )
         if carrier is not Carrier.TARGET:
@@ -414,6 +425,8 @@ class _PlanRows:
                         len(links),
                         self._ref(row, column),
                         self._ref(("node", target), key),
+                        row_text=edge_side_text(edge, column, edge.target, key),
+                        key_text=text_key(edge.target, key),
                     )
                 )
         return tuple(links)
@@ -649,14 +662,16 @@ class _PlanRows:
         for orientation in walk.base:
             forward = orientation is Orientation.FORWARD
             leaving = walk.source_columns if forward else walk.target_columns
+            leaving_text = walk.source_text if forward else walk.target_text
             landing = walk.target_columns if forward else walk.source_columns
+            landing_text = walk.target_text if forward else walk.source_text
             links = [
-                Eq(ColRef(alias, column), key)
-                for column, key in zip(leaving, walk.left, strict=True)
+                Eq(_keyed(ColRef(alias, column), pinned), key)
+                for column, pinned, key in zip(leaving, leaving_text, walk.left, strict=True)
             ]
             links.extend(
-                Eq(ColRef(alias, column), key)
-                for column, key in zip(landing, walk.right, strict=True)
+                Eq(_keyed(ColRef(alias, column), pinned), key)
+                for column, pinned, key in zip(landing, landing_text, walk.right, strict=True)
             )
             alternatives.append(tuple(links))
         row = tuple(
@@ -683,18 +698,33 @@ class _PlanRows:
         return Exists(Group(walk.table, alias, (), where))
 
     def _walk_hop(self, alias: str, hop: BHop) -> WalkHop:
-        """One declared edge as the plan reads it: both ends, its row key and its trail tag."""
+        """One declared edge as the plan reads it: both ends, its row key and its trail tag.
+
+        Each end's columns say whether they compare as text, from the edge's own property
+        declarations or from the node key an undeclared foreign key points at, so the emitter
+        pins exactly the hop joins that need it.
+        """
         edge = hop.edge_type
         forward = hop.orientation is Orientation.FORWARD
         leaving = edge.source if forward else edge.target
         landing = edge.target if forward else edge.source
+        from_columns = edge.source_columns if forward else edge.target_columns
+        to_columns = edge.target_columns if forward else edge.source_columns
         return WalkHop(
             alias=alias,
             table=edge.table,
             from_label=leaving.label,
-            from_columns=edge.source_columns if forward else edge.target_columns,
+            from_columns=from_columns,
+            from_text=tuple(
+                edge_side_text(edge, column, leaving, key)
+                for column, key in zip(from_columns, leaving.key, strict=True)
+            ),
             to_label=landing.label,
-            to_columns=edge.target_columns if forward else edge.source_columns,
+            to_columns=to_columns,
+            to_text=tuple(
+                edge_side_text(edge, column, landing, key)
+                for column, key in zip(to_columns, landing.key, strict=True)
+            ),
             landing_table=landing.table,
             landing_key=landing.key,
             key=edge.key,

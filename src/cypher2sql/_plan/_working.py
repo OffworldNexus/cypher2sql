@@ -18,18 +18,40 @@ from cypher2sql._ir import (
     Orientation,
 )
 
-from ._nodes import ColRef
+from ._nodes import ColRef, Eq, SqlExpr, _keyed
 
 
 @dataclass(frozen=True, slots=True)
 class _Link:
-    """One equality of an edge's row column with an end's key column."""
+    """One equality of an edge's row column with an end's key column.
+
+    `row` is the edge row's column and `key` the pattern node's; `row_text` and `key_text` say
+    which of them is declared text, so each is pinned to code points when the link is rendered.
+    """
 
     rel: int
     orientation: Orientation
     index: int
     row: ColRef
     key: ColRef
+    row_text: bool = False
+    key_text: bool = False
+
+    def row_expr(self) -> SqlExpr:
+        """The edge row's side of the link, collated when it is text."""
+        return _keyed(self.row, self.row_text)
+
+    def key_expr(self) -> SqlExpr:
+        """The pattern node's side of the link, collated when it is text."""
+        return _keyed(self.key, self.key_text)
+
+    def equality(self) -> SqlExpr:
+        """`row = key`, row side first."""
+        return Eq(self.row_expr(), self.key_expr())
+
+    def reversed(self) -> SqlExpr:
+        """`key = row`, for a join that puts the new row on the left."""
+        return Eq(self.key_expr(), self.row_expr())
 
 
 type _Element = tuple[str, int]

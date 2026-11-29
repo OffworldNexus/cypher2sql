@@ -51,6 +51,9 @@ _CONST_TEXT: dict[ConstValue, str] = {
     ConstValue.FALSE: "FALSE",
     ConstValue.NULL: "NULL",
 }
+#: The code-point collation every text comparison, key and identity is pinned to. It is spelled
+#: here once; the `Collate` plan node is the way a planned comparison asks for it.
+_PIN = ' COLLATE "C"'
 #: Nodes whose rendering is already one delimited operand: no extra brackets around them, so a
 #: negated subquery reads `NOT EXISTS (…)` and a CASE expression is not wrapped twice. A walk or
 #: an OR-of-`EXISTS` is deliberately absent: `group()` brackets it, because its block rendering
@@ -259,19 +262,18 @@ class _Emitter:
         conditions: list[str] = []
         forwards: list[str] = []
         for orientation in recursive.base:
-            end = (
-                recursive.source_columns
-                if orientation is Orientation.FORWARD
-                else recursive.target_columns
-            )
+            forward = orientation is Orientation.FORWARD
+            end = recursive.source_columns if forward else recursive.target_columns
+            text = recursive.source_text if forward else recursive.target_text
             condition = _all(
                 [
-                    f"{self._edge_column(edge, column)} = {self.column(recursive.left[index])}"
-                    for index, column in enumerate(end)
+                    f"{_pinned(self._edge_column(edge, column), pinned)} = "
+                    f"{self.expression(recursive.left[index], 0)}"
+                    for index, (column, pinned) in enumerate(zip(end, text, strict=True))
                 ]
             )
             conditions.append(condition)
-            if orientation is Orientation.FORWARD:
+            if forward:
                 forwards.append(condition)
         columns = [f"{edge}.{quote_ident(column)}" for column in recursive.source_columns] + [
             f"{edge}.{quote_ident(column)}" for column in recursive.target_columns
@@ -309,19 +311,15 @@ class _Emitter:
             forwards: list[str] = []
             for at_target, orientation in recursive.steps:
                 current = targets if at_target else sources
-                end = (
-                    recursive.source_columns
-                    if orientation is Orientation.FORWARD
-                    else recursive.target_columns
-                )
+                forward = orientation is Orientation.FORWARD
+                end = recursive.source_columns if forward else recursive.target_columns
                 parts = [f"{cte}.at_target" if at_target else f"NOT {cte}.at_target"]
                 parts.extend(
-                    f"{self._edge_column(edge, column)} = {cte}.{current[index]}"
-                    for index, column in enumerate(end)
+                    self._state_join(recursive, cte, edge, end, current, forward, at_target)
                 )
                 disjunct = _all(parts)
                 disjuncts.append(disjunct)
-                if orientation is Orientation.FORWARD:
+                if forward:
                     forwards.append(disjunct)
             values.append(
                 _arrival(tuple(orientation for _, orientation in recursive.steps), forwards)
@@ -330,13 +328,8 @@ class _Emitter:
         else:
             forward = plain is Orientation.FORWARD
             current = targets if forward else sources
-            leaving = recursive.source_columns if forward else recursive.target_columns
-            condition = _all(
-                [
-                    f"{self._edge_column(edge, column)} = {cte}.{current[index]}"
-                    for index, column in enumerate(leaving)
-                ]
-            )
+            end = recursive.source_columns if forward else recursive.target_columns
+            condition = _all(self._state_join(recursive, cte, edge, end, current, forward, forward))
         values.append(f"{cte}.trail || {key_row}")
         return [
             f"SELECT {', '.join(values)}",
@@ -357,9 +350,34 @@ class _Emitter:
         own collation and is written bare.
         """
         return _row(
-            f'({column} COLLATE "C")' if pinned else column
+            f"({column}{_PIN})" if pinned else column
             for column, pinned in zip(columns, text, strict=True)
         )
+
+    def _state_join(
+        self,
+        recursive: Recursive,
+        cte: str,
+        edge: str,
+        end: tuple[str, ...],
+        state: tuple[str, ...],
+        forward: bool,
+        at_target: bool,
+    ) -> list[str]:
+        """One hop's join: the new edge row's end is the state row's arrival identity.
+
+        Both sides of every text column are pinned to code points, so a nondeterministic column
+        collation cannot let a walk step between two different keys that compare equal.
+        """
+        end_text = recursive.source_text if forward else recursive.target_text
+        state_text = recursive.target_text if at_target else recursive.source_text
+        return [
+            f"{_pinned(self._edge_column(edge, column), text)} = "
+            f"{_pinned(f'{cte}.{state[index]}', state_pinned)}"
+            for index, (column, text, state_pinned) in enumerate(
+                zip(end, end_text, state_text, strict=True)
+            )
+        ]
 
     def _recursive_end(
         self,
@@ -370,35 +388,27 @@ class _Emitter:
     ) -> str:
         """The walk reached the right pattern node at its last hop, in the right direction."""
         cte = recursive.cte
+        right = [self.expression(column, 0) for column in recursive.right]
+
+        def arrival(state: tuple[str, ...], text: tuple[bool, ...]) -> list[str]:
+            return [
+                f"{_pinned(f'{cte}.{state[index]}', pinned)} = {right[index]}"
+                for index, pinned in enumerate(text)
+            ]
+
         if plain is not None:
-            arrival = targets if plain is Orientation.FORWARD else sources
+            forward = plain is Orientation.FORWARD
             return _all(
-                [
-                    f"{cte}.{arrival[index]} = {self.column(column)}"
-                    for index, column in enumerate(recursive.right)
-                ]
+                arrival(
+                    targets if forward else sources,
+                    recursive.target_text if forward else recursive.source_text,
+                )
             )
         sides: list[str] = []
         if recursive.right_is_target:
-            sides.append(
-                _all(
-                    [f"{cte}.at_target"]
-                    + [
-                        f"{cte}.{targets[index]} = {self.column(column)}"
-                        for index, column in enumerate(recursive.right)
-                    ]
-                )
-            )
+            sides.append(_all([f"{cte}.at_target", *arrival(targets, recursive.target_text)]))
         if recursive.right_is_source:
-            sides.append(
-                _all(
-                    [f"NOT {cte}.at_target"]
-                    + [
-                        f"{cte}.{sources[index]} = {self.column(column)}"
-                        for index, column in enumerate(recursive.right)
-                    ]
-                )
-            )
+            sides.append(_all([f"NOT {cte}.at_target", *arrival(sources, recursive.source_text)]))
         return _any(sides)
 
     def _edge_column(self, alias: str, column: str) -> str:
@@ -410,9 +420,11 @@ class _Emitter:
         """One untyped `WITH RECURSIVE` walk: its first hops, then one branch per step.
 
         Every key is compared as `ARRAY[label, key columns...]::text`, so a key of one node type
-        can never be mistaken for another's. PostgreSQL allows the recursive term to reference the
-        CTE exactly once, so the step branches union in one derived table instead of at the top
-        level.
+        can never be mistaken for another's, and each identity value is pinned to code points: a
+        state, a cursor and a trail entry all carry `COLLATE "C"`, so both sides of every identity
+        comparison run by code point whatever the columns' collations. PostgreSQL allows the
+        recursive term to reference the CTE exactly once, so the step branches union in one derived
+        table instead of at the top level.
         """
         body = indent + 2
         pad = " " * body
@@ -440,8 +452,8 @@ class _Emitter:
         """The non-recursive term: one declared edge row leaving the left node, at depth one."""
         alias = hop.alias
         equality = " AND ".join(
-            f"{self._edge_column(alias, column)} = {self.column(left)}"
-            for column, left in zip(hop.from_columns, walk.left, strict=True)
+            f"{_pinned(self._edge_column(alias, column), pinned)} = {self.expression(left, 0)}"
+            for column, left, pinned in zip(hop.from_columns, walk.left, hop.from_text, strict=True)
         )
         values = [
             self._hop_key(hop, hop.to_label, hop.to_columns),
@@ -503,19 +515,23 @@ class _Emitter:
         ]
 
     def _hop_key(self, hop: WalkHop, label: str, columns: tuple[str, ...]) -> str:
-        """One end of a hop as a comparable text value: the end's label and key columns."""
+        """One end of a hop as a comparable code-point text value: its label and key columns."""
         fields = [_text_literal(label)]
         fields.extend(f"{self._edge_column(hop.alias, column)}::text" for column in columns)
-        return _array_text(fields)
+        return _code_point(_array_text(fields))
 
-    def _node_key(self, label: str, columns: tuple[ColRef, ...]) -> str:
-        """A pattern node's identity as the same text value a walk's state carries."""
-        return _array_text([_text_literal(label), *(f"{self.column(c)}::text" for c in columns)])
+    def _node_key(self, label: str, columns: tuple[SqlExpr, ...]) -> str:
+        """A pattern node's identity as the same pinned text value a walk's state carries."""
+        return _code_point(
+            _array_text(
+                [_text_literal(label), *(f"({self.expression(c, 0)})::text" for c in columns)]
+            )
+        )
 
     def _trail(self, hop: WalkHop) -> str:
         """One edge row's identity in the trail: the declared edge's tag and the row's key."""
         fields = [f"{self._edge_column(hop.alias, column)}::text" for column in hop.key]
-        return f"{_text_literal(f'{hop.tag}:')} || {_array_text(fields)}"
+        return _code_point(f"{_text_literal(f'{hop.tag}:')} || {_array_text(fields)}")
 
     def _trail_seed(self, walk: UntypedWalk, hop: WalkHop) -> str:
         """The trail column's initial value: this row's identity plus every seeded row's.
@@ -532,9 +548,12 @@ class _Emitter:
         return "ARRAY[" + ", ".join(entries) + "]" if entries else None
 
     def _seed_entries(self, walk: UntypedWalk) -> list[str]:
-        """One trail entry per row a declared relationship of this path actually binds."""
+        """One pinned trail entry per row a declared relationship of this path actually binds."""
         return [
-            f"{_text_literal(f'{tag}:')} || {_array_text([f'{self.column(c)}::text' for c in row])}"
+            _code_point(
+                f"{_text_literal(f'{tag}:')} || "
+                f"{_array_text([f'{self.column(c)}::text' for c in row])}"
+            )
             for tag, row in walk.seed
         ]
 
@@ -613,7 +632,7 @@ class _Emitter:
                     f"('^(?:' || {self.group(pattern, indent)} || ')$')"
                 )
             case Collate(operand=operand):
-                return f'{self.group(operand, indent)} COLLATE "C"'
+                return f"{self.group(operand, indent)}{_PIN}"
             case IsNull(operand=operand, negated=negated):
                 suffix = "IS NOT NULL" if negated else "IS NULL"
                 return f"{self.group(operand, indent)} {suffix}"
@@ -659,6 +678,16 @@ def _row(columns: Iterable[str]) -> str:
 def _array_text(fields: Iterable[str]) -> str:
     """One text value holding the fields in order, so tuples of any width compare as one key."""
     return "ARRAY[" + ", ".join(fields) + "]::text"
+
+
+def _pinned(text: str, pinned: bool) -> str:
+    """A text expression pinned to code-point order, or left bare when it is not text."""
+    return f"({text}{_PIN})" if pinned else text
+
+
+def _code_point(text: str) -> str:
+    """One text identity pinned to code-point order; it is always text, so it is always pinned."""
+    return f"{text}{_PIN}"
 
 
 def _text_literal(text: str) -> str:

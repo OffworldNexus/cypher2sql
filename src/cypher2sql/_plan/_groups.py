@@ -19,7 +19,6 @@ from cypher2sql._ir import (
 from ._nodes import (
     Conjunct,
     CrossJoin,
-    Eq,
     Group,
     Join,
     Or,
@@ -229,14 +228,14 @@ class _GroupBuilder:
     def _join_eq(self, link: _Link, alias: str) -> SqlExpr:
         """New alias on the left of `ON`, as in the tutorial."""
         if link.key.alias == alias:
-            return Eq(link.key, link.row)
-        return Eq(link.row, link.key)
+            return link.reversed()
+        return link.equality()
 
     def _all(self, rel: BRel, orientation: Orientation) -> SqlExpr:
         links = self._planner.links(rel, orientation)
         for link in links:
             self._emitted.add((link.rel, link.orientation, link.index))
-        return _and(tuple(Eq(link.row, link.key) for link in links))
+        return _and(tuple(link.equality() for link in links))
 
     def _other(self, link: _Link, alias: str) -> str:
         return link.key.alias if link.row.alias == alias else link.row.alias
@@ -254,4 +253,4 @@ class _GroupBuilder:
                 continue
             for link in self._planner.links(rel, orientations[0]):
                 if (link.rel, link.orientation, link.index) not in self._emitted:
-                    self._where.append(Eq(link.row, link.key))
+                    self._where.append(link.equality())

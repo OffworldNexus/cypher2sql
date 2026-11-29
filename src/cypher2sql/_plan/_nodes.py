@@ -249,9 +249,11 @@ class Recursive:
 
     The state row is one edge row (`key` identifies it for the trail, `source_columns` and
     `target_columns` carry its two ends), `at_target` says which end the walk arrived at (only an
-    undirected walk needs it), and `trail` is every row the path already read. `key_text` says
-    which of `key`'s columns compare as text — a declared edge property, or an undeclared foreign
-    key whose referenced node key is text — so a trail comparison pins them to code points.
+    undirected walk needs it), and `trail` is every row the path already read. `key_text`,
+    `source_text` and `target_text` say which of those columns compare as text — a declared edge
+    property, or an undeclared foreign key whose referenced node key is text — so the trail, the
+    hop joins and the endpoint identity all pin them to code points. `left` and `right` are the
+    pattern node keys already pinned where their declared type is text.
     Depth is the only stopping rule, so cyclic data terminates; the trail check is semantics, not
     cycle detection.
     """
@@ -263,8 +265,10 @@ class Recursive:
     key_text: tuple[bool, ...]
     source_columns: tuple[str, ...]
     target_columns: tuple[str, ...]
-    left: tuple[ColRef, ...]
-    right: tuple[ColRef, ...]
+    source_text: tuple[bool, ...]
+    target_text: tuple[bool, ...]
+    left: tuple[SqlExpr, ...]
+    right: tuple[SqlExpr, ...]
     right_is_source: bool
     right_is_target: bool
     base: tuple[Orientation, ...]
@@ -288,8 +292,10 @@ class WalkHop:
     table: str
     from_label: str
     from_columns: tuple[str, ...]
+    from_text: tuple[bool, ...]
     to_label: str
     to_columns: tuple[str, ...]
+    to_text: tuple[bool, ...]
     landing_table: str
     landing_key: tuple[str, ...]
     key: tuple[str, ...]
@@ -304,15 +310,16 @@ class UntypedWalk:
     different node types can never be confused), the hop count, and the edge rows the path already
     read. `base` seeds the first hop, `steps` unions one branch per edge row the walk may read
     next; the depth counter is the stopping rule, so cyclic data terminates, and the trail is
-    relationship uniqueness. `right_label` and `right` are the target endpoint's identity.
+    relationship uniqueness. `right_label` and `right` are the target endpoint's identity, `right`
+    already pinned where its declared type is text.
     """
 
     cte: str
     step: str
     base: tuple[WalkHop, ...]
     steps: tuple[WalkHop, ...]
-    left: tuple[ColRef, ...]
-    right: tuple[ColRef, ...]
+    left: tuple[SqlExpr, ...]
+    right: tuple[SqlExpr, ...]
     right_label: str
     depth_min: int
     depth_max: int
@@ -406,3 +413,8 @@ _VALUE_EXPRS = (
 def _and(items: tuple[SqlExpr, ...]) -> SqlExpr:
     """One conjunct, or an `And` over them: the plan's only way to combine predicates."""
     return items[0] if len(items) == 1 else And(items)
+
+
+def _keyed(reference: SqlExpr, text: bool) -> SqlExpr:
+    """A key column as a code-point comparison: collated when its declared type is text."""
+    return Collate(reference) if text else reference

@@ -7,6 +7,6 @@ WHERE EXISTS (
     SELECT 1
     FROM "order_line" AS e1
     WHERE e1."order_id" = n1."id"
-      AND e1."product_sku" = n2."sku"
+      AND e1."product_sku" COLLATE "C" = n2."sku" COLLATE "C"
   )
 )

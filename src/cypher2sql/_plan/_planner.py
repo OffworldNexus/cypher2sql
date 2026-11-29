@@ -37,7 +37,9 @@ from cypher2sql._ir import (
     ConstValue,
     Orientation,
     PgType,
+    edge_identity,
     edge_key_text,
+    edge_side_text,
 )
 
 from ._groups import _GroupBuilder
@@ -52,7 +54,6 @@ from ._nodes import (
     Collate,
     ColRef,
     Conjunct,
-    Eq,
     Exists,
     Group,
     IsNull,
@@ -78,7 +79,6 @@ from ._scopes import (
     _referenced,
 )
 from ._uniqueness import (
-    _edge_identity,
     _identity_pairs,
     _orientations,
 )
@@ -153,6 +153,14 @@ class _Planner(_PlanRows):
                 key_text=edge_key_text(edge),
                 source_columns=edge.source_columns,
                 target_columns=edge.target_columns,
+                source_text=tuple(
+                    edge_side_text(edge, column, edge.source, key)
+                    for column, key in zip(edge.source_columns, edge.source.key, strict=True)
+                ),
+                target_text=tuple(
+                    edge_side_text(edge, column, edge.target, key)
+                    for column, key in zip(edge.target_columns, edge.target.key, strict=True)
+                ),
                 left=self._node_keys(recursive.left),
                 right=self._node_keys(recursive.right),
                 right_is_source=right_type.label == edge.source.label,
@@ -175,7 +183,7 @@ class _Planner(_PlanRows):
         self, index: int, walk: BUntypedRecursive, depth_min: int, trail: BTrail
     ) -> UntypedWalk:
         """The plan of one untyped walk: its hop branches, endpoint identities and trail seed."""
-        tags = {_edge_identity(hop.edge_type): hop.tag for hop in (*walk.base, *walk.steps)}
+        tags = {edge_identity(hop.edge_type): hop.tag for hop in (*walk.base, *walk.steps)}
         # One counter for base and step hops, so no alias repeats within one statement.
         numbered = tuple(enumerate((*walk.base, *walk.steps), start=1))
         base = tuple(
@@ -189,7 +197,7 @@ class _Planner(_PlanRows):
         seed: list[tuple[int, tuple[ColRef, ...]]] = []
         seeded: set[tuple[int, tuple[tuple[str, str], ...]]] = set()
         for rel in trail.rels:
-            tag = tags.get(_edge_identity(rel.edge_type))
+            tag = tags.get(edge_identity(rel.edge_type))
             if tag is None:
                 continue
             row_element = (
@@ -217,7 +225,7 @@ class _Planner(_PlanRows):
 
     def _chain_branch(self, rel: BRel, orientation: Orientation) -> SqlExpr:
         links = self.links(rel, orientation)
-        return _and(tuple(Eq(link.row, link.key) for link in links))
+        return _and(tuple(link.equality() for link in links))
 
     def _outer_links(self) -> list[SqlExpr]:
         """Edges stored in the target's own row: a predicate, not an `EXISTS`."""
@@ -226,7 +234,7 @@ class _Planner(_PlanRows):
             if self._parts(rel):
                 continue
             for orientation in _orientations(rel):
-                items.extend(Eq(link.row, link.key) for link in self.links(rel, orientation))
+                items.extend(link.equality() for link in self.links(rel, orientation))
         return items
 
     def _uniqueness(self, first: BRel, second: BRel) -> SqlExpr:

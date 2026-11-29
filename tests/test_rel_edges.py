@@ -28,7 +28,6 @@ from tests._rel_shop import (
     SHOP,
     STAFF,
     keys,
-    snapshot,
 )
 
 # Fixtures shared with the path suite: the redundant aliases keep ruff from reading the imports
@@ -36,6 +35,7 @@ from tests._rel_shop import (
 from tests._rel_shop import basket as basket
 from tests._rel_shop import people as people
 from tests._rel_shop import shop as shop
+from tests.helpers import snapshot
 
 # ---------------------------------------------------------------- the documented queries
 
@@ -451,14 +451,18 @@ LINK = Edge("LINK", HUB, SPOKE, target_columns="spoke_code", key="spoke_code")
 LINKS = Schema(nodes=[HUB, SPOKE], edges=[LINK], limits=Limits(open_path_length=2))
 
 
-def test_an_fk_carried_text_key_is_pinned_from_the_node_key_it_points_at(
+def test_an_fk_carried_text_key_walk_compares_by_code_point(
     db: psycopg.Connection[tuple[object, ...]],
 ) -> None:
-    """An undeclared foreign-key key column is text exactly when its referenced key column is.
+    """Both pattern links of this walk are pinned after the S1 fix, so it matches by code point.
 
-    The walk reads hub row 1 through `spoke_code = 'FR'`; the trail already read hub row 2
-    through `'fr'`. A nondeterministic collation compares those equal, so only the code-point pin
-    the planner derives from `Spoke.code` keeps the legal row and rejects the reused one.
+    `g` is hub row 2 (`spoke_code = 'fr'`) and the only spoke is named `'FR'`: with the declared
+    link pinned, row 2 no longer joins the spoke, so the walk is unsatisfiable and the answer is
+    empty. The old `[(1,)]` was reachable only through the unpinned link, where a
+    case-insensitive collation made `'fr'` equal `'FR'` and the trail pin then excluded the walk
+    row. The trail pin itself is covered by
+    `test_a_text_trail_key_excludes_only_the_row_the_path_read` and
+    `test_a_multi_hop_walk_pins_every_text_trail_key`.
     """
     ddl.create_case_insensitive_collation(db, CASE_INSENSITIVE)
     ddl.create_table(
@@ -482,12 +486,56 @@ def test_an_fk_carried_text_key_is_pinned_from_the_node_key_it_points_at(
     query = LINKS.to_sql("MATCH (h:Hub)-[:LINK*]->(s:Spoke)<-[:LINK]-(g:Hub {id: 2}) RETURN h")
 
     assert '(e1."spoke_code" COLLATE "C") <> (n3."spoke_code" COLLATE "C")' in query.sql
+    assert keys(db, query) == []
+
+    # Removing only the declared link's pins restores the old answer: the walk's own link and the
+    # trail stay pinned, so `'fr'` joins `'FR'` and the two hub rows remain different rows.
+    # Removing every pin also unpins the trail, which then (correctly) calls the walk row reused
+    # and answers empty again, so this row-diff isolates the link pin the S1 fix added.
+    link = 'n3."spoke_code" COLLATE "C" = n2."code" COLLATE "C"'
+    unpinned = query.sql.replace(link, 'n3."spoke_code" = n2."code"')
+    assert unpinned != query.sql
+    assert keys(db, SQLQuery(unpinned, query.params, query.columns)) == [(1,)]
+
+
+def test_an_fk_carried_text_link_pins_both_text_sides(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """A link whose row column is an undeclared foreign key pins it from the node key it points at.
+
+    `hub.spoke_code` is the edge row's column and the foreign key into `Spoke.code`; the edge
+    declares no properties, so only `Spoke.code` says the column's values are text. The link
+    compares the row column with the node key, and both sides run by code point, so `'fr'` does
+    not match a spoke named `'FR'`.
+    """
+    ddl.create_case_insensitive_collation(db, CASE_INSENSITIVE)
+    ddl.create_table(
+        db,
+        "spoke",
+        {"code": "text"},
+        primary_key="code",
+        collation={"code": CASE_INSENSITIVE},
+    )
+    ddl.create_table(
+        db,
+        "hub",
+        {"id": "int", "spoke_code": "text"},
+        primary_key="id",
+        collation={"spoke_code": CASE_INSENSITIVE},
+        constraints=[ddl.foreign_key("spoke_code", "spoke", "code")],
+    )
+    ddl.insert_rows(db, "spoke", [("FR",)])
+    ddl.insert_rows(db, "hub", [(1, "FR"), (2, "fr")])
+
+    query = LINKS.to_sql("MATCH (h:Hub)-[:LINK]->(s:Spoke) RETURN h")
+
+    assert 'n1."spoke_code" COLLATE "C" = n2."code" COLLATE "C"' in query.sql
     assert keys(db, query) == [(1,)]
 
-    # Without the pin the collation makes the two rows look like one, and the walk is refused.
+    # Without the pin the collation makes the two keys look like one, and row 2 matches too.
     unpinned = query.sql.replace(' COLLATE "C"', "")
     assert unpinned != query.sql
-    assert keys(db, SQLQuery(unpinned, query.params, query.columns)) == []
+    assert keys(db, SQLQuery(unpinned, query.params, query.columns)) == [(1,), (2,)]
 
 
 HOP_STOP = Node("HopStop", table="hop_stop", key="code", properties={"code": str})

@@ -32,6 +32,7 @@ from cypher2sql import (
     Column,
     CypherSemanticError,
     Edge,
+    Limits,
     Node,
     ParameterError,
     Schema,
@@ -263,6 +264,185 @@ def test_a_column_needle_is_pinned_like_every_other_text_operand(
         assert query.sql.count('COLLATE "C"') == pins, query.sql
         assert query.params == ()
         assert ids(places, query) == expected
+
+
+# ---------------------------------------------------------------- text-key edges matrix
+
+# One graph built three times, so the same pattern compiles and runs against a text key stored
+# under code-point order, a deterministic non-C collation and a nondeterministic case-insensitive
+# one. Every key and foreign-key column of the edge rows carries the collation under test: those
+# are the columns a pattern's links and a walk's state compare, so only pinning them keeps the
+# answer by code point.
+TEXT_EDGE_COLLATIONS = {
+    "c": "C",
+    "nonc": NON_C_COLLATION,
+    "ci": CASE_INSENSITIVE_COLLATION,
+}
+
+
+def _create_text_edge_tables(
+    db: psycopg.Connection[tuple[object, ...]], suffix: str, collation: str
+) -> Schema:
+    """One copy of the text-key graph, its text key and foreign-key columns under `collation`.
+
+    `ACME` and `T1` are exact matches; `bolt` is the foreign-key value of `BOLT` with different
+    case and `t3` chains a third tag, so an unpinned compare really adds a key. `T2 -> T3` is the
+    exact self-edge hop and `t3 -> T1` is the case-variant one only a case-insensitive compare
+    would take.
+    """
+    brand = Node("TextBrand", table=f"text_brand_{suffix}", key="code", properties={"code": str})
+    item = Node(
+        "TextItem",
+        table=f"text_item_{suffix}",
+        key="id",
+        properties={"id": int, "brand_code": str},
+    )
+    tag = Node("TextTag", table=f"text_tag_{suffix}", key="code", properties={"code": str})
+    made_by = Edge("MADE_BY", item, brand, target_columns="brand_code")
+    tagged = Edge(
+        "TAGGED",
+        brand,
+        tag,
+        source_columns="brand_code",
+        target_columns="tag_code",
+        table=f"text_brand_tag_{suffix}",
+        key=("brand_code", "tag_code"),
+        properties={"brand_code": str, "tag_code": str},
+    )
+    linked = Edge(
+        "LINKED",
+        tag,
+        tag,
+        source_columns="src",
+        target_columns="dst",
+        table=f"text_tag_link_{suffix}",
+        key=("src", "dst"),
+        properties={"src": str, "dst": str},
+    )
+    ddl.create_node_table(db, brand, {"code": "text"}, collation={"code": collation})
+    ddl.create_node_table(
+        db,
+        item,
+        {"id": "int", "brand_code": "text"},
+        collation={"brand_code": collation},
+    )
+    ddl.create_node_table(db, tag, {"code": "text"})
+    ddl.create_table(
+        db,
+        tagged.table,
+        {"brand_code": "text", "tag_code": "text"},
+        primary_key=("brand_code", "tag_code"),
+        collation={"brand_code": collation},
+    )
+    ddl.create_table(
+        db,
+        linked.table,
+        {"src": "text", "dst": "text"},
+        primary_key=("src", "dst"),
+        collation={"src": collation},
+    )
+    ddl.insert_rows(db, brand.table, (("ACME",), ("BOLT",)))
+    ddl.insert_rows(db, item.table, ((1, "ACME"), (2, "ACME"), (3, "acme"), (4, "bolt")))
+    ddl.insert_rows(db, tag.table, (("T1",), ("T2",), ("T3",)))
+    ddl.insert_rows(db, tagged.table, (("ACME", "T1"), ("bolt", "T2")))
+    ddl.insert_rows(db, linked.table, (("T2", "T3"), ("t3", "T1")))
+    return Schema(
+        nodes=[brand, item, tag],
+        edges=[made_by, tagged, linked],
+        limits=Limits(open_path_length=3),
+    )
+
+
+@pytest.fixture
+def text_edges(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> dict[str, Schema]:
+    """The one text-key graph as three schemas, one per collation of its text columns."""
+    _create_non_c_collation(db)
+    try:
+        ddl.create_case_insensitive_collation(db, CASE_INSENSITIVE_COLLATION)
+    except RuntimeError as error:
+        pytest.fail(str(error))
+    return {
+        suffix: _create_text_edge_tables(db, suffix, collation)
+        for suffix, collation in TEXT_EDGE_COLLATIONS.items()
+    }
+
+
+# The pattern, and the exact keys a code-point comparison yields: the foreign-key edge, a join
+# table's text key columns, a bounded expansion, the untyped walk's seed and its step, and a
+# typed walk's two hops.
+TEXT_EDGE_QUERIES = (
+    pytest.param("MATCH (i:TextItem)-[:MADE_BY]->(b:TextBrand) RETURN b", ["ACME"], id="fk-link"),
+    pytest.param(
+        "MATCH (b:TextBrand)-[:TAGGED]->(t:TextTag) RETURN t", ["T1"], id="join-table-link"
+    ),
+    pytest.param(
+        "MATCH (b:TextBrand)-[:MADE_BY*1..2]-(i:TextItem) RETURN i", [1, 2], id="bounded-expansion"
+    ),
+    pytest.param(
+        "MATCH (b:TextBrand)-[*1..2]-(i:TextItem) RETURN i", [1, 2], id="untyped-walk-seed"
+    ),
+    pytest.param(
+        "MATCH (b:TextBrand)-[*1..2]-(t:TextTag) RETURN t", ["T1"], id="untyped-walk-join-table"
+    ),
+    pytest.param(
+        "MATCH (i:TextItem {id: 1})-[*1..3]-(j:TextItem) RETURN j", [2], id="untyped-walk-step"
+    ),
+    pytest.param("MATCH (a:TextTag)-[:LINKED*1..2]->(b:TextTag) RETURN b", ["T3"], id="typed-walk"),
+)
+
+
+@pytest.mark.parametrize(("cypher", "expected"), TEXT_EDGE_QUERIES)
+def test_text_key_edges_return_the_same_keys_whatever_the_collation(
+    text_edges: dict[str, Schema],
+    db: psycopg.Connection[tuple[object, ...]],
+    cypher: str,
+    expected: list[Any],
+) -> None:
+    for suffix, schema in text_edges.items():
+        query = schema.to_sql(cypher)
+        assert ids(db, query) == expected, f"{suffix}: {ids(db, query)}"
+
+
+def test_the_case_insensitive_collation_would_add_text_key_edges_without_the_pins(
+    text_edges: dict[str, Schema],
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    # The row-diff: strip every pin and the same query returns the case-variant rows too. The
+    # pinned key set is asserted first, so removing a pin from the planner fails on the keys.
+    schema = text_edges["ci"]
+    cases = (
+        ("MATCH (i:TextItem)-[:MADE_BY]->(b:TextBrand) RETURN b", ["ACME"], ["ACME", "BOLT"]),
+        ("MATCH (b:TextBrand)-[:TAGGED]->(t:TextTag) RETURN t", ["T1"], ["T1", "T2"]),
+        ("MATCH (b:TextBrand)-[:MADE_BY*1..2]-(i:TextItem) RETURN i", [1, 2], [1, 2, 3, 4]),
+        ("MATCH (b:TextBrand)-[*1..2]-(i:TextItem) RETURN i", [1, 2], [1, 2, 3, 4]),
+        ("MATCH (i:TextItem {id: 1})-[*1..3]-(j:TextItem) RETURN j", [2], [2, 3]),
+        ("MATCH (a:TextTag)-[:LINKED*1..2]->(b:TextTag) RETURN b", ["T3"], ["T1", "T3"]),
+    )
+    for cypher, pinned, unpinned in cases:
+        query = schema.to_sql(cypher)
+        assert ids(db, query) == pinned
+        stripped = query.sql.replace(' COLLATE "C"', "")
+        assert stripped != query.sql
+        assert ids_sql(db, stripped, query.params) == unpinned
+
+
+def test_an_integer_key_join_emits_no_collation(
+    shop: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    # The pin is for text keys only: an integer foreign key has no collation to escape.
+    for cypher in (
+        "MATCH (c:Customer)-[:PLACED]->(o:Order) RETURN o",
+        "MATCH (c:Customer)-[:PLACED]->(o:Order) RETURN c",
+        "MATCH (c:Customer)-[:PLACED*1..2]-(o:Order) RETURN o",
+    ):
+        assert "COLLATE" not in SHOP.to_sql(cypher).sql
+    assert ids(shop, SHOP.to_sql("MATCH (c:Customer)-[:PLACED]->(o:Order) RETURN o")) == [
+        10,
+        11,
+        12,
+    ]
 
 
 # ---------------------------------------------------------------- identifier matrix

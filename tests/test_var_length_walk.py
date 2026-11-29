@@ -21,7 +21,6 @@ from cypher2sql import (
     UnsupportedCypherError,
 )
 from tests._var_length import (
-    COMPOSED_DDL,
     CUSTOMER,
     NODE,
     ORDER,
@@ -31,9 +30,10 @@ from tests._var_length import (
     TIGHT,
     WISHLIST,
     keys,
-    snapshot,
+    load_composed,
 )
 from tests._var_length import chain as chain
+from tests.helpers import snapshot
 
 # ---------------------------------------------------------------- the recursive tier
 
@@ -183,7 +183,7 @@ def test_zero_hops_composes_with_a_recursive_walk(
 def test_an_inferred_path_and_a_recursive_walk_compose(
     db: psycopg.Connection[tuple[object, ...]],
 ) -> None:
-    db.execute(COMPOSED_DDL)
+    load_composed(db)
     schema = Schema(
         nodes=[CUSTOMER, PRODUCT, ORDER, WISHLIST],
         edges=[
@@ -419,10 +419,11 @@ def test_a_walk_with_a_second_hop_still_recurses(
     query = LINES_SCHEMA.to_sql("MATCH (o:Order {id: 1})-[:CONTAINS*]-(p:Product) RETURN p")
 
     # Undirected, a second hop leaves the product again, so the recursive term stays; each step
-    # joins the row end it arrived at, so both comparisons keep their own key type.
+    # joins the row end it arrived at, so both comparisons keep their own key type: the integer
+    # side bare, the text side pinned to code points.
     assert "WITH RECURSIVE" in query.sql
     assert 'e1."order_id" = reach1.src1' in query.sql
-    assert 'e1."product_sku" = reach1.dst1' in query.sql
+    assert '(e1."product_sku" COLLATE "C") = (reach1.dst1 COLLATE "C")' in query.sql
     assert keys(lines, query) == [("lamp",), ("mug",)]
 
 

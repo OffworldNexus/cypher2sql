@@ -1,6 +1,6 @@
 # Tutorial: graph questions over your PostgreSQL schema
-In ten minutes you will describe a shop database as nodes and edges, ask it Cypher questions, and get back one plain SQL query selecting primary keys. You need Python ≥ 3.12, PostgreSQL ≥ 15 and a scratch database (`createdb shop_tutorial`). 0.1.0 is not on PyPI yet: install from a checkout with `uv pip install .` and `uv pip install psycopg` (`pip install cypher2sql psycopg` takes over on release day).
-**Status: 0.1.0 (pre-1.0)** — the API may still change; every example below runs in `make check`, except the four t-string blocks across these docs, which run in `make check-py314` (on 3.13 they are skipped with a visible count, never silently).
+In ten minutes you will describe a shop database as nodes and edges, ask it Cypher questions, and get back one plain SQL query selecting primary keys. You need Python ≥ 3.12, PostgreSQL ≥ 15 and a scratch database (`createdb shop_tutorial`). 0.1.0 is not on PyPI yet: install from a checkout with `uv pip install .` and `uv pip install psycopg` (`pip install cypher2sql psycopg` takes over on release day). Section 3 shows your first query and its one-row answer.
+**Status: 0.1.0 (pre-1.0)** — the API may still change; every example below runs in the test suite, except the four t-string blocks across these docs, which run in CI on Python 3.14 (on 3.13 they are skipped with a visible count, never silently).
 ## 1. The database you already have
 Customers, orders, products (via a join table) and reviews; load it with `psql -d shop_tutorial`:
 ```sql
@@ -81,7 +81,7 @@ WHERE n3."sku" COLLATE "C" = %s::text
     FROM "customer" AS n1
     JOIN "order" AS n2 ON n2."customer_id" = n1."id"
     JOIN "order_line" AS r1 ON r1."order_id" = n2."id"
-    WHERE r1."product_sku" = n3."sku"
+    WHERE r1."product_sku" COLLATE "C" = n3."sku" COLLATE "C"
       AND n1."country" COLLATE "C" = %s::text
   )
 ('MUG', 'FR') [('MUG',)]
@@ -101,7 +101,7 @@ WHERE EXISTS (
   SELECT 1
   FROM "order" AS n2
   JOIN "order_line" AS r1 ON r1."order_id" = n2."id"
-  JOIN "product" AS n3 ON n3."sku" = r1."product_sku"
+  JOIN "product" AS n3 ON n3."sku" COLLATE "C" = r1."product_sku" COLLATE "C"
   WHERE n2."customer_id" = n1."id"
     AND n3."sku" COLLATE "C" = %s::text
 )
@@ -123,7 +123,7 @@ WHERE EXISTS (
   FROM "customer" AS n1
   JOIN "order" AS n2 ON n2."customer_id" = n1."id"
   JOIN "order_line" AS r1 ON r1."order_id" = n2."id"
-  WHERE r1."product_sku" = n3."sku"
+  WHERE r1."product_sku" COLLATE "C" = n3."sku" COLLATE "C"
     AND n1."country" COLLATE "C" = %s::text
     AND r1."quantity" >= %s::bigint
 )
@@ -219,6 +219,20 @@ unknown label :Custmer (line 1, column 10)
 hint: did you mean :Customer?
 ```
 Untrusted queries are fine: values are always bound; a value PostgreSQL cannot represent (a `$param` value such as a huge int, or a NUL in a string) is rejected at compile time with a `ParameterError` naming the declared type, never the value.
+```python
+from cypher2sql import ParameterError
+
+try:
+    shop.to_sql("MATCH (p:Product) WHERE p.price = $price RETURN p", {"price": 2**63})
+except ParameterError as e:
+    print(e)
+```
+```text output
+parameter $price is not a valid int (line 1, column 35)
+  MATCH (p:Product) WHERE p.price = $price RETURN p
+                                    ^^^^^^
+hint: pass an int in int64 range or a float
+```
 A `float` property never compares with an `int` or `Decimal` one — see [Mixing property types](api.md#mixing-property-types).
 Identifiers come only from your `Schema`; [`Limits`](api.md#limits) bound compilation. Errors name what your `Schema` declares, so give each audience its own `Schema`.
 Limits do not bound execution: set `statement_timeout` (and a row cap) where untrusted queries run.
@@ -253,16 +267,16 @@ WHERE EXISTS (
       EXISTS (
         SELECT 1
         FROM "substitute" AS r1
-        WHERE r1."product_sku" = n1."sku"
-          AND r1."alternative_sku" = n2."sku"
+        WHERE r1."product_sku" COLLATE "C" = n1."sku" COLLATE "C"
+          AND r1."alternative_sku" COLLATE "C" = n2."sku" COLLATE "C"
       )
       OR EXISTS (
         SELECT 1
         FROM "product" AS n3
-        JOIN "substitute" AS r2 ON r2."alternative_sku" = n3."sku"
-        JOIN "substitute" AS r3 ON r3."product_sku" = n3."sku"
-        WHERE r2."product_sku" = n1."sku"
-          AND r3."alternative_sku" = n2."sku"
+        JOIN "substitute" AS r2 ON r2."alternative_sku" COLLATE "C" = n3."sku" COLLATE "C"
+        JOIN "substitute" AS r3 ON r3."product_sku" COLLATE "C" = n3."sku" COLLATE "C"
+        WHERE r2."product_sku" COLLATE "C" = n1."sku" COLLATE "C"
+          AND r3."alternative_sku" COLLATE "C" = n2."sku" COLLATE "C"
           AND (r2."product_sku", r2."alternative_sku") <> (r3."product_sku", r3."alternative_sku")
       )
     )
@@ -305,18 +319,18 @@ WHERE EXISTS (
       WITH RECURSIVE reach1 (depth, src1, dst1, trail) AS (
         SELECT 1, e1."product_sku", e1."alternative_sku", ARRAY[ROW((e1."product_sku" COLLATE "C"), (e1."alternative_sku" COLLATE "C"))]
         FROM "substitute" AS e1
-        WHERE e1."product_sku" = n1."sku"
+        WHERE (e1."product_sku" COLLATE "C") = n1."sku" COLLATE "C"
         UNION ALL
         SELECT reach1.depth + 1, e1."product_sku", e1."alternative_sku", reach1.trail || ROW((e1."product_sku" COLLATE "C"), (e1."alternative_sku" COLLATE "C"))
         FROM reach1
-        JOIN "substitute" AS e1 ON e1."product_sku" = reach1.dst1
+        JOIN "substitute" AS e1 ON (e1."product_sku" COLLATE "C") = (reach1.dst1 COLLATE "C")
         WHERE reach1.depth < 8
           AND NOT (ROW((e1."product_sku" COLLATE "C"), (e1."alternative_sku" COLLATE "C")) = ANY (reach1.trail))
       )
       SELECT 1
       FROM reach1
       WHERE reach1.depth BETWEEN 1 AND 8
-        AND reach1.dst1 = n2."sku"
+        AND (reach1.dst1 COLLATE "C") = n2."sku" COLLATE "C"
     )
 )
 [('BOOK',), ('LAMP',)]
@@ -340,14 +354,14 @@ WHERE EXISTS (
   WHERE n1."country" COLLATE "C" = %s::text
     AND EXISTS (
       WITH RECURSIVE reach1 (current, depth, trail) AS (
-        SELECT ARRAY['Order', e11."id"::text]::text, 1, ARRAY['0:' || ARRAY[e11."customer_id"::text, e11."id"::text]::text]
+        SELECT ARRAY['Order', e11."id"::text]::text COLLATE "C", 1, ARRAY['0:' || ARRAY[e11."customer_id"::text, e11."id"::text]::text COLLATE "C"]
         FROM "order" AS e11
         WHERE e11."customer_id" = n1."id"
         UNION ALL
         SELECT step1.next_key, reach1.depth + 1, reach1.trail || step1.identity
         FROM reach1
         JOIN (
-          SELECT ARRAY['Order', e12."order_id"::text]::text AS cursor_key, ARRAY['Product', e12."product_sku"::text]::text AS next_key, '1:' || ARRAY[e12."order_id"::text, e12."product_sku"::text]::text AS identity
+          SELECT ARRAY['Order', e12."order_id"::text]::text COLLATE "C" AS cursor_key, ARRAY['Product', e12."product_sku"::text]::text COLLATE "C" AS next_key, '1:' || ARRAY[e12."order_id"::text, e12."product_sku"::text]::text COLLATE "C" AS identity
           FROM "order_line" AS e12
           WHERE e12."product_sku" IS NOT NULL
         ) AS step1 ON step1.cursor_key = reach1.current
@@ -357,7 +371,7 @@ WHERE EXISTS (
       SELECT 1
       FROM reach1
       WHERE reach1.depth BETWEEN 1 AND 2
-        AND reach1.current = ARRAY['Product', n2."sku"::text]::text
+        AND reach1.current = ARRAY['Product', (n2."sku" COLLATE "C")::text]::text COLLATE "C"
     )
 )
 ('FR',) [('LAMP',), ('MUG',)]
@@ -421,7 +435,10 @@ WHERE o1."found" IS NULL
 () [(4,)]
 ```
 The `WHERE` is a boundary, not a predicate pushed into the optional body: written inside the `OPTIONAL MATCH`, `o IS NULL` would filter the orders it found, match nothing for every customer and bring all four back. Outside, the optional side's `found` column decides, and since `o IS NULL` pins that group to its one null row no `DISTINCT` is needed.
-`WITH c, o` keeps exactly those variables; anything bound earlier is gone afterwards, and a later reference to it is a `CypherSemanticError` naming it. Rename with `WITH c AS customer` — the keys do not change — and chain clauses with another `WITH` to rebind again. `WITH DISTINCT` is accepted and does nothing: the result is a key set already. Only whole variables are supported for 0.1.0: aggregation, a function call, a property projection, `WITH *`, `ORDER BY`, `SKIP` and `LIMIT` inside `WITH` raise `UnsupportedCypherError` with a hint. The `WHERE` after the `WITH` may also name variables bound before it — `WITH c WHERE o IS NULL` compiles and keeps the customers without orders.
+
+`WITH c, o` keeps exactly those variables; anything bound earlier is gone afterwards, and a later reference to it is a `CypherSemanticError` naming it. Rename with `WITH c AS customer` — the keys do not change — and chain clauses with another `WITH` to rebind again. `WITH DISTINCT` is accepted and does nothing: the result is a key set already.
+
+Only whole variables are supported for 0.1.0: aggregation, a function call, a property projection, `WITH *`, `ORDER BY`, `SKIP` and `LIMIT` inside `WITH` raise `UnsupportedCypherError` with a hint. The `WHERE` after the `WITH` may also name variables bound before it — `WITH c WHERE o IS NULL` compiles and keeps the customers without orders.
 ## 14. Ask whether something exists, do not fetch it
 A permission question is not a fetch. "Has this customer ordered the lamp?" needs a yes or no per customer, not the order rows, and a pattern written in `WHERE` is exactly that question. Wrap the pattern in `EXISTS { ... }` when it needs a `WHERE` or names of its own:
 ```python
@@ -439,7 +456,7 @@ WHERE EXISTS (
   SELECT 1
   FROM "order" AS n2
   JOIN "order_line" AS r1 ON r1."order_id" = n2."id"
-  JOIN "product" AS n3 ON n3."sku" = r1."product_sku"
+  JOIN "product" AS n3 ON n3."sku" COLLATE "C" = r1."product_sku" COLLATE "C"
   WHERE n2."customer_id" = n1."id"
     AND n3."sku" COLLATE "C" = %s::text
 )
@@ -488,16 +505,16 @@ WHERE EXISTS (
       EXISTS (
         SELECT 1
         FROM "substitute" AS r1
-        WHERE r1."product_sku" = n1."sku"
-          AND r1."alternative_sku" = n2."sku"
+        WHERE r1."product_sku" COLLATE "C" = n1."sku" COLLATE "C"
+          AND r1."alternative_sku" COLLATE "C" = n2."sku" COLLATE "C"
       )
       OR EXISTS (
         SELECT 1
         FROM "product" AS n3
-        JOIN "substitute" AS r2 ON r2."alternative_sku" = n3."sku"
-        JOIN "substitute" AS r3 ON r3."product_sku" = n3."sku"
-        WHERE r2."product_sku" = n1."sku"
-          AND r3."alternative_sku" = n2."sku"
+        JOIN "substitute" AS r2 ON r2."alternative_sku" COLLATE "C" = n3."sku" COLLATE "C"
+        JOIN "substitute" AS r3 ON r3."product_sku" COLLATE "C" = n3."sku" COLLATE "C"
+        WHERE r2."product_sku" COLLATE "C" = n1."sku" COLLATE "C"
+          AND r3."alternative_sku" COLLATE "C" = n2."sku" COLLATE "C"
           AND (r2."product_sku", r2."alternative_sku") <> (r3."product_sku", r3."alternative_sku")
       )
     )
@@ -562,7 +579,11 @@ WHERE starts_with((n1."name" COLLATE "C"), %s::text)
   AND position(%s::text in (n1."name" COLLATE "C")) > 0
 ('A', 'a') [(1,), (3,)]
 ```
-`STARTS WITH` is PostgreSQL's `starts_with` (which needs PostgreSQL ≥ 15), `CONTAINS` is `position(needle in (value COLLATE "C")) > 0`, and `ENDS WITH` — which PostgreSQL has no function for — is `right((value COLLATE "C"), length(needle)) = needle`, the one that binds its needle twice. None is `LIKE`, and each pins the column with `COLLATE "C"` so a case-insensitive or nondeterministic collation cannot make it match more than the characters say. An empty needle matches every non-NULL string, and NULL on either side makes the answer NULL, which `NOT` keeps NULL, so a customer with no name is never in the result. `=~` matches a regular expression against the whole string: the pattern is a bound parameter wrapped in `^(?: … )$`, so `'ab'` matches `ab` but not the `ab` inside `abc`, and `NOT` emits PostgreSQL's `!~`. Anchoring is Cypher's own whole-string match; a `^` or `$` in the pattern is redundant but harmless. The column carries the same `COLLATE "C"` pin, so the match is by code point whatever the column's collation, nondeterministic or not. The engine is PostgreSQL's POSIX regular expressions, not Java's, so `\d` and character classes work while Java-only constructs do not — `\Q…\E` is not supported, so escape metacharacters with a backslash. A pattern whose parentheses are unbalanced, or that starts with a `(?flags)` group, is refused at compile time; any other pattern PostgreSQL cannot parse raises `psycopg.errors.InvalidRegularExpression` when you run the SQL, and the pattern value never appears in the SQL.
+`STARTS WITH` is PostgreSQL's `starts_with` (which needs PostgreSQL ≥ 15), `CONTAINS` is `position(needle in (value COLLATE "C")) > 0`, and `ENDS WITH` — which PostgreSQL has no function for — is `right((value COLLATE "C"), length(needle)) = needle`, the one that binds its needle twice. None is `LIKE`, and each pins the column with `COLLATE "C"` so a case-insensitive or nondeterministic collation cannot make it match more than the characters say. An empty needle matches every non-NULL string, and NULL on either side makes the answer NULL, which `NOT` keeps NULL, so a customer with no name is never in the result.
+
+`=~` matches a regular expression against the whole string: the pattern is a bound parameter wrapped in `^(?: … )$`, so `'ab'` matches `ab` but not the `ab` inside `abc`, and `NOT` emits PostgreSQL's `!~`. Anchoring is Cypher's own whole-string match; a `^` or `$` in the pattern is redundant but harmless. The column carries the same `COLLATE "C"` pin, so the match is by code point whatever the column's collation, nondeterministic or not.
+
+The engine is PostgreSQL's POSIX regular expressions, not Java's, so `\d` and character classes work while Java-only constructs do not — `\Q…\E` is not supported, so escape metacharacters with a backslash. A pattern whose parentheses are unbalanced, or that starts with a `(?flags)` group, is refused at compile time; any other pattern PostgreSQL cannot parse raises `psycopg.errors.InvalidRegularExpression` when you run the SQL, and the pattern value never appears in the SQL.
 
 ## 16. Order and page the keys
 A key set has no order until you ask for one. `ORDER BY o` sorts by `o`'s key columns in key order, and `SKIP`/`LIMIT` page the result after that sort; every value is bound, so a page never becomes SQL text:
@@ -587,7 +608,9 @@ OFFSET %s::bigint
 FETCH FIRST (%s::bigint) ROWS ONLY
 (1, 1) [(11,)]
 ```
-`OFFSET` and `FETCH FIRST` take `$skip` and `$limit` as `%s::bigint` parameters, in the query's own `SKIP` then `LIMIT` order (`FETCH FIRST` accepts only a parenthesised cast, hence the brackets). `LIMIT 0` returns no row, `SKIP` past the end returns nothing, and a negative literal is a compile error while a negative, oversized or non-`int` parameter is a `ParameterError` naming the parameter and never its value. A query without `ORDER BY` still compiles; the rows PostgreSQL picks for a page are then not deterministic.
+`OFFSET` and `FETCH FIRST` take `$skip` and `$limit` as `%s::bigint` parameters, in the query's own `SKIP` then `LIMIT` order (`FETCH FIRST` accepts only a parenthesised cast, hence the brackets).
+
+`LIMIT 0` returns no row, `SKIP` past the end returns nothing, and a negative literal is a compile error while a negative, oversized or non-`int` parameter is a `ParameterError` naming the parameter and never its value. A query without `ORDER BY` still compiles; the rows PostgreSQL picks for a page are then not deterministic.
 
 `DESC` reverses every key column, which matters for a composite key. A review is identified by `(customer_id, product_sku)`, so both columns flip:
 ```python
@@ -613,6 +636,8 @@ FROM "product" AS n1
 ORDER BY n1."sku" COLLATE "C"
 [('BOOK',), ('LAMP',), ('MUG',)]
 ```
-A key column you did not declare as a property — `Review.product_sku` above — keeps its own column collation. `DISTINCT` dedupes the keys first, then the order and the page apply to that list; a collated text key is projected as the same expression it is ordered by, so PostgreSQL accepts `SELECT DISTINCT` with `ORDER BY` and `LIMIT`. Ordering is by the returned variable alone: a property (`ORDER BY p.sku`), another variable or an expression raises `UnsupportedCypherError` with a hint, because the result is a key set, not a projection.
+A key column you did not declare as a property — `Review.product_sku` above — keeps its own column collation. `DISTINCT` dedupes the keys first, then the order and the page apply to that list; a collated text key is projected as the same expression it is ordered by, so PostgreSQL accepts `SELECT DISTINCT` with `ORDER BY` and `LIMIT`.
+
+Ordering is by the returned variable alone: a property (`ORDER BY p.sku`), another variable or an expression raises `UnsupportedCypherError` with a hint, because the result is a key set, not a projection.
 
 For compile, planning and execution numbers on a 10,000-customer shop, the plans they produce, and the index a non-`C` collation needs, see [Performance](performance.md).
