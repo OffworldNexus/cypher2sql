@@ -10,7 +10,10 @@ site_dir = "site"
 # Working notes for maintainers (LESSONS, research) never become a public page.
 exclude_docs = "notes/*"
 copyright = "Copyright &copy; 2026 OffworldNexus"
-extra_css = ["assets/stylesheets/extra.css"]
+extra_css = ["assets/stylesheets/extra.css", "assets/charts/c2s-charts.css"]
+# The benchmark charts are custom elements defined by this one ES module (charts-src/, dev-only
+# build). Pinning `type = "module"` matters: Zensical infers module only for `.mjs`.
+extra_javascript = [{ path = "assets/charts/c2s-charts.js", type = "module" }]
 
 nav = [
   { "Home" = "index.md" },
@@ -34,6 +37,28 @@ features = [
   "navigation.tracking",
   "search.highlight",
 ]
+
+# Automatic (follows the OS) + explicit light/dark entries.
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+primary = "indigo"
+accent = "indigo"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+primary = "indigo"
+accent = "indigo"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to system preference"
 
 [project.markdown_extensions]
 admonition = {}

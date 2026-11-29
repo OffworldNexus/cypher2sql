@@ -293,6 +293,13 @@ def test_the_table_scroll_stylesheet_is_built_and_linked(site: Path) -> None:
         )
 
 
+def test_the_home_page_offers_light_and_dark_palettes(site: Path) -> None:
+    page = (site / "index.html").read_text(encoding="utf-8")
+    assert 'data-md-color-scheme="default"' in page
+    assert 'data-md-color-scheme="slate"' in page
+    assert "assets/stylesheets/extra.css" in page
+
+
 def test_every_internal_link_and_anchor_resolves(site: Path) -> None:
     checked = 0
     for document in sorted(site.rglob("*.html")):

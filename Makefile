@@ -37,15 +37,17 @@ docs-check:
 # digest, which means a network pull the first time. `make bench` loads the same shop into
 # PostgreSQL (a private throwaway cluster unless PGBENCH_DSN names one) and Neo4j at 2,000 and
 # 200,000 orders, times six shapes on both, writes `scripts/bench/bench.json` with every raw
-# sample, and regenerates the SVGs `docs/assets/charts/` publishes from that artifact.
+# sample, and regenerates the static chart pages `docs/assets/charts/` publishes from it.
 bench:
 	$(UV) python -m scripts.bench
-	$(UV) python -m scripts.bench.charts
+	$(MAKE) charts
 
-# The charts alone: read the tracked artifact and rewrite `docs/assets/charts/`. Deterministic,
-# Docker-free, so a documentation change never needs a re-measurement to redraw a figure.
+# The charts alone: read the tracked artifact and rebuild `docs/assets/charts/`. Docker-free, so a
+# documentation change never needs a re-measurement to redraw a figure. Node is a dev-only tool for
+# this target: `make docs` and `make check` consume the committed bundle and never need it.
 charts:
-	$(UV) python -m scripts.bench.charts
+	@command -v node >/dev/null 2>&1 || { echo "make charts needs Node.js (dev-only)"; exit 1; }
+	cd charts-src && npm ci && npm run build
 
 # The equality gate alone: the small dataset, both engines, every shape's keys compared.
 bench-check:

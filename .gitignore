@@ -12,3 +12,7 @@ site/
 # Local harness runtime state (autopilot flag, journal, budget report)
 .harness/state/
 .opencode/plugins/*/node_modules/
+# Dev-only chart build (`make charts`): dependencies and the module build.mjs regenerates from
+# scripts/bench/bench.json before every build. The committed output is docs/assets/charts/.
+charts-src/node_modules/
+charts-src/src/lib/benchData.js

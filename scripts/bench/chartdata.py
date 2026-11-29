@@ -1,10 +1,10 @@
-"""The benchmark artifact as the charts read it: validation, box statistics and the headline.
+"""The benchmark artifact as the docs and the chart build read it: validation and the headline.
 
-`scripts/bench/bench.json` is the single source of truth for every figure `README.md` and
-`docs/performance.md` publish. This module reads it once, refuses an artifact whose stored
-percentiles its own raw samples do not reproduce, and returns frozen slices;
-`scripts.bench.charts` turns those slices into SVG. Nothing here draws anything, and nothing here
-reads the clock, the environment or a hash order.
+`scripts/bench/bench.json` is the single source of truth for every figure `README.md`,
+`docs/performance.md` and the static chart pages under `docs/assets/charts/` publish. This module
+reads it once, refuses an artifact whose stored percentiles its own raw samples do not reproduce,
+and returns frozen slices; `charts-src/build.mjs` turns those slices into the chart pages. Nothing
+here draws anything, and nothing here reads the clock, the environment or a hash order.
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ Timing = Measurement | Cancelled
 
 @dataclass(frozen=True, slots=True)
 class Shape:
-    """One query shape on both engines, as the combined chart and its own file need it."""
+    """One query shape on both engines, as the speedup and detail pages need it."""
 
     kind: int
     name: str
@@ -82,17 +82,6 @@ class Report:
 
     shapes: tuple[Shape, ...]
     ingest: tuple[Ingest, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class Box:
-    """Tukey quartiles, whiskers and outliers of one raw sample array, in the array's unit."""
-
-    q1: float
-    q3: float
-    whisker_low: float
-    whisker_high: float
-    outliers: tuple[float, ...]
 
 
 # --- parsing ------------------------------------------------------------------------------------
@@ -285,27 +274,6 @@ def _text(raw: object, where: str) -> str:
 # --- statistics ---------------------------------------------------------------------------------
 
 
-def box_stats(samples: Sequence[float]) -> Box:
-    """Tukey's box of one raw sample: quartiles, 1.5-IQR whiskers and the points beyond them."""
-    q1 = percentile(samples, 0.25)
-    q3 = percentile(samples, 0.75)
-    iqr = q3 - q1
-    low_fence = q1 - 1.5 * iqr
-    high_fence = q3 + 1.5 * iqr
-    inside = [value for value in samples if low_fence <= value <= high_fence]
-    if not inside:
-        raise ValueError("a box with no sample inside 1.5 IQR of its quartiles")
-    whisker_low = min(inside)
-    whisker_high = max(inside)
-    return Box(
-        q1=q1,
-        q3=q3,
-        whisker_low=whisker_low,
-        whisker_high=whisker_high,
-        outliers=tuple(value for value in samples if value < whisker_low or value > whisker_high),
-    )
-
-
 def ratios(report: Report) -> tuple[tuple[int, float], ...]:
     """Each finished shape's p50 multiplier over Neo4j: Neo4j's p50 divided by ours.
 
@@ -334,27 +302,6 @@ def headline(report: Report) -> tuple[float, float, float]:
         median(values),
         math.exp(math.fsum(math.log(value) for value in values) / len(values)),
     )
-
-
-def summary_lines(report: Report) -> tuple[str, ...]:
-    """The exact lines the documents quote, formatted once from unrounded values."""
-    lines = []
-    for shape in report.shapes:
-        ours = finished_p50(shape.postgres)
-        theirs = finished_p50(shape.neo4j)
-        if ours is None or theirs is None:
-            continue
-        lines.append(
-            f"shape {shape.kind}: pg {ours:.3f} ms / neo4j {theirs:.3f} ms = {theirs / ours:.1f}x"
-        )
-    maximum, middle, geometric = headline(report)
-    lines.extend([f"max: {maximum:.1f}x", f"median: {middle:.1f}x", f"geomean: {geometric:.1f}x"])
-    postgres, neo4j = ingest_pair(report)
-    lines.append(
-        f"ingest raw: PostgreSQL {postgres.raw_seconds:.3f} s vs "
-        f"Neo4j {neo4j.raw_seconds:.3f} s = {neo4j.raw_seconds / postgres.raw_seconds:.1f}x"
-    )
-    return tuple(lines)
 
 
 def finished_p50(timing: Timing) -> float | None:
