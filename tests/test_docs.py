@@ -1,6 +1,7 @@
 """Executable documentation: run every `sql`/`python` fence in the docs on real PostgreSQL.
 
-Documents: `docs/tutorial.md`, `docs/api.md`, `docs/performance.md`, `README.md`. Each document
+Documents: `docs/tutorial.md`, `docs/api.md`, `docs/api-semantics.md`, `docs/performance.md`,
+`README.md`. Each document
 gets one fresh database (the `document_database` fixture) and one shared Python namespace; every
 executable fence is one pytest item, in document order, with the id `<path>:<line>` of the
 opening fence.
@@ -56,6 +57,7 @@ REPO = Path(__file__).resolve().parent.parent
 DOCUMENTS: tuple[Path, ...] = (
     Path("docs/tutorial.md"),
     Path("docs/api.md"),
+    Path("docs/api-semantics.md"),
     Path("docs/performance.md"),
     Path("README.md"),
 )

@@ -237,8 +237,8 @@ parameter $price is not a valid int (line 1, column 35)
                                     ^^^^^^
 hint: pass an int in int64 range or a float
 ```
-A `float` property never compares with an `int` or `Decimal` one — see [Mixing property types](api.md#mixing-property-types).
-Identifiers come only from your `Schema`; [`Limits`](api.md#limits) bound compilation. Errors name what your `Schema` declares, so give each audience its own `Schema`.
+A `float` property never compares with an `int` or `Decimal` one — see [Mixing property types](api-semantics.md#mixing-property-types).
+Identifiers come only from your `Schema`; [`Limits`](api-semantics.md#limits) bound compilation. Errors name what your `Schema` declares, so give each audience its own `Schema`.
 Limits do not bound execution: set `statement_timeout` (and a row cap) where untrusted queries run.
 ## 10. Any number of hops
 A product can be substituted by another, and that one by a third. "Which products can I serve if `MUG` is
@@ -294,13 +294,13 @@ path may not walk the same `substitute` row twice, so the two hops must read dif
 so no edge row is read. A bound may name its relationship type, as here; leave the type out to walk every
 declared edge (step 11).
 A typed bound's hops are joins while they fit, so every length it allows counts against
-[`max_pattern_size`](api.md#limits) (each hop of the one-hop and of the two-hop alternative); a
+[`max_pattern_size`](api-semantics.md#limits) (each hop of the one-hop and of the two-hop alternative); a
 bound past `max_path_length`, or a running join total past `max_pattern_size`, raises
 `LimitExceededError`, never partial SQL. An untyped bound is one walk instead: its branches count
-against [`max_edge_branches`](api.md#limits), never `max_pattern_size`.
+against [`max_edge_branches`](api-semantics.md#limits), never `max_pattern_size`.
 An open-ended `*` (or `*1..`) has no fixed number of joins, and a bound whose hops exceed the join budget
 cannot be a fixed number of joins either; both compile with `WITH RECURSIVE` instead — a walk bounded by
-[`open_path_length`](api.md#limits) (`*` resolved first) or by the bound. `open_path_length` has no
+[`open_path_length`](api-semantics.md#limits) (`*` resolved first) or by the bound. `open_path_length` has no
 default: the keyword on `Limits` above sets it, and leaving it unset raises `LimitExceededError`. It
 is at most `max_path_length`. The walk carries the rows it has read and stops at its depth even on a
 cycle, so it never reads a row twice; a chain longer than N is cut there silently — no error — and keys
@@ -402,8 +402,8 @@ one-path-never-reuses-a-row rule as step 10. `->` follows every declared edge fo
 backward, and `-` both ways. The walk counts hops and stops at the last hop that can land on `p`, never past the
 bound, so a cycle terminates and a chain longer than the bound is cut silently; `*0..0` is the identity, both
 sides the same node with no edge read. An omitted upper end (`*1..`) uses
-[`open_path_length`](api.md#limits), an upper end past `max_path_length` raises, and each declared-edge branch
-the walk unions counts against [`max_edge_branches`](api.md#limits) (two here: `PLACED` forward from `Customer`,
+[`open_path_length`](api-semantics.md#limits), an upper end past `max_path_length` raises, and each declared-edge branch
+the walk unions counts against [`max_edge_branches`](api-semantics.md#limits) (two here: `PLACED` forward from `Customer`,
 `CONTAINS` forward from `Order`). Every returned key appears once.
 ## 12. Find the customers who did not place order 12
 A required pattern drops a row when it finds nothing; `OPTIONAL MATCH` keeps it and leaves the variables it introduced missing. Order 12 is Alan's order, and every customer who did not place it comes back:

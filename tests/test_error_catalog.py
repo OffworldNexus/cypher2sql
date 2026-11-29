@@ -1,10 +1,11 @@
 """The documented error catalog, proven against a representative trigger.
 
-`docs/api.md` carries a machine-readable table between `<!-- error-catalog -->` markers. This
-module parses it, runs one trigger per documented message key, and checks the documented shape:
-the public exception type, a one-line non-empty `reason`, 1-based `line`/`column`, a `span` inside
-the query text, and a `hint` that matches the documented pattern. Every example is also an
-executable `python` fence of `docs/api.md`, so `tests/test_docs.py` runs it in `make check`.
+`docs/api-semantics.md` carries a machine-readable table between `<!-- error-catalog -->` markers;
+`docs/api.md` keeps the exception hierarchy. This module parses the catalog, runs one trigger per
+documented message key, and checks the documented shape: the public exception type, a one-line
+non-empty `reason`, 1-based `line`/`column`, a `span` inside the query text, and a `hint` that
+matches the documented pattern. Every example is also an executable `python` fence of
+`docs/api-semantics.md`, so `tests/test_docs.py` runs it in `make check`.
 
 Adding a message to the catalog without a trigger here, or a trigger without a documented row,
 fails this file; the table and the checked behaviour cannot drift apart.
@@ -38,6 +39,7 @@ from cypher2sql._errors import _MAX_SCHEMA_MESSAGE_BYTES
 from tests.test_docs import BLOCKS, REPO
 
 API_DOC = Path("docs/api.md")
+CATALOG_DOC = Path("docs/api-semantics.md")
 _CATALOG_OPEN = "<!-- error-catalog -->"
 _CATALOG_CLOSE = "<!-- /error-catalog -->"
 
@@ -171,13 +173,13 @@ def _strip_cell(cell: str) -> str:
 
 
 def _parse_catalog() -> tuple[CatalogRow, ...]:
-    lines = (REPO / API_DOC).read_text(encoding="utf-8").splitlines()
+    lines = (REPO / CATALOG_DOC).read_text(encoding="utf-8").splitlines()
     try:
         start = lines.index(_CATALOG_OPEN)
         end = lines.index(_CATALOG_CLOSE, start)
     except ValueError:  # pragma: no cover - the document is part of this test's contract
         pytest.fail(
-            f"{API_DOC} must delimit the error catalog with {_CATALOG_OPEN} / {_CATALOG_CLOSE}"
+            f"{CATALOG_DOC} must delimit the error catalog with {_CATALOG_OPEN} / {_CATALOG_CLOSE}"
         )
     rows: list[CatalogRow] = []
     for line in lines[start + 1 : end]:
@@ -185,7 +187,7 @@ def _parse_catalog() -> tuple[CatalogRow, ...]:
             continue
         cells = [_strip_cell(cell) for cell in line.strip().strip("|").split("|")]
         if len(cells) != 4:
-            pytest.fail(f"{API_DOC}: a catalog row has {len(cells)} cells, not 4: {line!r}")
+            pytest.fail(f"{CATALOG_DOC}: a catalog row has {len(cells)} cells, not 4: {line!r}")
         if cells[0] in {"Type", "---"} or set(cells[0]) <= {"-", ":", " "}:
             continue
         rows.append(CatalogRow(*cells))
@@ -255,9 +257,9 @@ def test_every_documented_message_matches_its_shape(row: CatalogRow) -> None:
 
 
 def test_every_catalog_example_is_an_executable_api_fence() -> None:
-    """Each example is a substring of a python fence in api.md that test_docs runs."""
+    """Each example is a substring of a python fence in api-semantics.md that test_docs runs."""
     fences = [
-        block.body for block in BLOCKS if block.path == API_DOC and block.language == "python"
+        block.body for block in BLOCKS if block.path == CATALOG_DOC and block.language == "python"
     ]
 
     missing = [row.key for row in _ROWS if not any(row.example in body for body in fences)]

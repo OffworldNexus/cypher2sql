@@ -15,6 +15,7 @@ nav = [
   { "Home" = "index.md" },
   { "Tutorial" = "tutorial.md" },
   { "API reference" = "api.md" },
+  { "API semantics" = "api-semantics.md" },
   { "Design" = "design.md" },
   { "Performance" = "performance.md" },
   { "Releasing (maintainers)" = "release.md" },
