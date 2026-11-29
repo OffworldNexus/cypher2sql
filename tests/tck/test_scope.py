@@ -505,3 +505,17 @@ def test_auto_classifier_never_promotes_a_scenario(
         for feature in features.values()
         for scenario in feature.scenarios
     )
+
+
+def test_regex_dialect_is_a_real_hand_set_category() -> None:
+    # `=~` compiles to POSIX ARE, so a scenario whose expected answer only Java's engine gives is
+    # out of scope by hand: the classifier never emits this category, and the manifest keeps it.
+    manifest = parse_manifest(
+        '[ratchet]\nin_scope_floor = 0\n["demo/F.feature"]\n"[1] Regex" = "regex-dialect"\n'
+    )
+    features = _inventory({"demo/F.feature": ("[1] Regex",)})
+
+    assert manifest.scenarios["demo/F.feature"]["[1] Regex"] is Category.REGEX_DIALECT
+    assert validate(manifest, features) == ()
+    assert manifest.categories()[Category.REGEX_DIALECT] == 1
+    assert render_manifest(manifest).count('"regex-dialect"') == 1

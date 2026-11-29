@@ -24,9 +24,11 @@ from ._ast import (
     ExistsSubquery,
     Expr,
     HasLabel,
+    In,
     IsNull,
     LabelRef,
     Length,
+    ListLit,
     Lit,
     Match,
     Name,
@@ -39,9 +41,12 @@ from ._ast import (
     Prop,
     PropEntry,
     Query,
+    Regex,
     RelPat,
     Return,
     Selector,
+    StringOp,
+    StringPredicate,
     Var,
     Where,
     With,
@@ -89,13 +94,6 @@ _UNSUPPORTED_CLAUSES: dict[str, str] = {
     "UNWIND": "UNWIND",
     "USING": "USING",
     "YIELD": "YIELD",
-}
-
-_UNSUPPORTED_OPERATORS: dict[str, str] = {
-    "CONTAINS": "CONTAINS",
-    "ENDS": "ENDS WITH",
-    "IN": "IN",
-    "STARTS": "STARTS WITH",
 }
 
 _LITERAL_KEYWORDS = frozenset({"TRUE", "FALSE", "NULL"})
@@ -151,7 +149,13 @@ def _depth_of(expr: Expr) -> int:
     match expr:
         case Lit() | Param() | Var() | Prop():
             return 0
+        case ListLit(items=items):
+            return 1 + max((_depth_of(item) for item in items), default=0)
         case Cmp(left=left, right=right):
+            return 1 + max(_depth_of(left), _depth_of(right))
+        case In(left=left):
+            return 1 + _depth_of(left)
+        case StringPredicate(left=left, right=right) | Regex(left=left, pattern=right):
             return 1 + max(_depth_of(left), _depth_of(right))
         case And(items=items) | Or(items=items) | Xor(items=items):
             return 1 + max(_depth_of(item) for item in items)
@@ -615,18 +619,19 @@ class _Parser:
         left = self._primary()
         if self._peek().kind in _ARITHMETIC:
             raise self._unsupported(self._peek(), "arithmetic")
-        for word, feature in _UNSUPPORTED_OPERATORS.items():
-            if self._at_keyword(word):
-                raise self._unsupported(self._peek(), feature)
-        op = _COMPARISONS.get(self._peek().kind)
-        if op is not None:
-            operator = self._advance()
-            right = self._primary()
-            left = Cmp(op, left, right, operator.span, (left.span[0], right.span[1]))
-        elif isinstance(left, Var) and self._peek().kind is TokenKind.COLON:
-            self._advance()
-            label = self._name("a label")
-            left = HasLabel(left, label, (left.span[0], label.span[1]))
+        matched = self._predicate_tail(left)
+        if matched is not left:
+            left = matched
+        else:
+            op = _COMPARISONS.get(self._peek().kind)
+            if op is not None:
+                operator = self._advance()
+                right = self._primary()
+                left = Cmp(op, left, right, operator.span, (left.span[0], right.span[1]))
+            elif isinstance(left, Var) and self._peek().kind is TokenKind.COLON:
+                self._advance()
+                label = self._name("a label")
+                left = HasLabel(left, label, (left.span[0], label.span[1]))
         if self._at_keyword("IS"):
             self._advance()
             negated = False
@@ -636,6 +641,66 @@ class _Parser:
             closing = self._expect_keyword("NULL")
             return IsNull(left, negated, (left.span[0], closing.span[1]))
         return left
+
+    def _predicate_tail(self, left: Expr) -> Expr:
+        """The infix predicates that may follow one operand: `IN`, the three string ones, `=~`.
+
+        Cypher binds them tighter than `=`; this compiler accepts one of them per operand, which
+        is every shape a key set filters with, and never chains two into one condition.
+        """
+        if self._at_keyword("IN"):
+            return self._in(left)
+        if self._at_keyword("STARTS", "ENDS", "CONTAINS"):
+            return self._string_predicate(left)
+        if self._peek().kind is TokenKind.REGEX:
+            operator = self._advance()
+            pattern = self._primary()
+            return Regex(left, pattern, operator.span, (left.span[0], pattern.span[1]))
+        return left
+
+    def _in(self, left: Expr) -> In:
+        """`left IN [items]` or `left IN $parameter`; the list itself is always one token."""
+        operator = self._advance()
+        token = self._peek()
+        if token.kind is TokenKind.LBRACKET:
+            items: ListLit | Param = self._list_literal()
+        elif token.kind in (TokenKind.PARAM, TokenKind.INTERPOLATION):
+            self._advance()
+            items = Param(cast(str, token.value), token.span)
+        else:
+            raise self._syntax(
+                f"expected a list literal or a $parameter after IN, found {describe(token)}",
+                token.span,
+            )
+        return In(left, items, operator.span, (left.span[0], items.span[1]))
+
+    def _list_literal(self) -> ListLit:
+        """`[item, ...]`, possibly empty; each item is an expression this compiler can bind."""
+        opening = self._expect(TokenKind.LBRACKET)
+        items: list[Expr] = []
+        with self._nested(opening.span):
+            if self._peek().kind is not TokenKind.RBRACKET:
+                items.append(self._expression())
+                while self._peek().kind is TokenKind.COMMA:
+                    self._advance()
+                    items.append(self._expression())
+            closing = self._expect(TokenKind.RBRACKET)
+        return ListLit(tuple(items), (opening.span[0], closing.span[1]))
+
+    def _string_predicate(self, left: Expr) -> StringPredicate:
+        """`STARTS WITH`, `ENDS WITH` and `CONTAINS`, each taking one operand."""
+        token = self._advance()
+        word = token.text.upper()
+        match word:
+            case "CONTAINS":
+                op = StringOp.CONTAINS
+            case "STARTS" | "ENDS":
+                self._expect_keyword("WITH")
+                op = StringOp.STARTS_WITH if word == "STARTS" else StringOp.ENDS_WITH
+            case _:
+                raise AssertionError(f"internal error: {word} is not a string predicate")
+        right = self._primary()
+        return StringPredicate(op, left, right, token.span, (left.span[0], right.span[1]))
 
     def _expect_keyword(self, word: str) -> Token:
         token = self._peek()
@@ -661,6 +726,8 @@ class _Parser:
             case TokenKind.INTERPOLATION:
                 self._advance()
                 return Param(cast(str, token.value), token.span)
+            case TokenKind.LBRACKET:
+                return self._list_literal()
             case TokenKind.MINUS:
                 return self._negative_number()
             case TokenKind.LPAREN:

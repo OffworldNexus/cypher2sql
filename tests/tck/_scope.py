@@ -67,6 +67,7 @@ class Category(StrEnum):
     ORDERING_PAGING = "ordering-paging"
     UNSUPPORTED_CLAUSE = "unsupported-clause"
     UNSUPPORTED_EXPRESSION = "unsupported-expression"
+    REGEX_DIALECT = "regex-dialect"
     SCHEMALESS_ONLY = "schemaless-only"
     RUNTIME_ERROR = "runtime-error"
     SETUP_UNSUPPORTED = "setup-unsupported"

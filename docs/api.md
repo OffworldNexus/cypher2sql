@@ -182,6 +182,12 @@ listed; a property is a `PropertyType` (same-named column) or a `Column` (rename
 | `datetime.datetime` | `timestamptz` | a `datetime`, aware or naive (read in the session time zone) |
 | `uuid.UUID` | `uuid` | a `UUID` |
 
+A `$param` for `IN` is a Python `list` or `tuple` of those values (`None` allowed) and binds as
+one array parameter cast to the element type (`%s::text[]`); every element must satisfy the row
+for the compared property, or `ParameterError` names the parameter and that type. A scalar where
+a list is expected is the same error. A list or tuple in a label or type selector position is
+still `UnsupportedCypherError` (one label per pattern element).
+
 ## `Edge`
 ```text
 Edge(type: str, source: NodeType, target: NodeType, *,
@@ -250,9 +256,49 @@ An empty interval (`*2..1`, `*..0`) matches nothing; an open-ended `*a..` whose 
 `open_path_length` is not an empty interval: it raises `LimitExceededError` naming that depth, because the
 bound itself was refused, not satisfied by no path.
 
-`WHERE` over `n.prop` and `r.prop` with `= <> < <= > >=`, `AND OR XOR NOT`, `IS [NOT] NULL`, `n:Label`;
+`WHERE` over `n.prop` and `r.prop` with `= <> < <= > >=`, `IN`, `STARTS WITH`, `ENDS WITH`,
+`CONTAINS`, `=~`, `AND OR XOR NOT`, `IS [NOT] NULL`, `n:Label`;
 literals; `$params` (a value, or a declared label or type as a selector); t-string interpolations;
 `RETURN [DISTINCT] v`.
+
+`IN` tests a property against a list: `n.prop IN ['a', 'b']` or `n.prop IN $list`. A property
+list compiles to one bound array, `n."prop" = ANY(%s::text[])`, cast to the property's type. An
+empty list matches nothing — never every row. A NULL element never equals anything on its own:
+`'MUG' IN ['MUG', NULL]` is TRUE because another element matched, and `'X' IN ['MUG', NULL]` is
+NULL (no row) because none did, exactly as Cypher. A list literal holds only literals and
+`$params`; an element of a type the property can never equal simply never equals anything. A
+`$param` list must be a list of values the property can equal (NULL elements allowed; Cypher's
+one numeric domain means `1.0` fits an `int` property): a scalar, or an element the property can
+never equal, raises `ParameterError` naming the parameter and the declared type, never a value.
+The left side may also be a literal or a `$param`: membership is decided in Python, the condition
+compiles to `TRUE`, `FALSE` or `NULL` with no array placeholder, and a `TRUE` condition drops the
+`WHERE` clause entirely. `IN` needs a list literal or a `$param` on its right.
+
+`STARTS WITH`, `ENDS WITH` and `CONTAINS` compare a string property with a string literal, a
+`$param` or another string property. They compile to PostgreSQL string functions —
+`starts_with(value, %s::text)`, `position(%s::text in value) > 0`, and
+`right(value, length(%s::text)) = %s::text` for `ENDS WITH`, which binds the needle twice —
+never `LIKE`, so `%`, `_` and `\` in a value are data and the comparison is case-sensitive.
+`STARTS WITH` needs PostgreSQL ≥ 15 (`starts_with`); `CONTAINS` and `ENDS WITH` work on older
+servers. An empty needle matches every non-NULL string; NULL on either side makes the answer
+NULL, which `NOT` keeps NULL. A non-string literal operand makes the answer NULL, as in Cypher;
+a `$param` that is not a string raises `ParameterError` naming the parameter.
+
+`=~` matches a string property against a regular expression over the whole string. The pattern
+is a bound parameter, emitted as `value ~ ('^(?:' || %s::text || ')$')` (or `!~` under `NOT`),
+so `'ab'` matches `ab` but not the `ab` inside `abc`. Anchoring is the whole-string match
+Cypher specifies; a `^` or `$` in the pattern is redundant but harmless unless you rely on
+Java's multi-line `$`. The engine is PostgreSQL's native
+**POSIX regular expressions (ARE), not Java's**: `\d`, `\w`, character classes and alternation
+work, while Java-only constructs do not carry over. In particular `\Q…\E` is not an escape in
+POSIX ARE; escape each metacharacter with a backslash instead. `%` and `_` are ordinary
+characters in a pattern. A NUL or surrogate in the pattern raises `ParameterError`. A pattern
+whose unescaped parentheses are unbalanced, or that starts with a `(?flags)` group (PostgreSQL
+applies inline options only at the start of the pattern, outside the anchors), is refused at
+compile time with a teaching error. Any other pattern PostgreSQL cannot parse raises the
+driver's `InvalidRegularExpression` when the SQL executes, and the pattern value is never
+echoed. NULL on either side is NULL. A pattern is never `LIKE` text and never enters the SQL
+string.
 
 A pattern predicate — `(n)-[:T]->()`, `(n)<-[:T]-(m)`, `(n)-[:T*1..2]->()` — is a condition, not a value:
 it may appear wherever a condition may, never as a comparison operand or an `IS NULL` operand (that
@@ -324,8 +370,7 @@ single-relationship `--`, emitted as OR-of-`EXISTS`; no path at all is a `Cypher
 foreign keys that would relate them (a longer path, or more than `max_inferred_paths` equally short paths —
 declare an `Edge` or raise the limit — is a `LimitExceededError`).
 
-Before 0.1.0: lists, `IN`, string predicates. Writes and other
-projections are not planned.
+Before 0.1.0: writes and other projections are not planned.
 
 ## Errors
 ```text
@@ -335,7 +380,7 @@ Cypher2SQLError                 base of everything raised on purpose
     ├── CypherSyntaxError       the text is not valid Cypher
     ├── CypherSemanticError     unknown label, type, property or variable; ambiguity; misuse
     ├── UnsupportedCypherError  valid Cypher that cypher2sql does not compile (writes, a returned optional variable, `WITH`/an aggregate inside `EXISTS`, ...)
-    ├── ParameterError          a $param is missing, has an unsupported property type, misfits its property, or is a label/type selector naming an undeclared label/type (a list or tuple raises UnsupportedCypherError)
+    ├── ParameterError          a $param is missing, has an unsupported property type, misfits its property or its IN list, or is a label/type selector naming an undeclared label/type (in that selector position a list or tuple raises UnsupportedCypherError)
     └── LimitExceededError      a Limits field was exceeded
 ```
 `QueryError` attributes: `reason: str` (one line), `line`/`column: int` (1-based), `span: tuple[int, int]` (0-based

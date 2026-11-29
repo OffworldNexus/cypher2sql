@@ -185,6 +185,14 @@ class Comparison(StrEnum):
     GE = ">="
 
 
+class StringOp(StrEnum):
+    """The infix string predicates, spelled as the query writes them."""
+
+    STARTS_WITH = "STARTS WITH"
+    ENDS_WITH = "ENDS WITH"
+    CONTAINS = "CONTAINS"
+
+
 @dataclass(frozen=True, slots=True)
 class Lit:
     """A literal: string, integer, float, boolean or null."""
@@ -226,6 +234,52 @@ class Cmp:
     op: Comparison
     left: Expr
     right: Expr
+    op_span: Span
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class ListLit:
+    """`[item, ...]`: a list written in the query, only ever an `IN` operand for now."""
+
+    items: tuple[Expr, ...]
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class In:
+    """`left IN [items]` or `left IN $parameter`: membership in a list of values.
+
+    `items` is a list literal or a `$param` holding the whole list; nothing else is a list this
+    compiler can compare against, so the parser refuses it there rather than at bind.
+    """
+
+    left: Expr
+    items: ListLit | Param
+    op_span: Span
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class StringPredicate:
+    """`left STARTS WITH right`, `ENDS WITH` or `CONTAINS`, a condition, never a value."""
+
+    op: StringOp
+    left: Expr
+    right: Expr
+    op_span: Span
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class Regex:
+    """`left =~ pattern`: Cypher's whole-string regular-expression match.
+
+    `!~` is not a Cypher operator; a `NOT` around this node is what PostgreSQL's `!~` emits.
+    """
+
+    left: Expr
+    pattern: Expr
     op_span: Span
     span: Span
 
@@ -321,6 +375,10 @@ type Expr = (
     | Var
     | Prop
     | Cmp
+    | ListLit
+    | In
+    | StringPredicate
+    | Regex
     | And
     | Or
     | Xor

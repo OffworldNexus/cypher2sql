@@ -1,5 +1,5 @@
 # Tutorial: graph questions over your PostgreSQL schema
-In ten minutes you will describe a shop database as nodes and edges, ask it Cypher questions, and get back one plain SQL query selecting primary keys. You need Python ≥ 3.12, `pip install cypher2sql psycopg` and a scratch database (`createdb shop_tutorial`).
+In ten minutes you will describe a shop database as nodes and edges, ask it Cypher questions, and get back one plain SQL query selecting primary keys. You need Python ≥ 3.12, PostgreSQL ≥ 15, `pip install cypher2sql psycopg` and a scratch database (`createdb shop_tutorial`).
 **Status: pre-0.1.0** — the API may still change; every example below runs in `make check` today.
 ## 1. The database you already have
 Customers, orders, products (via a join table) and reviews; load it with `psql -d shop_tutorial`:
@@ -523,4 +523,43 @@ print(keys(book), keys(book_or_missing))
 ```
 `EXISTS` is two-valued instead: it is false, never NULL, when the optional side matched nothing, so it drops the row without the `CASE` guard the pattern predicate needs.
 An unlabeled `()` is legal only where exactly one declared node type fits. A typed relationship narrows both of the ends it touches, so `(c)-[:PLACED]->()` is always an `Order` and that end needs no label. An untyped `(c)-[]->()` narrows nothing: from `:Customer` a `:PLACED` row reaches an `:Order` and a `:WROTE` row reaches a `:Review`, so the schema cannot choose, and the error names the types it could not choose between: `CypherSemanticError: cannot tell which node type the pattern is: :Order or :Review`. Name the label on the ambiguous end, or name the relationship type.
-**Coming before 0.1.0:** `p.sku IN $skus`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`.
+## 15. Filter by a list and by text
+A set of accepted values is one `IN`, and the list travels as one array parameter — never as SQL text. Ask for two products by sku:
+```python
+skus = ["MUG", "BOOK"]
+by_sku = shop.to_sql("MATCH (p:Product) WHERE p.sku IN $skus RETURN p", {"skus": skus})
+print(by_sku.sql)
+print(by_sku.params, keys(by_sku))
+```
+```text output
+SELECT n1."sku"
+FROM "product" AS n1
+WHERE n1."sku" = ANY(%s::text[])
+(['MUG', 'BOOK'],) [('BOOK',), ('MUG',)]
+```
+`= ANY(%s::text[])` is the whole membership test: one placeholder, cast to the property's type array. An empty list matches nothing — never every row. A NULL element never matches on its own: `['MUG', NULL]` still matches `MUG`, and when no element matches it makes the answer NULL, so no row. A wrong-type `$param` list — or a scalar where a list is expected — raises `ParameterError` naming the parameter and the declared type, never a value; a literal element of another type simply never equals anything. A list written in the query, `p.sku IN ['MUG', 'BOOK']`, compiles to the same SQL with the same array parameter.
+
+A search box binds what the user typed and compares with string functions, so `%`, `_` and a backslash are characters, not wildcards, and case matters. Two customers' names start with `A`, and both also contain a lowercase `a`:
+```python
+prefix = shop.to_sql("MATCH (c:Customer) WHERE c.name STARTS WITH $q RETURN c", {"q": "A"})
+search = shop.to_sql(
+    "MATCH (c:Customer) WHERE c.name STARTS WITH $first AND c.name CONTAINS $part RETURN c",
+    {"first": "A", "part": "a"},
+)
+print(prefix.sql)
+print(prefix.params, keys(prefix))
+print(search.sql)
+print(search.params, keys(search))
+```
+```text output
+SELECT n1."id"
+FROM "customer" AS n1
+WHERE starts_with(n1."name", %s::text)
+('A',) [(1,), (3,)]
+SELECT n1."id"
+FROM "customer" AS n1
+WHERE starts_with(n1."name", %s::text)
+  AND position(%s::text in n1."name") > 0
+('A', 'a') [(1,), (3,)]
+```
+`STARTS WITH` is PostgreSQL's `starts_with` (which needs PostgreSQL ≥ 15), `CONTAINS` is `position(needle in value) > 0`, and `ENDS WITH` — which PostgreSQL has no function for — is `right(value, length(needle)) = needle`, the one that binds its needle twice. None is `LIKE`. An empty needle matches every non-NULL string, and NULL on either side makes the answer NULL, which `NOT` keeps NULL, so a customer with no name is never in the result. `=~` matches a regular expression against the whole string: the pattern is a bound parameter wrapped in `^(?: … )$`, so `'ab'` matches `ab` but not the `ab` inside `abc`, and `NOT` emits PostgreSQL's `!~`. Anchoring is Cypher's own whole-string match; a `^` or `$` in the pattern is redundant but harmless. The engine is PostgreSQL's POSIX regular expressions, not Java's, so `\d` and character classes work while Java-only constructs do not — `\Q…\E` is not supported, so escape metacharacters with a backslash. A pattern whose parentheses are unbalanced, or that starts with a `(?flags)` group, is refused at compile time; any other pattern PostgreSQL cannot parse raises `psycopg.errors.InvalidRegularExpression` when you run the SQL, and the pattern value never appears in the SQL.

@@ -677,6 +677,7 @@ def test_report_first_line_is_exact_when_everything_ran() -> None:
         "ordering-paging: 0",
         "unsupported-clause: 0",
         "unsupported-expression: 0",
+        "regex-dialect: 0",
         "schemaless-only: 0",
         "runtime-error: 0",
         "setup-unsupported: 0",

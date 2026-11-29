@@ -565,10 +565,6 @@ def test_an_unknown_label_in_where_is_a_semantic_error() -> None:
     "text",
     [
         "MATCH (c:Customer) WHERE toUpper(c.name) = 'ADA' RETURN c",
-        "MATCH (c:Customer) WHERE c.name IN $names RETURN c",
-        "MATCH (c:Customer) WHERE c.name STARTS WITH 'A' RETURN c",
-        "MATCH (c:Customer) WHERE c.name ENDS WITH 'a' RETURN c",
-        "MATCH (c:Customer) WHERE c.name CONTAINS 'd' RETURN c",
     ],
 )
 def test_expressions_outside_the_slice_are_unsupported_with_a_span(text: str) -> None:

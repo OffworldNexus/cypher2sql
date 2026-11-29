@@ -10,9 +10,10 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from ._ir import ConstValue, Orientation
+from ._ir import BStringOp, ConstValue, Orientation
 from ._plan import (
     And,
+    AnyEq,
     AnyOf,
     Bool,
     CaseNull,
@@ -33,8 +34,10 @@ from ._plan import (
     Parity,
     Placeholder,
     Recursive,
+    Regex,
     Select,
     SqlExpr,
+    StringCall,
     TupleNe,
     UntypedWalk,
     WalkHop,
@@ -495,17 +498,51 @@ class _Emitter:
             return text
         return f"({text})"
 
+    def string_call(self, op: BStringOp, column: SqlExpr, operand: SqlExpr, indent: int) -> str:
+        """One string predicate as a PostgreSQL function or a `position` test.
+
+        `starts_with` exists since PostgreSQL 15. PostgreSQL has no `ends_with` (checked on the
+        test server, 18), so the suffix test is `right(string, length(needle)) = needle`.
+        `position` is the substring test, so `%`, `_` and a backslash are never patterns. These
+        compare code points, so they do not depend on the column's collation.
+        """
+        left = self.group(column, indent)
+        match op:
+            case BStringOp.CONTAINS:
+                return f"position({self.group(operand, indent)} in {left}) > 0"
+            case BStringOp.STARTS_WITH:
+                return f"starts_with({left}, {self.group(operand, indent)})"
+            case BStringOp.ENDS_WITH:
+                # The suffix test is `right(string, length(needle)) = needle`; the needle is
+                # written twice, so its value is bound twice (textual order keeps them equal).
+                pattern = self.group(operand, indent)
+                return f"right({left}, length({pattern})) = {self.group(operand, indent)}"
+
     def expression(self, expr: SqlExpr, indent: int) -> str:
         match expr:
             case ColRef():
                 return self.column(expr)
-            case Placeholder(value_index=index, pg_type=pg_type):
+            case Placeholder(value_index=index, pg_type=pg_type, array=array):
                 self.params.append(self._values[index])
-                return f"%s::{pg_type}"
+                cast = f"{pg_type}[]" if array else pg_type
+                return f"%s::{cast}"
             case Bool(value=value):
                 return _CONST_TEXT[value]
             case Nan(pg_type=pg_type):
                 return f"'NaN'::{pg_type}"
+            case AnyEq(column=column, values=values):
+                return (
+                    f"{self.group(column, indent, comparison=True)} = "
+                    f"ANY({self.expression(values, indent)})"
+                )
+            case StringCall(op=op, column=column, operand=operand):
+                return self.string_call(op, column, operand, indent)
+            case Regex(column=column, pattern=pattern, negated=negated):
+                operator = "!~" if negated else "~"
+                return (
+                    f"{self.group(column, indent, comparison=True)} {operator} "
+                    f"('^(?:' || {self.group(pattern, indent)} || ')$')"
+                )
             case Collate(operand=operand):
                 return f'{self.group(operand, indent)} COLLATE "C"'
             case IsNull(operand=operand, negated=negated):

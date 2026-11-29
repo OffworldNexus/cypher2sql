@@ -49,9 +49,11 @@ from ._ast import (
     ExistsSubquery,
     Expr,
     HasLabel,
+    In,
     IsNull,
     LabelRef,
     Length,
+    ListLit,
     Lit,
     Match,
     Name,
@@ -63,9 +65,12 @@ from ._ast import (
     PatternPredicate,
     Prop,
     Query,
+    Regex,
     RelPat,
     Return,
     Selector,
+    StringOp,
+    StringPredicate,
     Var,
     Where,
     With,
@@ -77,6 +82,7 @@ from ._compare import (
     _NAN_TYPES,
     _fits,
     _fold_values,
+    _int_fits,
     _is_nan,
     _mismatch,
     _nan_cast,
@@ -100,6 +106,7 @@ from ._errors import (
 from ._infer import _columns, _PathFinder
 from ._ir import (
     BAnd,
+    BArray,
     BCmp,
     BCol,
     BConst,
@@ -107,6 +114,7 @@ from ._ir import (
     BExpr,
     BFold,
     BHop,
+    BIn,
     BInferred,
     BIsNull,
     BNaN,
@@ -120,9 +128,12 @@ from ._ir import (
     BPath,
     BPresent,
     BRecursive,
+    BRegex,
     BRel,
     BRelRef,
     BScope,
+    BString,
+    BStringOp,
     BTrail,
     BUntypedRecursive,
     BValue,
@@ -142,6 +153,7 @@ from ._schema import (
     Column,
     EdgeType,
     NodeType,
+    PropertyType,
     Schema,
     _property_type_label,
 )
@@ -1757,6 +1769,12 @@ class _Binder:
                 return BNot(self._condition(operand))
             case Cmp(op=op, left=left, right=right, op_span=op_span, span=span):
                 return self._comparison(op, left, right, op_span, span)
+            case In(left=left, items=items, span=span):
+                return self._in(left, items, span)
+            case StringPredicate(op=op, left=left, right=right, span=span):
+                return self._string_predicate(op, left, right, span)
+            case Regex(left=left, pattern=pattern, span=span):
+                return self._regex(left, pattern, span)
             case IsNull(operand=operand, negated=negated):
                 return self._is_null(operand, negated)
             case HasLabel(operand=operand, label=label):
@@ -2044,6 +2062,8 @@ class _Binder:
                 return self._param_value(name, span)
             case Cmp() | And() | Or() | Xor() | Not() | IsNull() | HasLabel() as condition:
                 return _Conditional(self._condition(condition))
+            case In() | StringPredicate() | Regex() as condition:
+                raise self._condition_not_a_value(condition)
             case PatternPredicate() as condition:
                 raise self._condition_not_a_value(condition)
             case ExistsSubquery() as condition:
@@ -2057,15 +2077,37 @@ class _Binder:
                 )
 
     def _condition_not_a_value(
-        self, expr: PatternPredicate | ExistsSubquery
+        self, expr: In | StringPredicate | Regex | PatternPredicate | ExistsSubquery
     ) -> CypherSemanticError:
         """A construct that is only ever a condition, used where a value is required.
 
-        `EXISTS` and a pattern predicate ask a question; they are not values, so neither a
-        comparison operand nor an `IS NULL` operand has an answer for them. Saying so is a
-        teaching error, never an internal assertion that escapes as a crash.
+        `EXISTS` and a pattern predicate are questions with no `IS NULL` answer; `IN`, a string
+        predicate and `=~` are conditions too, so no comparison or string-predicate operand has an
+        answer for them. Saying so is a teaching error, never an internal assertion that escapes
+        as a crash.
         """
         match expr:
+            case In(span=span):
+                return CypherSemanticError(
+                    "IN is a condition, not a value",
+                    query=self._text,
+                    span=span,
+                    hint="use it as a condition, e.g. n.prop IN $values",
+                )
+            case StringPredicate(op=op, span=span):
+                return CypherSemanticError(
+                    f"{op.value} is a condition, not a value",
+                    query=self._text,
+                    span=span,
+                    hint="use it as a condition, e.g. n.name STARTS WITH $text",
+                )
+            case Regex(span=span):
+                return CypherSemanticError(
+                    "=~ is a condition, not a value",
+                    query=self._text,
+                    span=span,
+                    hint="use it as a condition, e.g. n.name =~ 'A.*'",
+                )
             case PatternPredicate(span=span):
                 return CypherSemanticError(
                     "a pattern predicate is a condition, not a value",
@@ -2287,6 +2329,279 @@ class _Binder:
                 hint="compare it with = or <> instead",
             )
         return _mismatch(op, (column,))
+
+    # ---------------------------------------------------------------- lists and strings
+
+    def _in(self, left: Expr, items: ListLit | Param, span: Span) -> BExpr:
+        """`left IN list`: one bound array, with Cypher's null answer kept.
+
+        A list literal element the compared type can never equal is dropped (Cypher compares it
+        and gets false); a `$parameter` list is checked element by element and a mismatch raises,
+        naming the parameter and the declared type, never a value. An empty list matches nothing —
+        `null IN []` is false, not NULL — and a list whose every element is unmatchable keeps the
+        column's null-ness through `BFold`.
+        """
+        match left:
+            case Prop(owner=owner, key=key, key_span=key_span, span=left_span):
+                column = self._property(owner, key, key_span, left_span)
+            case _:
+                return self._value_in(left, self._list_sources(items, None), span)
+        declared = property_type(column.pg_type)
+        sources = self._list_sources(items, declared)
+        if not sources:
+            return BConst(ConstValue.FALSE)
+        values: list[object] = []
+        for source in sources:
+            converted = _list_element(source, declared, self._text)
+            if converted is not _UNMATCHABLE:
+                values.append(converted)
+        if not values:
+            return BFold(BIsNull(column))
+        return BIn(column, self._array(values, column.pg_type))
+
+    def _value_in(self, left: Expr, sources: tuple[_ValueSource, ...], span: Span) -> BExpr:
+        """`value IN list` where the left side is not a column: Cypher decides it in Python."""
+        operand = self._operand(left)
+        if not isinstance(operand, _ValueSource):
+            raise UnsupportedCypherError(
+                "IN over a condition is not supported yet",
+                query=self._text,
+                span=span,
+                hint="compare a property, a literal or a $parameter with IN",
+            )
+        if not sources:
+            return BConst(ConstValue.FALSE)
+        if operand.value is None:
+            return BConst(ConstValue.NULL)
+        answer = ConstValue.FALSE
+        for element in sources:
+            if element.value is None:
+                answer = ConstValue.NULL
+                continue
+            folded = _fold_values(Op.EQ, operand, element, self._text, span)
+            if folded is ConstValue.TRUE:
+                return BConst(ConstValue.TRUE)
+            if folded is ConstValue.NULL:
+                answer = ConstValue.NULL
+        return BConst(answer)
+
+    def _list_sources(
+        self, items: ListLit | Param, declared: PropertyType | None
+    ) -> tuple[_ValueSource, ...]:
+        """The list's elements as value tokens; a `$parameter` must hold a list, never a scalar.
+
+        `declared` names the compared property's type in a mismatch message, or is `None` when the
+        left side has no declared type.
+        """
+        match items:
+            case ListLit(items=elements):
+                return tuple(self._list_item(element) for element in elements)
+            case Param(name=name, span=span):
+                whole = self._param_value(name, span)
+                if not isinstance(whole.value, list | tuple):
+                    raise self._not_a_list(whole, declared)
+                return tuple(
+                    _ValueSource(value, whole.param, whole.span, whole.label)
+                    for value in whole.value
+                )
+
+    def _list_item(self, element: Expr) -> _ValueSource:
+        """One item of a list literal: a literal or a `$parameter`, never a computed value."""
+        match element:
+            case Lit(value=value, span=span):
+                return _ValueSource(value, None, span)
+            case Param(name=name, span=span):
+                return self._param_value(name, span)
+            case _:
+                raise UnsupportedCypherError(
+                    "a list element must be a literal or a $parameter",
+                    query=self._text,
+                    span=element.span,
+                    hint="write the values in the list, or pass the whole list as one $parameter",
+                )
+
+    def _not_a_list(self, source: _ValueSource, declared: PropertyType | None) -> ParameterError:
+        """A list parameter that is not a list, or whose elements cannot be the declared type."""
+        detail = "" if declared is None else f" of {_property_type_label(declared)}"
+        hint = "pass a list of values" if declared is None else _list_hint(declared)
+        return ParameterError(
+            f"parameter {bounded_text(source.shown)} is not a list{detail}",
+            query=self._text,
+            span=source.span,
+            hint=hint,
+        )
+
+    def _array(self, values: list[object], pg: PgType) -> BArray:
+        self._values.append(values)
+        return BArray(len(self._values) - 1, pg)
+
+    def _string_predicate(self, op: StringOp, left: Expr, right: Expr, span: Span) -> BExpr:
+        """`STARTS WITH`/`ENDS WITH`/`CONTAINS`: a function over strings, never `LIKE`.
+
+        A non-string column or operand makes the answer NULL, as Cypher does; a `$parameter` that
+        is not a string raises instead, naming the parameter and the declared type. `%`, `_` and
+        a backslash are data, and NULL on either side makes the answer NULL.
+        """
+        match left:
+            case Prop(owner=owner, key=key, key_span=key_span, span=left_span):
+                column = self._property(owner, key, key_span, left_span)
+            case _:
+                return self._value_string(op, left, right, span)
+        if property_type(column.pg_type) is not str:
+            return BConst(ConstValue.NULL)
+        match self._operand(right):
+            case BCol() as other:
+                if other.pg_type is not PgType.TEXT:
+                    return BConst(ConstValue.NULL)
+                return BString(_B_STRING_OP[op], column, other)
+            case _ as operand:
+                source = self._string_operand(column, operand, span)
+                if not isinstance(source, _ValueSource):
+                    return source
+                return BString(_B_STRING_OP[op], column, self._value(source.value, PgType.TEXT))
+
+    def _value_string(self, op: StringOp, left: Expr, right: Expr, span: Span) -> BExpr:
+        """Both sides are values: Cypher decides the predicate in Python, never in SQL."""
+        left_operand = self._operand(left)
+        right_operand = self._operand(right)
+        if isinstance(left_operand, _ValueSource) and isinstance(right_operand, _ValueSource):
+            return BConst(_fold_string(op, left_operand, right_operand, self._text, span))
+        raise self._string_operand_error(span)
+
+    def _string_operand_error(self, span: Span) -> UnsupportedCypherError:
+        return UnsupportedCypherError(
+            "a string predicate compares a property with a literal, a $parameter or a property",
+            query=self._text,
+            span=span,
+            hint="write the property on the left, e.g. n.name STARTS WITH $text",
+        )
+
+    def _string_operand(self, column: BCol, operand: _Operand, span: Span) -> _ValueSource | BExpr:
+        """A string literal or `$parameter`, or the constant a bad one folds to.
+
+        A non-string literal makes the answer NULL, as in Cypher; a `$parameter` that is not a
+        string, or is a string PostgreSQL cannot store, raises naming the parameter and never its
+        value. Both the string predicates and `=~` share this check, so their answers cannot
+        drift apart.
+        """
+        match operand:
+            case _ValueSource(value=None):
+                return BConst(ConstValue.NULL)
+            case _ValueSource(value=value, param=param) as source:
+                if not isinstance(value, str):
+                    if param is not None:
+                        raise self._not_a_string(source)
+                    return BConst(ConstValue.NULL)
+                if not _str_fits(value):
+                    if param is not None:
+                        raise self._not_a_string(source)
+                    return BFold(BIsNull(column))
+                return source
+            case _:
+                raise self._string_operand_error(span)
+
+    def _regex(self, left: Expr, pattern: Expr, span: Span) -> BExpr:
+        """`=~`: PostgreSQL's `~` over a POSIX pattern anchored to the whole string, never `LIKE`.
+
+        The pattern is a bound parameter; the anchors are built in SQL around it, so a value can
+        never become SQL text. A NUL or a surrogate cannot be a PostgreSQL string and raises, a
+        pattern whose parentheses would break the anchor wrapper is refused before emission, and
+        a non-string column or literal operand is NULL, as in Cypher.
+        """
+        match left:
+            case Prop(owner=owner, key=key, key_span=key_span, span=left_span):
+                column = self._property(owner, key, key_span, left_span)
+            case _:
+                raise UnsupportedCypherError(
+                    "=~ compares a property with a literal or a $parameter",
+                    query=self._text,
+                    span=span,
+                    hint="write the property on the left, e.g. n.name =~ 'A.*'",
+                )
+        if property_type(column.pg_type) is not str:
+            return BConst(ConstValue.NULL)
+        match self._operand(pattern):
+            case _ValueSource() as operand:
+                source = self._string_operand(column, operand, span)
+            case _:
+                raise UnsupportedCypherError(
+                    "=~ compares a property with a literal or a $parameter",
+                    query=self._text,
+                    span=span,
+                    hint="write the pattern as a literal or a $parameter",
+                )
+        if not isinstance(source, _ValueSource):
+            return source
+        self._check_regex(source)
+        return BRegex(column, self._value(source.value, PgType.TEXT))
+
+    def _check_regex(self, source: _ValueSource) -> None:
+        """Refuse a pattern that could break the anchor wrapper or needs inline flags.
+
+        PostgreSQL applies `~` to the pattern as its own program. An unescaped `)` at depth zero
+        would close the `(?: … )` wrapper the emitter writes and turn the anchors into a
+        fail-open alternation, so group balance is checked here, outside `[...]` classes and
+        backslash escapes. A leading `(?flags)` group is refused too: PostgreSQL applies inline
+        options only at the very start of a pattern, which is outside the wrapper, and the only
+        way to hoist it is to put caller text into the SQL string.
+        """
+        pattern = cast(str, source.value)
+        flags = _leading_flags(pattern)
+        if flags is not None:
+            raise self._regex_pattern_error(
+                source,
+                f"starts with a (?{flags}) group",
+                "write the pattern without the flag, matching each case explicitly "
+                "(e.g. 'ABC|abc')",
+            )
+        depth = 0
+        index = 0
+        while index < len(pattern):
+            char = pattern[index]
+            if char == "\\":
+                index += 2
+                continue
+            if char == "[":
+                index = _class_end(pattern, index)
+                continue
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth < 0:
+                    break
+            index += 1
+        if depth != 0:
+            raise self._regex_pattern_error(
+                source,
+                "has unbalanced parentheses",
+                "escape parentheses or use a character class",
+            )
+
+    def _regex_pattern_error(
+        self, source: _ValueSource, problem: str, hint: str
+    ) -> CypherSemanticError | ParameterError:
+        """A malformed pattern: a `$param` names itself, a literal names the query text."""
+        if source.param is not None:
+            return ParameterError(
+                f"parameter {bounded_text(source.shown)} {problem}",
+                query=self._text,
+                span=source.span,
+                hint=hint,
+            )
+        return CypherSemanticError(
+            f"the regular expression {problem}",
+            query=self._text,
+            span=source.span,
+            hint=hint,
+        )
+
+    def _not_a_string(self, source: _ValueSource) -> ParameterError:
+        return ParameterError(
+            f"parameter {bounded_text(source.shown)} is not a valid str",
+            query=self._text,
+            span=source.span,
+        )
 
     def _property(self, owner: str, key: str, key_span: Span, span: Span) -> BCol:
         node = self._variables.get(owner)
@@ -2651,6 +2966,140 @@ def _expansion_ends(
     return tuple(starts), tuple(ends)
 
 
+_B_STRING_OP: dict[StringOp, BStringOp] = {
+    StringOp.STARTS_WITH: BStringOp.STARTS_WITH,
+    StringOp.ENDS_WITH: BStringOp.ENDS_WITH,
+    StringOp.CONTAINS: BStringOp.CONTAINS,
+}
+#: A list element the compared column can never equal: dropped from a literal list, refused when
+#: it came from a `$parameter` list.
+_UNMATCHABLE = object()
+
+
+def _list_hint(declared: PropertyType) -> str:
+    """The one static hint an unfit list `$parameter` gets, per declared property type."""
+    return f"each element must be {_property_type_label(declared)} or null"
+
+
+def _leading_flags(pattern: str) -> str | None:
+    """The letters of a leading `(?flags)` group, or `None` when the pattern has none.
+
+    Only a group that closes immediately after ASCII letters is a flag group; `(?:…)`,
+    `(?i:…)` and a lookahead are ordinary balanced groups.
+    """
+    if not pattern.startswith("(?"):
+        return None
+    end = pattern.find(")", 2)
+    if end == -1:
+        return None
+    flags = pattern[2:end]
+    if flags and flags.isascii() and flags.isalpha():
+        return flags
+    return None
+
+
+def _class_end(pattern: str, start: int) -> int:
+    """The index just past the `]` closing the bracket expression opened at `start`.
+
+    A `]` is literal as the first character (after `^`), and `[. .]`, `[: :]` and `[= =]` are
+    bracket expressions whose own `]` does not close the outer class, exactly as POSIX ARE reads
+    them. An unterminated class returns `len(pattern)`: PostgreSQL rejects it at execute, so it
+    cannot hide a group close from this balance check.
+    """
+    index = start + 1
+    if index < len(pattern) and pattern[index] == "^":
+        index += 1
+    if index < len(pattern) and pattern[index] == "]":
+        index += 1
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "[" and index + 1 < len(pattern) and pattern[index + 1] in ".:=":
+            end = pattern.find(pattern[index + 1] + "]", index + 2)
+            if end == -1:
+                return len(pattern)
+            index = end + 2
+            continue
+        if char == "]":
+            return index + 1
+        index += 1
+    return len(pattern)
+
+
+def _list_element(source: _ValueSource, declared: PropertyType, text: str) -> object:
+    """One list element as the array will carry it, or `_UNMATCHABLE`.
+
+    Cypher compares every element with the column's value, so an element of another type is
+    simply never equal; NaN is never equal to anything either, and PostgreSQL would make it equal
+    itself, so it is dropped too. A `$parameter` list is a caller mistake instead: it raises,
+    naming the parameter and the declared type, never the value.
+    """
+    value = source.value
+    if value is None:
+        return None
+    converted = _list_value(value, declared)
+    if converted is not _UNMATCHABLE:
+        return converted
+    if source.param is not None:
+        raise ParameterError(
+            f"parameter {bounded_text(source.shown)} is not a list of "
+            f"{_property_type_label(declared)}",
+            query=text,
+            span=source.span,
+            hint=_list_hint(declared),
+        )
+    return _UNMATCHABLE
+
+
+def _list_value(value: object, declared: PropertyType) -> object:
+    """One element in the array's element type, or `_UNMATCHABLE` when it cannot be one."""
+    if _is_nan(value):
+        return _UNMATCHABLE
+    if declared is int:
+        if _int_fits(value):
+            return value
+        # Cypher's one numeric domain: an integral float inside int64 *is* that integer.
+        if isinstance(value, float) and value.is_integer() and _INT64_MIN <= value <= _INT64_MAX:
+            return int(value)
+        return _UNMATCHABLE
+    if declared is float:
+        if isinstance(value, float):
+            return value
+        if _int_fits(value):
+            nearest = float(cast(int, value))
+            # No double equals the integer, so no `double precision` column can equal it.
+            return nearest if nearest == value else _UNMATCHABLE
+        return _UNMATCHABLE
+    return value if _fits(value, declared) else _UNMATCHABLE
+
+
+def _fold_string(
+    op: StringOp, left: _ValueSource, right: _ValueSource, text: str, span: Span
+) -> ConstValue:
+    """Two values compared by a string predicate: Cypher decides it, keeping NULL's answer."""
+    if left.value is None or right.value is None:
+        return ConstValue.NULL
+    for side in (left, right):
+        if side.param is not None and not isinstance(side.value, str):
+            raise ParameterError(
+                f"parameter {bounded_text(side.shown)} is not a valid str",
+                query=text,
+                span=side.span,
+            )
+    if not isinstance(left.value, str) or not isinstance(right.value, str):
+        return ConstValue.NULL
+    match op:
+        case StringOp.STARTS_WITH:
+            answer = left.value.startswith(right.value)
+        case StringOp.ENDS_WITH:
+            answer = left.value.endswith(right.value)
+        case StringOp.CONTAINS:
+            answer = right.value in left.value
+    return ConstValue.TRUE if answer else ConstValue.FALSE
+
+
 def _flip(op: Op) -> Op:
     match op:
         case Op.LT:
@@ -2890,6 +3339,13 @@ def _body_refs(
             case BCmp(left=left, right=right):
                 walk(left)
                 walk(right)
+            case BIn(column=column):
+                walk(column)
+            case BString(column=column, operand=operand):
+                walk(column)
+                walk(operand)
+            case BRegex(column=column):
+                walk(column)
             case BAnd(items=items) | BOr(items=items) | BXor(items=items):
                 for item in items:
                     walk(item)
@@ -2905,7 +3361,7 @@ def _body_refs(
                 groups.update(presences)
             case BPresent(index=index):
                 groups.add(index)
-            case BValue() | BConst() | BNaN():
+            case BValue() | BArray() | BConst() | BNaN():
                 pass
 
     for expression in expressions:

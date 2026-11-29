@@ -11,7 +11,7 @@
 # else in this file are not preserved by the next run.
 
 [ratchet]
-in_scope_floor = 34
+in_scope_floor = 54
 
 ["clauses/call/Call1.feature"]
 "[1] Standalone call to procedure that takes no arguments and yields no results" = "setup-unsupported"
@@ -3191,41 +3191,41 @@ in_scope_floor = 34
 ["expressions/string/String7.feature"]
 
 ["expressions/string/String8.feature"]
-"[1] Finding exact matches with non-proper prefix" = "planned"
-"[2] Finding beginning of string" = "planned"
-"[3] Finding the empty prefix" = "planned"
+"[1] Finding exact matches with non-proper prefix" = "in"
+"[2] Finding beginning of string" = "in"
+"[3] Finding the empty prefix" = "in"
 "[4] Finding strings starting with whitespace" = "projection"
 "[5] Finding strings starting with newline" = "projection"
-"[6] No string starts with null" = "planned"
-"[7] No string does not start with null" = "planned"
+"[6] No string starts with null" = "in"
+"[7] No string does not start with null" = "in"
 "[8] Handling non-string operands for STARTS WITH" = "unsupported-clause"
-"[9] NOT with STARTS WITH" = "planned"
+"[9] NOT with STARTS WITH" = "in"
 
 ["expressions/string/String9.feature"]
-"[1] Finding exact matches with non-proper suffix" = "planned"
-"[2] Finding end of string" = "planned"
-"[3] Finding the empty suffix" = "planned"
+"[1] Finding exact matches with non-proper suffix" = "in"
+"[2] Finding end of string" = "in"
+"[3] Finding the empty suffix" = "in"
 "[4] Finding strings ending with whitespace" = "projection"
 "[5] Finding strings ending with newline" = "projection"
-"[6] No string ends with null" = "planned"
-"[7] No string does not end with null" = "planned"
+"[6] No string ends with null" = "in"
+"[7] No string does not end with null" = "in"
 "[8] Handling non-string operands for ENDS WITH" = "unsupported-clause"
-"[9] NOT with ENDS WITH" = "planned"
+"[9] NOT with ENDS WITH" = "in"
 
 ["expressions/string/String10.feature"]
-"[1] Finding exact matches with non-proper substring" = "planned"
-"[2] Finding substring of string" = "planned"
-"[3] Finding the empty substring" = "planned"
+"[1] Finding exact matches with non-proper substring" = "in"
+"[2] Finding substring of string" = "in"
+"[3] Finding the empty substring" = "in"
 "[4] Finding strings containing whitespace" = "projection"
 "[5] Finding strings containing newline" = "projection"
-"[6] No string contains null" = "planned"
-"[7] No string does not contain null" = "planned"
+"[6] No string contains null" = "in"
+"[7] No string does not contain null" = "in"
 "[8] Handling non-string operands for CONTAINS" = "unsupported-clause"
-"[9] NOT with CONTAINS" = "planned"
+"[9] NOT with CONTAINS" = "in"
 
 ["expressions/string/String11.feature"]
-"[1] Combining prefix and suffix search" = "planned"
-"[2] Combining prefix, suffix, and substring search" = "planned"
+"[1] Combining prefix and suffix search" = "in"
+"[2] Combining prefix, suffix, and substring search" = "in"
 
 ["expressions/string/String12.feature"]
 

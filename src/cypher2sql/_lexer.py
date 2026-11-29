@@ -150,6 +150,7 @@ class TokenKind(StrEnum):
     STAR = "*"
     SLASH = "/"
     EQ = "="
+    REGEX = "=~"
     NE = "<>"
     LT = "<"
     LE = "<="
@@ -158,7 +159,12 @@ class TokenKind(StrEnum):
     EOF = "end of query"
 
 
-_TWO_CHAR: dict[str, TokenKind] = {"<>": TokenKind.NE, "<=": TokenKind.LE, ">=": TokenKind.GE}
+_TWO_CHAR: dict[str, TokenKind] = {
+    "=~": TokenKind.REGEX,
+    "<>": TokenKind.NE,
+    "<=": TokenKind.LE,
+    ">=": TokenKind.GE,
+}
 _ONE_CHAR: dict[str, TokenKind] = {
     "(": TokenKind.LPAREN,
     ")": TokenKind.RPAREN,

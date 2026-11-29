@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from cypher2sql import Limits
-from cypher2sql._ast import Create, Direction, Lit, NodePat, Path, PropEntry, Query, RelPat
+from cypher2sql._ast import Create, Direction, ListLit, Lit, NodePat, Path, PropEntry, Query, RelPat
 from cypher2sql._errors import Cypher2SQLError, CypherSyntaxError
 from cypher2sql._lexer import tokenize
 from cypher2sql._parser import parse
@@ -40,8 +40,10 @@ type GraphValue = str | int | float | bool
 # fail its scenario, not be read under looser rules.
 _LIMITS = Limits()
 
-#: Property values that are a list or a map literal: no declared property type can hold them.
-_VALUE_CONTAINERS = frozenset({"[", "{"})
+#: Property values that are a map literal: no declared property type can hold a map. A list
+#: literal is a supported value now (`IN`), and the setup builder rejects it where no column type
+#: exists, so only `{` still reaches the syntax category here.
+_VALUE_CONTAINERS = frozenset({"{"})
 
 
 class GraphError(ValueError):
@@ -55,9 +57,9 @@ class GraphError(ValueError):
 def parse_cypher(text: str, *, category: Category = Category.SETUP_UNSUPPORTED) -> Query:
     """Parse Cypher with the library's own lexer and parser.
 
-    A value-position syntax error whose span is a list or map literal means a property value
-    with no declared type, which is ``schemaless-only``; any other failure keeps the caller's
-    category (``setup-unsupported`` for setup, whose only plain-CREATE requirement this is).
+    A value-position syntax error whose span is a map literal means a property value with no
+    declared type, which is ``schemaless-only``; any other failure keeps the caller's category
+    (``setup-unsupported`` for setup, whose only plain-CREATE requirement this is).
     """
     try:
         return parse(tokenize(text, _LIMITS), text, _LIMITS)
@@ -70,7 +72,7 @@ def parse_cypher(text: str, *, category: Category = Category.SETUP_UNSUPPORTED) 
 
 
 def _syntax_category(text: str, error: CypherSyntaxError, fallback: Category) -> Category:
-    # Only a value position can hold a list or a map literal; a `{` opening a subquery is a
+    # Only a value position can hold a map literal; a `{` opening a subquery is a
     # clause-position error, not a value with no declared type.
     if not error.reason.startswith("expected a value, found"):
         return fallback
@@ -232,6 +234,10 @@ def parse_parameter_value(text: str) -> GraphValue | None:
 
 def literal_value(entry: PropEntry) -> GraphValue | None:
     """The value of one literal property entry; ``null`` stays ``None`` for the caller to drop."""
+    if isinstance(entry.value, ListLit):
+        # A list has no declared property type in the derived schema: schemaless-only, as before
+        # the parser learned to read `[a, b]` for `IN`.
+        raise GraphError(f"property {entry.key.text} is not a literal", Category.SCHEMALESS_ONLY)
     if not isinstance(entry.value, Lit):
         raise GraphError(f"property {entry.key.text} is not a literal", Category.SETUP_UNSUPPORTED)
     return entry.value.value

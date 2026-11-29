@@ -211,13 +211,16 @@ def test_not_parentheses_comparisons_is_null_and_labels() -> None:
     assert third.label.text == "Customer"
 
 
-def test_arithmetic_and_string_predicates_are_unsupported() -> None:
+def test_arithmetic_is_unsupported() -> None:
     with pytest.raises(UnsupportedCypherError, match="arithmetic is not supported yet"):
         parse_query("MATCH (c:Customer) WHERE c.name + 'x' = 'y' RETURN c")
-    with pytest.raises(UnsupportedCypherError, match="IN is not supported yet"):
+
+
+def test_in_needs_a_list_literal_or_a_parameter() -> None:
+    with pytest.raises(
+        CypherSyntaxError, match=r"expected a list literal or a \$parameter after IN"
+    ):
         parse_query("MATCH (c:Customer) WHERE c.name IN 'xy' RETURN c")
-    with pytest.raises(UnsupportedCypherError, match="STARTS WITH is not supported yet"):
-        parse_query("MATCH (c:Customer) WHERE c.name STARTS WITH 'x' RETURN c")
 
 
 def test_clauses_after_return_are_unsupported_with_their_span() -> None:

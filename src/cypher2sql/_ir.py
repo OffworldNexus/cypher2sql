@@ -94,6 +94,14 @@ class ConstValue(StrEnum):
     NULL = "NULL"
 
 
+class BStringOp(StrEnum):
+    """The infix string predicates, as the bound IR carries them."""
+
+    STARTS_WITH = "starts with"
+    ENDS_WITH = "ends with"
+    CONTAINS = "contains"
+
+
 class Orientation(StrEnum):
     """Which way one declared edge holds between the two pattern nodes it joins."""
 
@@ -318,6 +326,51 @@ class BValue:
 
 
 @dataclass(frozen=True, slots=True)
+class BArray:
+    """A caller list, bound at `Bound.values[index]` and cast to an array: `%s::text[]`.
+
+    `pg_type` is the element type: one declared property type, because every element was checked
+    to fit it before the list reached here.
+    """
+
+    index: int
+    pg_type: PgType
+
+
+@dataclass(frozen=True, slots=True)
+class BIn:
+    """`column IN values`: membership of one column's value in a bound list.
+
+    Emitted as `column = ANY(%s::<type>[])`; the list may hold NULL, which makes the answer NULL
+    when no element matches, exactly as `= ANY` does.
+    """
+
+    column: BCol
+    values: BArray
+
+
+@dataclass(frozen=True, slots=True)
+class BString:
+    """`column STARTS WITH`, `ENDS WITH` or `CONTAINS` a value or another column.
+
+    Both operands are strings; the planner picks the PostgreSQL function, never `LIKE`, so `%`,
+    `_` and a backslash in a value are data. Either side may be NULL, and then so is the answer.
+    """
+
+    op: BStringOp
+    column: BCol
+    operand: BExpr
+
+
+@dataclass(frozen=True, slots=True)
+class BRegex:
+    """`column =~ pattern`: a whole-string POSIX regular-expression match, never `LIKE`."""
+
+    column: BCol
+    pattern: BValue
+
+
+@dataclass(frozen=True, slots=True)
 class BConst:
     """A constant Cypher decides alone: TRUE, FALSE or NULL."""
 
@@ -452,10 +505,14 @@ class Bound:
 type BExpr = (
     BCol
     | BValue
+    | BArray
     | BConst
     | BPresent
     | BNaN
     | BCmp
+    | BIn
+    | BString
+    | BRegex
     | BAnd
     | BOr
     | BXor

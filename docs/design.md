@@ -32,7 +32,10 @@ Stages are pure functions over frozen, slotted dataclasses dispatched with `matc
   `With(items, where, distinct)` (`WithItem(name, alias)` is one whole variable, optionally renamed), `Return(var, distinct)`,
   `Create(paths)` (TCK fixtures only; binder rejects); `Path(elements)` of `NodePat(var,
   labels, props)` / `RelPat(var, types, direction, length, props)`, where `length` is a `Length(min, max, span)` hop
-  bound (`max` is `None` for an open-ended `*a..`); expressions `Lit`, `Param`, `Var`, `Prop`, `Cmp`, `And`,
+  bound (`max` is `None` for an open-ended `*a..`); expressions `Lit`, `Param`, `Var`, `Prop`, `Cmp`,
+  `ListLit(items)`, `In(left, items)` (items is a `ListLit` or the `Param` holding the whole list),
+  `StringPredicate(op, left, right)` (`op` is `StringOp.STARTS_WITH | ENDS_WITH | CONTAINS`),
+  `Regex(left, pattern)`, `And`,
   `Or`, `Xor`, `Not`, `IsNull`, `HasLabel`, `PatternPredicate(path, span)` and `ExistsSubquery(clauses, span)`
   (`ExistsMatch(paths, where, span)` is one `[MATCH] paths [WHERE ...]` clause of a subquery body; a trailing
   `RETURN <literal>` is parsed and dropped); other keywords → `UnsupportedCypherError`.
@@ -56,6 +59,9 @@ Stages are pure functions over frozen, slotted dataclasses dispatched with `matc
   bind-order `number`, which names its `reach<i>` walks;
   `BExpr` = `Col(owner, column, pg_type)`,
   `Value(index, pg_type)`, `Const(TRUE | FALSE | NULL | NAN)`, `Present(scope index)`, `NaN(pg_type)`, `Cmp`,
+  `BArray(index, pg_type)` (one caller list at `values[index]`, cast to `<pg_type>[]`),
+  `BIn(column, values: BArray)`, `BString(op: BStringOp, column, operand)`,
+  `BRegex(column, pattern: BValue)`,
   `And`, `Or`, `Xor`, `Not`, `IsNull`, `Fold(guard, negated)`, `NullWhen(guard, operand)` (a pattern predicate
   over a missing optional variable), `Exists(body)`; literals and
   `$params` are `Value`s, `n:Label` is already `Const`, `And`/`Or` n-ary.
@@ -63,7 +69,9 @@ Stages are pure functions over frozen, slotted dataclasses dispatched with `matc
   `SqlExpr | Exists | AnyOf | Walk`; `Exists(group)` is one correlated `EXISTS`, `AnyOf` the OR of alternative
   bodies; `Recursive` (a typed CTE) and `UntypedWalk` (an untyped CTE over `WalkHop`
   branches); `Walk = Recursive | UntypedWalk`; `Join(table, alias, on)`, `CrossJoin`; `SqlExpr` =
-  `ColRef(alias, column)`, `Placeholder(value_index, pg_type)`, operators, `Bool`, `CaseNull(guard, value)`;
+  `ColRef(alias, column)`, `Placeholder(value_index, pg_type, array=False)`, operators, `Bool`,
+  `CaseNull(guard, value)`, `AnyEq(column, values: Placeholder)` (membership in one bound array),
+  `StringCall(op, column, operand)`, `Regex(column, pattern, negated=False)`;
   grows (`Optional`) with no public change.
 
 ## Schema model
@@ -230,6 +238,28 @@ declared and an optional pattern merely *used* is fine.
   value) and `%s::numeric`, so the `bigint` column is never rounded; NaN/±infinity fold with no placeholder.
   An `int` against a `float` property is written `%s::double precision` as `float(value)`; an integer no
   double equals folds `=`/`<>` and orders against its neighbouring double. `true`/`false`/`null` are keywords.
+- **Lists, strings, regex:** `IN` over a property is `col = ANY(%s::<type>[])`, one array placeholder,
+  which gives Cypher's answer for NULL and an empty list for free: `FALSE` matches nothing and no element
+  equal leaves NULL when the column or the list is NULL. An empty list literal is written `FALSE`; a list
+  literal's elements the column can never equal (another type, NaN) are dropped, and if every one is, the
+  cast is `BFold(BIsNull(column))`. A `$param` list is checked element by element before emission — an
+  integral float inside int64 is an `int` for an `int` property, a `float` property takes an `int` only
+  when a double equals it — and a misfit raises `ParameterError` naming the parameter and the declared
+  type, never the value. An `IN` whose left side is not a property is folded in Python to
+  `TRUE`/`FALSE`/`NULL`. `STARTS WITH` is `starts_with(col, %s::text)`, `CONTAINS` is
+  `position(%s::text in col) > 0`, and `ENDS WITH` is `right(col, length(%s::text)) = %s::text` —
+  PostgreSQL 15+ has `starts_with` but no `ends_with` (checked on 18), and the needle is written
+  twice, so it binds twice. `=~` is `col ~ ('^(?:' || %s::text || ')$')`, `!~` when its immediate
+  negation is a `BNot`, so the whole-string POSIX ARE match never depends on the pattern carrying
+  anchors; neither it nor the string functions use `LIKE`, so `%`, `_` and `\` in a value are
+  data, and neither takes `COLLATE "C"` (character comparison, not ordering). NULL on either side
+  stays NULL; a non-string literal/property operand folds to `NULL`; a NUL/surrogate literal
+  folds like another unrepresentable string and a `$param` raises `ParameterError`. A pattern
+  whose unescaped parentheses are unbalanced, or that starts with a `(?flags)` group PostgreSQL
+  could apply only outside the anchor wrapper, raises at bind (a `$param` names itself in a
+  `ParameterError`, a literal in a `CypherSemanticError`); any other pattern PostgreSQL cannot
+  parse raises the driver's `InvalidRegularExpression` at execute. A string predicate or `=~`
+  needs a property on the left, else `UnsupportedCypherError`.
 - **Semantics:** SQL's three-valued logic matches Cypher for `AND/OR/NOT`, `IS NULL` and comparisons (see
   folds, NaN); `XOR` is `<>`; strings order `COLLATE "C"`. An undirected same-type edge emits `(fwd) OR
   (bwd)`; `(a)-[r]->(a)` links both ends; two patterns of one edge get `(keys of r1) <> (keys of r2)`, once, in the group
@@ -331,7 +361,7 @@ a developer would declare and compares node identities.
 
 ```toml
 [ratchet]
-in_scope_floor = 34   # must equal the number of "in" entries; lowering it needs review
+in_scope_floor = 54   # must equal the number of "in" entries; lowering it needs review
 ["clauses/match/Match1.feature"]
 "[1] Match non-existent nodes returns empty" = "in"
 "[2] Matching all nodes" = "planned"
@@ -346,13 +376,14 @@ in_scope_floor = 34   # must equal the number of "in" entries; lowering it needs
 | `aggregation` | depends on aggregates (`count`, `collect`, …) | not in 0.1.0 |
 | `ordering-paging` | depends on `ORDER BY`, `SKIP`, `LIMIT` | no (keys are a set) |
 | `unsupported-clause` | `UNWIND`, `UNION`, `CALL`, `FOREACH`, procedures and a named path (`MATCH p = …`) are not in 0.1.0. A second `MATCH`, `OPTIONAL MATCH` and `WITH` compile, so an *error-expecting* query using them is here only because its TCK detail is one we cannot reproduce (see [Compile-error expectations](#compile-error-expectations)); a query that also needs an out-of-scope feature (an aggregate, ordering, a write, an unsupported setup) lands in that category. Typed and untyped open-ended `*`/`*a..` are compiled, so they are not such constructs. A query that returns something other than one node variable is `projection` even when it also has one of those, e.g. `MATCH (a)-[r*1..1]->(b) RETURN r` | no while the detail is unverifiable |
-| `unsupported-expression` | functions/operators outside our expression language that 0.1.0 does not promise (temporal, maps, `CASE`, comprehensions, type conversion, a label test on an already-bound variable inside a pattern predicate), and an *error-expecting* scenario on a promised string/list predicate, `EXISTS` or a pattern predicate, whose expected error is never reached (the construct is not compiled, or the binder reports a different compile-time error first). A row-returning query using one of the promised features is `planned` | no while the construct is uncompiled |
+| `unsupported-expression` | functions/operators outside our expression language that 0.1.0 does not promise (temporal, maps, `CASE`, comprehensions, type conversion, a label test on an already-bound variable inside a pattern predicate), and an *error-expecting* scenario on a promised form whose expected error is never reached (the construct is not compiled, or the binder reports a different compile-time error first). A row-returning query using one of the promised features is `planned` | no while the construct is uncompiled |
+| `regex-dialect` | a `=~` scenario whose expected answer only Java's regular-expression engine gives; PostgreSQL matches with POSIX ARE, which is a different dialect | no; hand-set only, never emitted by the classifier |
 | `schemaless-only` | the graph or query has no static-schema equivalent (multi-label nodes, mixed property types, ambiguous or untyped unlabeled matches, runtime `labels()`/`type()`) | no |
 | `runtime-error` | expects an error raised at run time | no |
 | `setup-unsupported` | setup is not plain `CREATE` | no |
 
 `planned` is a row-returning scenario whose feature is promised for 0.1.0 but not compiled yet —
-string/list predicates and the remaining pattern forms; it runs,
+the remaining pattern forms; it runs,
 and must not pass. `EXISTS { ... }` and a pattern predicate in `WHERE` are compiled, so a query using them
 is classified by what it still needs: Pattern1 [1]–[6], [10] (`*2`), [19], [20] and [21], and
 ExistentialSubquery1–3 bind the predicate but match an unlabeled node or endpoint over several node types,
@@ -381,7 +412,8 @@ The classifier is a first-match ladder over one scenario, in this order: `runtim
 is not a write query. Its `unsupported-clause` rule sees the clause keywords listed above and a
 named path written directly after `MATCH`/`OPTIONAL MATCH` (`MATCH p = …`); a row whose single returned
 identifier is not a node is refined by hand in `scope.toml`, and the generator keeps a hand classification.
-The generator only ever emits `planned` and the never-categories; a human sets `in`.
+The generator only ever emits `planned` and the never-categories; a human sets `in`, and only a
+human sets `regex-dialect`, because it records a dialect difference the classifier cannot see.
 
 The 0.1.0 scope correction moved most `planned` rows to `unsupported-clause` (named paths, and error
 scenarios whose detail the runner cannot verify) and the rest to `projection` (a relationship or a
@@ -395,6 +427,12 @@ prints `in-scope passing: N / N, out-of-scope: M (by category)` on its first lin
 `planned: P (must not pass)` and one `category: count` line per category other than `planned`,
 which runs and so is not out of scope.
 
+Promotions are recorded here as they land. The list/string slice took the floor from 34 to 54 with
+`expressions/string` String8 [1]–[3], [6], [7], [9], String9 [1]–[3], [6], [7], [9],
+String10 [1]–[3], [6], [7], [9] and String11 [1]–[2] — 20 scenarios, all row-returning, so
+none needed a compile-error detail. Its `=~` reclassification list is empty: String13 and
+String14 are empty feature stubs, so no scenario had to move to `regex-dialect`.
+
 A scenario that expects a compile-time error is `in` or `planned` only when both its `Type` and its
 `Detail` are in the two tables below (`test_every_running_error_expectation_is_verifiable` covers
 both categories). Anything else can never pass and is out of scope, in the category of what its
@@ -407,8 +445,9 @@ We verify both, from two tables in `tests/tck/test_tck.py`; a step without a det
 scenario whose type or detail is absent from the tables is out of scope. Matching the class alone was the old
 rule and inflated the ratchet, so the floor was lowered from 172 to 12 as a correction, not a regression; later
 promotions (`Match3 [20]–[21]`, and Pattern1 [10] #1–#14, whose pattern predicates now report the undefined
-variable itself) have raised it to 34. The floor's value and the reason for every moved scenario
-live in this subsection: `scope.toml` stays the canonical classification, and its header is generated from `tests/tck/_scope.py`, so hand-written reasons
+variable itself) raised it to 34, and the list/string slice then took it to 54 (above). The floor's
+value and the reason for every moved scenario live in this section: `scope.toml` stays the canonical
+classification, and its header is generated from `tests/tck/_scope.py`, so hand-written reasons
 there would be lost on the next `tck_scope.py` run.
 
 | TCK `Type` | the class we raise | why it is the counterpart |

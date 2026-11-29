@@ -63,6 +63,7 @@ from dataclasses import dataclass
 
 from ._ir import (
     BAnd,
+    BArray,
     BCmp,
     BCol,
     BConst,
@@ -70,6 +71,7 @@ from ._ir import (
     BExpr,
     BFold,
     BHop,
+    BIn,
     BInferred,
     BIsNull,
     BNaN,
@@ -81,9 +83,12 @@ from ._ir import (
     BOwner,
     BPresent,
     BRecursive,
+    BRegex,
     BRel,
     BRelRef,
     BScope,
+    BString,
+    BStringOp,
     BTrail,
     BUntypedRecursive,
     BValue,
@@ -111,10 +116,37 @@ class ColRef:
 
 @dataclass(frozen=True, slots=True)
 class Placeholder:
-    """A bound parameter with its cast: `%s::text`."""
+    """A bound parameter with its cast: `%s::text`, or `%s::text[]` when `array` is set."""
 
     value_index: int
     pg_type: PgType
+    array: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class AnyEq:
+    """`column = ANY(%s::<type>[])`: membership in a bound list, NULL when no element matches."""
+
+    column: SqlExpr
+    values: Placeholder
+
+
+@dataclass(frozen=True, slots=True)
+class StringCall:
+    """One string predicate as a PostgreSQL function or position test, never `LIKE`."""
+
+    op: BStringOp
+    column: SqlExpr
+    operand: SqlExpr
+
+
+@dataclass(frozen=True, slots=True)
+class Regex:
+    """`column ~ ('^(?:' || %s::text || ')$')`, or `!~` when negated: whole-string POSIX ARE."""
+
+    column: SqlExpr
+    pattern: SqlExpr
+    negated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -376,6 +408,9 @@ type SqlExpr = (
     | Or
     | CaseNull
     | TupleNe
+    | AnyEq
+    | StringCall
+    | Regex
 )
 type Walk = Recursive | UntypedWalk
 type Conjunct = SqlExpr | Exists | AnyOf | Walk
@@ -398,6 +433,9 @@ _VALUE_EXPRS = (
     Or,
     CaseNull,
     TupleNe,
+    AnyEq,
+    StringCall,
+    Regex,
 )
 
 _ORDERING = frozenset({Op.LT, Op.LE, Op.GT, Op.GE})
@@ -1475,12 +1513,24 @@ class _Planner:
                 return ColRef(self._scope_alias[index], "found")
             case BValue(index=index, pg_type=pg_type):
                 return Placeholder(index, pg_type)
+            case BArray():
+                # The binder only ever puts a list inside `BIn`, whose planner case reads it.
+                raise AssertionError("internal error: a bound list reached a predicate position")
             case BConst(value=value):
                 return Bool(value)
             case BNaN(pg_type=pg_type):
                 return Nan(pg_type)
             case BCmp(op=op, left=left, right=right):
                 return Cmp(op, self.ordering_operand(op, left), self.operand(right))
+            case BIn(column=column, values=values):
+                return AnyEq(
+                    self.operand(column),
+                    Placeholder(values.index, values.pg_type, array=True),
+                )
+            case BString(op=op, column=column, operand=operand):
+                return StringCall(op, self.operand(column), self.operand(operand))
+            case BRegex(column=column, pattern=pattern):
+                return Regex(self.operand(column), self.operand(pattern))
             case BAnd(items=items):
                 return And(tuple(self.predicate(item) for item in items))
             case BOr(items=items):
@@ -1488,7 +1538,7 @@ class _Planner:
             case BXor(items=items):
                 return Parity(tuple(self.predicate(item) for item in items))
             case BNot(operand=operand):
-                return Not(self.predicate(operand))
+                return self.negation(operand)
             case BIsNull(operand=operand, negated=negated):
                 return IsNull(self.operand(operand), negated)
             case BFold(guard=guard, negated=negated):
@@ -1500,6 +1550,15 @@ class _Planner:
                 return CaseNull(self.predicate(guard), self.predicate(operand))
             case BExists() as body:
                 return self.exists(body)
+
+    def negation(self, operand: BExpr) -> Conjunct:
+        """`NOT operand`, emitting PostgreSQL's `!~` for a negated regex instead of a wrap.
+
+        Both keep SQL's three-valued negation, so a NULL operand stays NULL.
+        """
+        if isinstance(operand, BRegex):
+            return Regex(self.operand(operand.column), self.operand(operand.pattern), negated=True)
+        return Not(self.predicate(operand))
 
     def operand(self, expr: BExpr) -> SqlExpr:
         """One comparison operand; a condition is never a value.
@@ -1896,6 +1955,12 @@ def _referenced(expr: BExpr) -> set[BOwner]:
             return {owner}
         case BCmp(left=left, right=right):
             return _referenced(left) | _referenced(right)
+        case BIn(column=column):
+            return _referenced(column)
+        case BString(column=column, operand=operand):
+            return _referenced(column) | _referenced(operand)
+        case BRegex(column=column):
+            return _referenced(column)
         case BAnd(items=items) | BOr(items=items) | BXor(items=items):
             owners: set[BOwner] = set()
             for item in items:
@@ -1909,7 +1974,7 @@ def _referenced(expr: BExpr) -> set[BOwner]:
             return _referenced(guard) | _referenced(operand)
         case BExists(refs=refs):
             return set(refs)
-        case BValue() | BConst() | BPresent() | BNaN():
+        case BValue() | BArray() | BConst() | BPresent() | BNaN():
             return set()
 
 
@@ -1920,6 +1985,12 @@ def _optional_references(expr: BExpr) -> set[int]:
             return {index}
         case BCmp(left=left, right=right):
             return _optional_references(left) | _optional_references(right)
+        case BIn(column=column):
+            return _optional_references(column)
+        case BString(column=column, operand=operand):
+            return _optional_references(column) | _optional_references(operand)
+        case BRegex(column=column):
+            return _optional_references(column)
         case BAnd(items=items) | BOr(items=items) | BXor(items=items):
             found: set[int] = set()
             for item in items:
@@ -1933,7 +2004,7 @@ def _optional_references(expr: BExpr) -> set[int]:
             return _optional_references(guard) | _optional_references(operand)
         case BExists(groups=groups):
             return set(groups)
-        case BCol() | BValue() | BConst() | BNaN():
+        case BCol() | BValue() | BArray() | BConst() | BNaN():
             return set()
 
 
@@ -1949,6 +2020,13 @@ def _collect_bodies(expressions: Iterable[tuple[BExpr, ...]]) -> tuple[BExists, 
             case BCmp(left=left, right=right):
                 walk(left)
                 walk(right)
+            case BIn(column=column):
+                walk(column)
+            case BString(column=column, operand=operand):
+                walk(column)
+                walk(operand)
+            case BRegex(column=column):
+                walk(column)
             case BAnd(items=items) | BOr(items=items) | BXor(items=items):
                 walk_all(items)
             case BNot(operand=operand) | BIsNull(operand=operand):
@@ -1958,7 +2036,7 @@ def _collect_bodies(expressions: Iterable[tuple[BExpr, ...]]) -> tuple[BExists, 
             case BNullWhen(guard=guard, operand=operand):
                 walk(guard)
                 walk(operand)
-            case BCol() | BValue() | BConst() | BPresent() | BNaN():
+            case BCol() | BValue() | BArray() | BConst() | BPresent() | BNaN():
                 pass
 
     def walk_all(items: Iterable[BExpr]) -> None:
