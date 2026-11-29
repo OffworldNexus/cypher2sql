@@ -304,7 +304,8 @@ Node(label: str, *, table: str, key: str | tuple[str, ...],
 Column(name: str, type: PropertyType)
 ```
 One table whose rows are nodes with one label; `key` is its primary key (a tuple if composite). Key columns are properties only if
-listed; a property is a `PropertyType` (same-named column) or a `Column` (renamed: `{"price": Column("price_cents", int)}`). Every name that becomes a SQL identifier (a table, column or key) follows the identifier rules in [Errors](#errors) and is quoted in the emitted SQL; a label or type is held to the same rules, and a property key is only a lookup name — a `Column`-renamed key is not validated at all. `PropertyType` is exactly:
+listed: a key you leave out still identifies the node, still joins its foreign keys and is still selected by `RETURN`, but
+`n.that_key` is an `unknown property` error and an untyped walk compares its rendered text instead of casting it back to its type. A property is a `PropertyType` (same-named column) or a `Column` (renamed: `{"price": Column("price_cents", int)}`). Every name that becomes a SQL identifier (a table, column or key) follows the identifier rules in [Errors](#errors) and is quoted in the emitted SQL; a label or type is held to the same rules, and a property key is only a lookup name — a `Column`-renamed key is not validated at all. `PropertyType` is exactly:
 
 | Type | Cast | A `$param` fits if it is (`None` always fits) |
 |---|---|---|
@@ -399,21 +400,31 @@ there, so keys beyond it are not returned.
 A non-zero untyped bound is one `WITH RECURSIVE` walk over the declared edge set: `->` reads every declared
 edge forward, `<-` every declared edge backward, and an undirected `-` both ways. Only the hops that can still
 reach the target within the remaining depth are emitted; each reads any row of its declared edge whose leaving
-key equals the current node's key — declaring that key in `properties` with its type is what lets the hop cast
-the frontier key back and use the edge column's index — and one path never reads the same edge row twice. The walk stops at the
-last hop that can land on the target, never past `b` (or `open_path_length` for `*`/`*a..`), each
+key equals the current node's key, and one path never reads the same edge row twice.
+
+The hop casts the frontier text back to the key's type —
+`e12."order_id" = (reach1.current::text[])[2]::bigint`, which lets the edge column's own index serve the
+lookup — only when every hop that can produce that frontier key agrees on one type, the departing column carries
+that same type (its own declaration, or the key's type when the edge leaves it undeclared), and that type is one
+of `bigint`, `boolean`, `uuid`, `date` and `timestamptz`. Declaring the node key and the foreign-key or
+join-table column that carries it with that same exact type makes it hold; a `str`, `numeric` or `float` key, a
+key left undeclared, or two edges that disagree about its type keep the pinned code-point comparison instead —
+`((e12."order_id")::text COLLATE "C") = ((reach1.current::text[])[2] COLLATE "C")` for a column that is not
+itself text, the column's own `COLLATE "C"` when it is — and give up that index.
+
+The walk stops at the last hop that can land on the target, never past `b` (or `open_path_length` for `*`/`*a..`), each
 declared-edge branch it unions is capped by `max_edge_branches`, and keys come back once each; `*0..0` is the
 identity — both sides are the node itself and no edge row is read. An endpoint no walk of the bound reaches
 matches nothing.
 
-A walk whose right end is the returned node is computed once per statement when its start is read from the
-same matched row scope — the common `MATCH (x {..})-[*]->(target)` shape: the start row is one
-`anchor<i> AS NOT MATERIALIZED` entry, its state, step and endpoint are one `reach<i> AS MATERIALIZED`
-`WITH RECURSIVE` entry, and the target's `WHERE` matches its keys against that endpoint set. The number of
-candidate target rows then never multiplies the walk's work. A walk anchored *at* the returned node — the node
-it starts from is the one being selected — has no set to precompute and is evaluated per candidate row, and so
-is a walk whose start is bound outside that row scope (an earlier clause's variable): that start is not a row
-the statement-level walk can read once.
+A walk whose right end is the returned node is computed once per statement whenever its start is a row scope
+the statement can read once — the common `MATCH (x {..})-[*]->(target)` shape, and equally one whose start an
+earlier clause bound and `WITH` carried forward: the start row is one `anchor<i> AS NOT MATERIALIZED` entry, its
+state, step and endpoint are one `reach<i> AS MATERIALIZED` `WITH RECURSIVE` entry, and the target's `WHERE`
+matches its keys against that endpoint set. The number of candidate target rows then never multiplies the
+walk's work. A walk stays inline, inside the `EXISTS` that tests it and evaluated per candidate row, when the
+returned node is the walk's own left end (`MATCH (p:P)-[*]->(q:Q) RETURN p`), and when it is written inside a
+pattern-predicate group (`MATCH (c:C), (p:P) WHERE (c)-[*1..2]->(p) RETURN c`).
 
 Two occurrences in one path never bind the same relationship row: a join-tier expansion's hops are compared
 with the path's declared relationships inside its `EXISTS`, and a recursive walk starts its trail with the row

@@ -1,4 +1,4 @@
-# #51 — where the depth-3 untyped walk's 455 ms goes
+# #51 — where the depth-3 untyped walk's 452 ms goes
 
 Probe: PostgreSQL 18.7 (bench `_pg_bindir`), private socket cluster, defaults (`jit=on`, `jit_above_cost=100000`, `jit_optimize_above_cost=500000`, `shared_buffers=128MB`, `work_mem=4MB`), collation `en_US.UTF-8`. Fixture from the bench's own code — `postgres.database()` + `postgres.load(conn, "large", 20_261_129)` (ends in `ANALYZE`), SQL from `postgres.compile_query(SHAPES[3])`.
 
@@ -21,7 +21,7 @@ JIT: Inlining 53.289, Optimization 122.650, Emission 84.763, Total 261.601 ms
 Execution Time: 582.140 ms   (same statement, `SET jit=off`: 312.163 ms)
 ```
 
-3 warm-ups + 25 runs: **455.2 / 474.9 ms** p50/p95 with JIT, **262.9 / 280.5 ms** with `jit=off` — ~190 ms of every run is LLVM compilation of *this* plan, already inside `Execution Time` (582.140 − 312.163 = 269.9 ≈ 261.6 ms) and firing only because the plan's cost (3.3 M) crosses `jit_optimize_above_cost`.
+3 warm-ups + 25 runs: **451.786 / 464.951 ms** p50/p95 with JIT — the bench-recorded figures in `docs/performance.md` — and **262.9 / 280.5 ms** with `jit=off` in this note's own probe. The ~190 ms of every run is LLVM compilation of *this* plan, already inside `Execution Time` (582.140 − 312.163 = 269.9 ≈ 261.6 ms, each a single `EXPLAIN (ANALYZE)` run above, not a percentile) and firing only because the plan's cost (3.3 M) crosses `jit_optimize_above_cost`.
 
 ## Which cause is real
 
@@ -37,7 +37,9 @@ Execution Time: 582.140 ms   (same statement, `SET jit=off`: 312.163 ms)
 | F1 = `customer→order→order_line→product`, `SELECT DISTINCT p.sku` | 1.5 ms | 2.1 ms | 1 (`product`, 2000 rows) |
 | F2 = frontier-driven recursive CTE on `(tag,key)` text keys | 3.1 ms | 6.1 ms | 1 (`product`) |
 | F3 = the *emitted* SQL with only the recursive step side replaced | 3.7 ms | 4.0 ms | 1 (`product`) |
-| emitted as-is / `jit=off` | 455.2 / 262.9 ms | 474.9 / 280.5 ms | 2 (`order_line` 400k, `product`) |
+| emitted as-is / `jit=off` | 451.786 / 262.9 ms | 464.951 / 280.5 ms | 2 (`order_line` 400k, `product`) |
+
+The emitted row's JIT figures are the bench-recorded percentiles in `docs/performance.md`; its `jit=off` pair and the three floors are this note's probe.
 
 F3's step side — plan `Nested Loop (0.020..0.958 rows=400.00 loops=2)`, edge side `Index Only Scan using order_line_pkey … Index Searches: 400, Heap Fetches: 0`, no sort, no temp:
 
