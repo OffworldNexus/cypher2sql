@@ -495,13 +495,8 @@ def test_the_readme_headline_equals_the_computed_ratio() -> None:
         + _lines_message(README, opening)
     )
     # The headline is one measured shape's p50 ratio, never the ingest ratio or an average.
+    # Ingest medians live only in docs/performance.md, linked from the README, never repeated.
     assert maximum == max(ratio for _, ratio in charts.ratios(report))
-
-    # The ingest sentence next to it quotes the artifact's own medians, to the millisecond.
-    postgres = _ingest_row(report, "PostgreSQL")
-    neo4j = _ingest_row(report, "Neo4j")
-    for figure in (f"{postgres.raw_seconds:.3f}", f"{neo4j.raw_seconds:.3f}"):
-        assert figure in window, _lines_message(README, opening)
 
 
 def test_the_performance_page_opens_with_the_headline() -> None:
