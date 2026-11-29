@@ -20,13 +20,15 @@ Before the AST, the front-end checks `len(.strings) == len(.interpolations) + 1`
 | `_schema.py`, `_limits.py` | `Node`, `Edge`, `Column`, `Schema`, protocols, `Limits`, validation, `to_sql` orchestration | SQL text |
 | `_errors.py` | exceptions, caret formatting, "did you mean" (edit distance ≤ 3, ties by name; suggested names within 63 bytes), escaped query line | — |
 | `_lexer.py`, `_parser.py`, `_ast.py` | text → AST, syntax errors, `max_query_length`, `max_nesting` | schema lookups |
-| `_bind.py`, `_ir.py` | name resolution, type inference, param typing, semantic errors, `max_pattern_size`, `max_edge_branches` | SQL text |
+| `_bind/` (`_base`, `_values`, `_edges`, `_patterns`, `_build`, `_predicates`, `_binder`), `_ir.py` | name resolution, type inference, param typing, semantic errors, `max_pattern_size`, `max_edge_branches` | SQL text |
 | `_infer.py` | inferred untyped paths: label BFS distance, shortest-path DAG count and walk, `max_path_length`/`max_inferred_paths` diagnostics | SQL text |
 | `_compare.py` | value-vs-value numeric comparison, fitting and folds | SQL text |
-| `_plan.py` | IR → relational plan: aliases, `EXISTS` groups, join order, predicate placement, `WITH RECURSIVE` walks | SQL text |
+| `_plan/` (`_nodes`, `_helpers`, `_groups`, `_rows`, `_planner`) | IR → relational plan: aliases, `EXISTS` groups, join order, predicate placement, `WITH RECURSIVE` walks | SQL text |
 | `_emit.py` | plan → text + params; the **only** identifier quoting and `%s` producer | decisions |
 
 Stages are pure functions over frozen, slotted dataclasses dispatched with `match`; `a AND b AND c` parses to n-ary nodes and every recursive descent is counted, so tree depth is ≤ `max_nesting`.
+
+One stage, one module family. `bind` and `plan` are packages whose `__init__` re-exports the stage's entry point (`bind` / `plan`, plus the plan's node types), while each member owns one part of that stage: in `_bind`, `_base` holds the binder state and schema lookups, `_values` property values, `_edges` path arithmetic, `_patterns` edge and label resolution, `_build` path → IR, `_predicates` conditions and `EXISTS` bodies, `_binder` clause order; in `_plan`, `_nodes` the plan dataclasses, `_helpers` queries over bound IR, `_groups` `EXISTS` groups, `_rows` aliases, uniqueness and projections, `_planner` the outer `SELECT`. Outside a family only its `__init__` is imported (`_schema` calls `bind`/`plan`, `_emit` reads plan nodes), so moving a member never crosses a stage boundary.
 
 - **AST** (`_ast.py`), each node has `span: Span` (0-based `[start, end)`): `Query(clauses)`; `Match(paths, where, optional)`,
   `With(items, where, distinct)` (`WithItem(name, alias)` is one whole variable, optionally renamed),
@@ -68,7 +70,7 @@ Stages are pure functions over frozen, slotted dataclasses dispatched with `matc
   `And`, `Or`, `Xor`, `Not`, `IsNull`, `Fold(guard, negated)`, `NullWhen(guard, operand)` (a pattern predicate
   over a missing optional variable), `Exists(body)`; literals and
   `$params` are `Value`s, `n:Label` is already `Const`, `And`/`Or` n-ary.
-- **Plan** (`_plan.py`): `Select(columns, table, alias, where, laterals=(), distinct=False, order=(), offset=None, limit=None)`.
+- **Plan** (nodes in `_plan/_nodes.py`, planner in `_plan/_planner.py`): `Select(columns, table, alias, where, laterals=(), distinct=False, order=(), offset=None, limit=None)`.
   `where` is a conjunction of `Conjunct` = `SqlExpr | Exists | AnyOf | Walk`; `Exists(group)` is one correlated
   `EXISTS`, `AnyOf` the OR of alternative bodies; `Recursive` (a typed CTE) and `UntypedWalk` (an untyped CTE over
   `WalkHop` branches); `Walk = Recursive | UntypedWalk`. `Projection(name, expr)` is one select-list expression
@@ -83,7 +85,7 @@ Stages are pure functions over frozen, slotted dataclasses dispatched with `matc
 ## Schema model
 - **Label ↔ node type ↔ one table.** Zero or one label; `(n:A:B)` is a `CypherSemanticError`; labels, types and property
   names match exactly (case-sensitive). Each property has a Python type; *fits* means its cast type can represent it
-  (api.md table). A misfit `$param` → `ParameterError` naming parameter and declared type; an out-of-range number literal → `CypherSyntaxError`; comparisons Cypher decides alone fold.
+  (api.md table). A misfit `$param` → `ParameterError` naming parameter and declared type; an out-of-range number literal → `CypherSyntaxError`; comparisons Cypher decides alone fold. Declared names follow the identifier rules in the [security model](#security-model) and are never truncated to fit.
 - **Uniform edge model:** `(table, source_columns → source.key, target_columns → target.key)`; an FK names one side, `Edge`
   resolves the other, and the planner reuses that node's alias; covers FK edges, join tables, FKs inside composite keys and
   self-references. Identity is `(type, source label, target label)`; `key` (default source + target columns) identifies a row for uniqueness.
@@ -209,7 +211,7 @@ boundary, never a predicate folded into an optional body. Inside the body `b IS 
 own rows, match nothing for every target and keep every outer row; the outer conjunct reads the scope's `found`
 column and keeps exactly the rows the optional side missed. No second emission tier and no new `Bound` field is
 needed: the filter is row-local, so applying it with the other outer conjuncts is equivalent to applying it before
-a later clause's lateral, and `_distinct`'s null-pinning rule still sees the `BIsNull(BPresent(i))` conjunct.
+a later clause's lateral, and the null-pinning rule in `_plan/_rows.py` still sees the `BIsNull(BPresent(i))` conjunct.
 `WITH DISTINCT` is accepted and changes nothing: the result is a key set already. Aggregation, function calls,
 property projections, `WITH *`, `ORDER BY`, `SKIP` and `LIMIT` inside `WITH` are parser refusals
 (`UnsupportedCypherError` with a hint), so nothing downstream has to reason about a projected value.
@@ -258,7 +260,10 @@ declared and an optional pattern merely *used* is fine.
   twice, so it binds twice. `=~` is `col ~ ('^(?:' || %s::text || ')$')`, `!~` when its immediate
   negation is a `BNot`, so the whole-string POSIX ARE match never depends on the pattern carrying
   anchors; neither it nor the string functions use `LIKE`, so `%`, `_` and `\` in a value are
-  data, and neither takes `COLLATE "C"` (character comparison, not ordering). NULL on either side
+  data, and none takes `COLLATE "C"` of its own: `=~`, `STARTS WITH` and `CONTAINS` compare
+  characters directly, and `ENDS WITH` ends in an `=` that follows the equality pin below rather
+  than carrying one of its own today. On a
+  nondeterministic collation those three raise the driver's `FeatureNotSupported`. NULL on either side
   stays NULL; a non-string literal/property operand folds to `NULL`; a NUL/surrogate literal
   folds like another unrepresentable string and a `$param` raises `ParameterError`. A pattern
   whose unescaped parentheses are unbalanced, or that starts with a `(?flags)` group PostgreSQL
@@ -267,7 +272,12 @@ declared and an optional pattern merely *used* is fine.
   parse raises the driver's `InvalidRegularExpression` at execute. A string predicate or `=~`
   needs a property on the left, else `UnsupportedCypherError`.
 - **Semantics:** SQL's three-valued logic matches Cypher for `AND/OR/NOT`, `IS NULL` and comparisons (see
-  folds, NaN); `XOR` is `<>`; strings order `COLLATE "C"`. An undirected same-type edge emits `(fwd) OR
+  folds, NaN); `XOR` is `<>`. In 0.1.0 every string comparison and ordering is code-point order.
+  Ordering comparisons (`<`, `<=`, `>`, `>=`) already pin `COLLATE "C"` on the text operand, and a
+  text key declared as a `str` property is ordered through `Collate`; `=`, `<>`, `IN` and
+  `ENDS WITH`'s `=` still use the column's or database's collation until their pin lands before
+  0.1.0 (#39). Once pinned, neither the column's nor the database's collation can change which keys come
+  back or the order they come in. An undirected same-type edge emits `(fwd) OR
   (bwd)`; `(a)-[r]->(a)` links both ends; two patterns of one edge get `(keys of r1) <> (keys of r2)`, once, in the group
   holding both rows (outer `WHERE` when both are the target's row). A `float` property never compares with an
   `int` or `Decimal` property in 0.1.0: PostgreSQL's common type for either pair is `double precision`, which
@@ -296,9 +306,9 @@ declared and an optional pattern merely *used* is fine.
   both the `ORDER BY` and, under `SELECT DISTINCT`, the select list: PostgreSQL requires every distinct order
   expression to appear in the select list, and decorating only the order side would hide the column from that
   check. `DISTINCT` therefore dedupes the key list first, and the order and the page apply to that list. A key
-  column declared as a `str` property is emitted `COLLATE "C"` — code-point order, the same rule a string
-  comparison follows — and a key column no property declares has no declared type, so its column's collation
-  decides. `SKIP`/`LIMIT` are never inlined: each is one `%s::bigint` placeholder, in
+  column declared as a `str` property is emitted `COLLATE "C"` — code-point order, the same rule a
+  string ordering comparison follows — and a key column no property declares has no declared type,
+  so its column's collation decides. `SKIP`/`LIMIT` are never inlined: each is one `%s::bigint` placeholder, in
   `OFFSET` then `FETCH FIRST … ROWS ONLY` (so `params` follows the query's own `SKIP` then `LIMIT`).
   PostgreSQL's `FETCH FIRST` grammar takes only a `c_expr`, which a cast is not, so that one placeholder is
   parenthesised; `OFFSET` takes a full expression and is not. A positive literal above `2^63-1` is refused at
@@ -361,7 +371,7 @@ a developer would declare and compares node identities.
 
 1. **Read** features with a purpose-built Gherkin reader; key = `features/` path + title (` #<row>` for outlines).
 2. **Build the graph** from setup `having executed:` plain `CREATE` into nodes `(id, labels, props)` and
-   relationships `(id, type, src, dst, props)` via the parser's `Create` AST; anything else (named graphs,
+   relationships `(id, type, src, dst, props)` via the parser's `Create` AST; anything else (a named path,
    `MERGE`, parameters, a computed value) → `setup-unsupported`.
 3. **Derive the schema:** one node type per label (table = label, key `id`), `_Unlabeled` for label-less nodes; columns =
    property keys on the label or in the query, typed from values (none → `text`); one join-table edge (`id`, `src`, `dst` +
@@ -438,8 +448,9 @@ human sets `regex-dialect`, because it records a dialect difference the classifi
 
 The 0.1.0 scope correction moved most `planned` rows to `unsupported-clause` (named paths, and error
 scenarios whose detail the runner cannot verify) and the rest to `projection` (a relationship or a
-computed value) or `unsupported-expression` (then-uncompiled pattern predicates and expressions). Separately, dropping
-the named-graph setup moved some `projection` and `schemaless-only` rows to `setup-unsupported`. `in`
+computed value) or `unsupported-expression` (then-uncompiled pattern predicates and expressions). Separately,
+restricting a setup to plain `CREATE` moved some `projection` and `schemaless-only` rows to
+`setup-unsupported`. `in`
 and `in_scope_floor` were not lowered.
 
 **Ratchet:** `tests/tck/test_scope.py` fails on a missing scenario, stale key, unknown category, or
@@ -545,3 +556,13 @@ can never be mistaken for the expected error and promoted early.
    makes OR-of-`EXISTS` safe; rejected: requiring every pattern to name an edge type.
 6. **Docs harness:** pending markers plus fence-level `requires:`, never a silent skip.
 7. **TCK:** per-scenario derived schema; rejected a generic `jsonb` schema (a path no user has).
+8. **Strings:** every string comparison and ordering is code-point order (`COLLATE "C"`), never the
+   column's or the database's default collation. Cypher defines string order over code points, and the
+   emitted keys feed access control, so a case-insensitive or ICU-nondeterministic collation must not
+   be able to add, drop or reorder a row; PostgreSQL's `=` and its ordering comparisons both follow the
+   collation otherwise. Ordering comparisons and text ordering already pin `COLLATE "C"`; the
+   equality side (`=`, `<>`, `IN` and `ENDS WITH`'s `=`) is pinned before 0.1.0 (#39), and until then it uses
+   the column's collation. Rejected: trusting the default collation and documenting the caveat (results
+   would then depend on a database setting the query never names); rejected: refusing non-`C` columns
+   (ordinary `en_US`/ICU text columns are the common case). Cost: a pinned comparison of a column with
+   another collation needs an expression index or a `COLLATE "C"` declaration (api.md).

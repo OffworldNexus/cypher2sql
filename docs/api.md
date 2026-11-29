@@ -18,7 +18,9 @@ from cypher2sql import Edge, Node, Schema
 
 customer = Node("Customer", table="customer", key="id", properties={"country": str})
 order = Node("Order", table="order", key="id")
-shop = Schema(nodes=[customer, order], edges=[Edge("PLACED", customer, order, source_columns="customer_id")])
+shop = Schema(
+    nodes=[customer, order], edges=[Edge("PLACED", customer, order, source_columns="customer_id")]
+)
 ```
 
 ## `Schema`
@@ -51,6 +53,48 @@ Same-type numeric pairs (`int`/`int`, `float`/`float`, `Decimal`/`Decimal`) and 
 compare exactly in PostgreSQL; a `float` property never compares with an `int` or `Decimal` property in
 0.1.0 (see [Mixing property types](#mixing-property-types)). Values never enter Cypher text: use `$param`.
 
+### Strings and collation
+Cypher compares and orders strings by Unicode code point, never by your column's or database's
+collation. Ordering comparisons already pin that order in the SQL with `COLLATE "C"`; the
+equality comparisons (`=`, `<>`, `IN` and the `=` inside `ENDS WITH`) still use the column's or
+database's collation until their pin lands before 0.1.0.
+
+| You write | How the strings are compared | Code-point pinned today |
+|---|---|---|
+| `c.country < $x`, `<=`, `>`, `>=` | code point; the text column is compared through `COLLATE "C"` | yes |
+| `c.country = $code`, `<>` | the column's or database's collation | no — the `COLLATE "C"` pin lands before 0.1.0 |
+| `c.country IN $codes`, `IN ['FR', 'DE']` | every element, compared with the column's or database's collation | no — pinned with `=` |
+| `STARTS WITH`, `CONTAINS`, `=~` | characters directly; none of them uses the collation | yes, by construction |
+| `ENDS WITH` | suffix matching, `right(col, length($x)) = $x`; its `=` uses the equality rule above | no — pinned with `=` |
+
+Until that pin lands, `=`/`<>`/`IN` and `ENDS WITH` answer with whatever collation the column or
+database declares: case-insensitive and ICU-nondeterministic collations can then change which
+rows match. Ordering comparisons do not depend on it. On a nondeterministic collation, `STARTS
+WITH`, `CONTAINS` and `=~` raise the driver's `FeatureNotSupported`.
+
+```python
+q = shop.to_sql("MATCH (c:Customer) WHERE c.country < 'G' RETURN c")
+print(q.sql)
+print(q.params)
+```
+```text output
+SELECT n1."id"
+FROM "customer" AS n1
+WHERE n1."country" COLLATE "C" < %s::text
+('G',)
+```
+The value is still a `%s::text` parameter; only the column's order is pinned, in the SQL. `ORDER BY`
+on a declared `str` key uses the same code-point order, so one query never mixes two notions of
+"before".
+
+**Index consequence.** A column declared with a non-`C` collation (most text columns: `en_US.utf8`,
+`ICU`, …) is compared through `COLLATE "C"` by the pinned comparisons (`<`, `<=`, `>`, `>=` and
+`ORDER BY`), which PostgreSQL does not match against a plain btree index on the column. Keep those
+index-served with a matching expression index —
+`CREATE INDEX customer_country_code_point ON customer (country COLLATE "C")` — or declare the column
+`COLLATE "C"` in the first place (`country text COLLATE "C"`). Once the equality pin lands, `=`,
+`<>` and `IN` pay the same cost.
+
 ### Ordering and paging
 `ORDER BY v` orders the returned variable's key columns, in key order; a bare item is ascending and `DESC`
 reverses every key column, so `ORDER BY o DESC` on a composite key sorts by all of them, each reversed. The
@@ -67,9 +111,9 @@ parameter and never its value.
 
 `DISTINCT` dedupes the key list first, then the order applies to the final keys, and `SKIP`/`LIMIT` page
 that ordered, deduplicated list. A key column declared as a `str` property orders by code point
-(`COLLATE "C"`, the same rule string comparisons follow), and is projected as that same collated
-expression so `SELECT DISTINCT` and its `ORDER BY` agree; a key column you did not declare as a property
-has no declared type, so its own column collation decides.
+([Strings and collation](#strings-and-collation)) and is projected as that same collated expression,
+so `SELECT DISTINCT` and its `ORDER BY` agree; a key column you did not
+declare as a property has no declared type, so its own column collation decides.
 ```python
 q = shop.to_sql(
     "MATCH (c:Customer)-[:PLACED]->(o:Order) RETURN o ORDER BY o DESC SKIP $skip LIMIT $limit",
@@ -216,7 +260,7 @@ Node(label: str, *, table: str, key: str | tuple[str, ...],
 Column(name: str, type: PropertyType)
 ```
 One table whose rows are nodes with one label; `key` is its primary key (a tuple if composite). Key columns are properties only if
-listed; a property is a `PropertyType` (same-named column) or a `Column` (renamed: `{"price": Column("price_cents", int)}`). `PropertyType` is exactly:
+listed; a property is a `PropertyType` (same-named column) or a `Column` (renamed: `{"price": Column("price_cents", int)}`). Every name that becomes a SQL identifier (a table, column or key) follows the identifier rules in [Errors](#errors) and is quoted in the emitted SQL; a label or type is held to the same rules, and a property key is only a lookup name — a `Column`-renamed key is not validated at all. `PropertyType` is exactly:
 
 | Type | Cast | A `$param` fits if it is (`None` always fits) |
 |---|---|---|
@@ -462,6 +506,7 @@ missing variable or parameter gets its own static hint. Control characters in th
 escaped, so the carets stay under the token.
 ```python
 from cypher2sql import ParameterError
+
 try:
     shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c")
 except ParameterError as e:
@@ -482,6 +527,7 @@ a duplicate edge `type` between the same node types, an endpoint not in `nodes`,
 (every `Limits` field, `max_edge_branches` included).
 ```python
 from cypher2sql import SchemaError
+
 try:
     Edge("PLACED", customer, order)
 except SchemaError as e:
