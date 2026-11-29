@@ -76,6 +76,23 @@ Zero runtime dependencies; Python ≥ 3.12; PostgreSQL ≥ 15.
   runs it after the release PR merges; agents never publish. `docs/release.md` carries the exact
   fallback and the post-publish install gate.
 
+### Documentation site and benchmark
+
+- **Documentation site.** Markdown docs are built with Zensical and published to GitHub Pages by
+  a SHA-pinned workflow on a merge to `develop`; a hand-run is allowed from `develop` only.
+  `make docs` builds with `--strict`, and `make docs-check` builds `--strict` again and proves
+  every source heading and fenced block reaches the built HTML, every internal link and anchor
+  resolves, every page is in the nav, and two builds are byte-identical. `make check` executes the
+  same pages as 50 code blocks (47 Python, 3 SQL); the four Python-3.14-only blocks run under
+  `make check-py314`.
+- **Benchmark.** `make bench` times six shop query shapes against a real `neo4j:5-community`
+  pinned by image digest, reporting compile-only, PostgreSQL end-to-end, Neo4j end-to-end, plus
+  the one-time ingest and index build on both engines; `make bench-check` loads the small dataset
+  into both and asserts identical keys for every shape. It needs Docker and a network pull, so it
+  never runs in `make check`. At the recorded sizes PostgreSQL answers all six shapes faster,
+  every Neo4j number includes its HTTP round trip, and cypher2sql adds no ingest cost to a
+  database you already own.
+
 ### Known limits (0.1.0)
 
 - One target node type per query: `RETURN` takes one node variable, optionally ordered, paged and
