@@ -9,6 +9,8 @@ are selected `DISTINCT` unless no required unit survives."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from cypher2sql._ir import (
     BAnd,
     BArray,
@@ -63,6 +65,7 @@ from ._nodes import (
     Or,
     Parity,
     Placeholder,
+    Projection,
     Recursive,
     Regex,
     Select,
@@ -70,7 +73,12 @@ from ._nodes import (
     StringCall,
     TupleNe,
     UntypedWalk,
+    Walk,
+    WalkIn,
+    WalkSource,
     _and,
+    _declared_aliases,
+    _referenced_aliases,
 )
 from ._rows import _PlanRows
 from ._scopes import (
@@ -97,7 +105,9 @@ def plan(bound: Bound) -> Select:
 class _Planner(_PlanRows):
     """One plan of one bound query: alias table, groups and outer predicates."""
 
-    def _typed_expr(self, index: int, recursive: BRecursive, trail: BTrail) -> Conjunct | None:
+    def _typed_expr(
+        self, index: int, recursive: BRecursive, trail: BTrail, *, hoist: bool = False
+    ) -> Conjunct | None:
         """One typed walk: its state is one edge row and its trail is the rows already read.
 
         The trail seed is the row each earlier occurrence of the same declared edge actually
@@ -112,6 +122,9 @@ class _Planner(_PlanRows):
         nothing. A walk with no hop left to make after the first is one join, not a recursion:
         it is planned as a plain `EXISTS`, so no recursive term is written for a step that does
         not exist.
+
+        `hoist` asks for the walk alone, for a `WalkSource`: the zero-hop alternative is then the
+        CTE's depth-0 state row (`include_zero`) instead of a key comparison outside the walk.
         """
         edge = recursive.edge_type
         right_type = self._nodes[recursive.right].node_type
@@ -133,11 +146,11 @@ class _Planner(_PlanRows):
             if columns not in seeded:
                 seeded.add(columns)
                 seed.append(row)
+        zero = recursive.min_depth == 0 and (
+            self._nodes[recursive.left].node_type.label == right_type.label
+        )
         items: list[SqlExpr | Exists | Recursive] = []
-        if recursive.min_depth == 0 and (
-            self._nodes[recursive.left].node_type.label
-            == self._nodes[recursive.right].node_type.label
-        ):
+        if zero and not hoist:
             same = self.same_row(recursive.left, recursive.right)
             if same is None:
                 # Zero hops always hold: the zero-length alternative satisfies the expansion.
@@ -168,8 +181,9 @@ class _Planner(_PlanRows):
                 base=recursive.base,
                 steps=recursive.steps,
                 seed=tuple(seed),
-                depth_min=depth_min,
+                depth_min=0 if hoist and zero else depth_min,
                 depth_max=recursive.max_depth,
+                include_zero=hoist and zero,
             )
             if recursive.steps and recursive.max_depth > 1:
                 items.append(walk)
@@ -180,7 +194,13 @@ class _Planner(_PlanRows):
         return items[0] if len(items) == 1 else AnyOf(tuple(items))
 
     def _untyped_walk(
-        self, index: int, walk: BUntypedRecursive, depth_min: int, trail: BTrail
+        self,
+        index: int,
+        walk: BUntypedRecursive,
+        depth_min: int,
+        trail: BTrail,
+        *,
+        include_zero: bool = False,
     ) -> UntypedWalk:
         """The plan of one untyped walk: its hop branches, endpoint identities and trail seed."""
         tags = {edge_identity(hop.edge_type): hop.tag for hop in (*walk.base, *walk.steps)}
@@ -217,10 +237,12 @@ class _Planner(_PlanRows):
             steps=steps,
             left=self._node_keys(walk.left),
             right=self._node_keys(walk.right),
+            left_label=self._nodes[walk.left].node_type.label,
             right_label=self._nodes[walk.right].node_type.label,
-            depth_min=depth_min,
+            depth_min=0 if include_zero else depth_min,
             depth_max=walk.max_depth,
             seed=tuple(seed),
+            include_zero=include_zero,
         )
 
     def _chain_branch(self, rel: BRel, orientation: Orientation) -> SqlExpr:
@@ -246,22 +268,30 @@ class _Planner(_PlanRows):
             return Bool(ConstValue.FALSE)
         return TupleNe(left, right)
 
-    def _untyped_expr(self, index: int, walk: BUntypedRecursive, trail: BTrail) -> Conjunct | None:
+    def _untyped_expr(
+        self, index: int, walk: BUntypedRecursive, trail: BTrail, *, hoist: bool = False
+    ) -> Conjunct | None:
         """One untyped walk, ORed with the zero-hop identity when the bound allows it.
 
         The seed is every declared relationship of this path whose edge the walk can read, in the
         trail format the walk appends: a row the path already read is never read again. A walk
         that lands on no hop count at all matches nothing (unless zero hops holds).
+
+        `hoist` asks for the walk alone, for a `WalkSource`: the zero-hop identity is then the
+        CTE's depth-0 state row (`include_zero`), and the endpoint comparison stays outside.
         """
         items: list[SqlExpr | UntypedWalk] = []
-        if walk.min_depth == 0:
+        zero = walk.min_depth == 0
+        if zero and not hoist:
             same = self.same_row(walk.left, walk.right)
             if same is None:
                 return None
             items.append(same)
         depth_min = max(walk.min_depth, 1)
         if walk.max_depth >= depth_min:
-            items.append(self._untyped_walk(index, walk, depth_min, trail))
+            items.append(
+                self._untyped_walk(index, walk, depth_min, trail, include_zero=hoist and zero)
+            )
         if not items:
             return Bool(ConstValue.FALSE)
         return items[0] if len(items) == 1 else AnyOf(tuple(items))
@@ -376,13 +406,106 @@ class _Planner(_PlanRows):
             return Bool(ConstValue.FALSE)
         return branches[0] if len(branches) == 1 else AnyOf(tuple(branches))
 
-    def recursive_expr(self, plan: _WalkPlan) -> Conjunct | None:
+    def recursive_expr(self, plan: _WalkPlan, *, hoist: bool = False) -> Conjunct | None:
         """One `WITH RECURSIVE` walk, ORed with the zero-hop identity when the bound allows it."""
         match plan.walk:
             case BRecursive() as walk:
-                return self._typed_expr(plan.number, walk, plan.trail)
+                return self._typed_expr(plan.number, walk, plan.trail, hoist=hoist)
             case BUntypedRecursive() as walk:
-                return self._untyped_expr(plan.number, walk, plan.trail)
+                return self._untyped_expr(plan.number, walk, plan.trail, hoist=hoist)
+
+    def hoist(self, plan: _WalkPlan, anchor: Group | None) -> WalkIn | None:
+        """Lift one walk out of its row scope into a statement-level `WITH RECURSIVE`.
+
+        The walk qualifies only when its right end is the target and its left end is some other
+        pattern node: then the endpoint comparison is the walk's only link to the target, so the
+        walk can be computed once and the target matched against its endpoint set. `anchor` is the
+        row scope the walk hangs off, without the walk itself; it must read nothing from outside
+        its own `FROM` — a derived table cannot correlate — so the aliases it reads, and the ones
+        the walk's own start and trail seed read, are all checked against the aliases the anchor
+        declares. `None` declines and keeps the correlated plan, which is always correct, only
+        slower.
+        """
+        if anchor is None or anchor.table is None:
+            return None
+        if plan.walk.right != self._target or plan.walk.left == self._target:
+            return None
+        declared = _declared_aliases(anchor)
+        if not _referenced_aliases(anchor) <= declared:
+            return None
+        rendered = self.recursive_expr(plan, hoist=True)
+        if not isinstance(rendered, (Recursive, UntypedWalk)):
+            return None
+        if not _referenced_aliases((rendered.left, rendered.seed)) <= declared:
+            return None
+        source = self._walk_source(plan.number, rendered, anchor)
+        if source is None:
+            return None
+        self.walk_sources.append(source)
+        return WalkIn(source)
+
+    def _walk_source(self, number: int, walk: Walk, anchor: Group) -> WalkSource | None:
+        """One walk's CTE: the anchor entry, the walk rebound to it and the columns it exposes.
+
+        A walk's left end and trail seed are columns of the row scope it hangs off. The anchor
+        selects those columns under `k1`, `k2`, … names and the walk reads them through the
+        anchor's alias, so the CTE body is the inline walk with its two references renamed.
+        `None` declines when a start column is not a column of that scope, which keeps the
+        correlated plan instead of writing a reference the anchor entry cannot resolve.
+        """
+        alias = f"a{number + 1}"
+        names: dict[tuple[str, str], str] = {}
+        columns: list[Projection] = []
+
+        def bind(reference: ColRef) -> ColRef:
+            known = names.get((reference.alias, reference.column))
+            if known is None:
+                known = f"k{len(names) + 1}"
+                names[(reference.alias, reference.column)] = known
+                columns.append(Projection(known, reference))
+            return ColRef(alias, known)
+
+        def left(reference: SqlExpr) -> SqlExpr | None:
+            entry = reference.operand if isinstance(reference, Collate) else reference
+            if not isinstance(entry, ColRef):
+                return None
+            bound = bind(entry)
+            return Collate(bound) if isinstance(reference, Collate) else bound
+
+        def lefts(items: tuple[SqlExpr, ...]) -> tuple[SqlExpr, ...] | None:
+            bound: list[SqlExpr] = []
+            for item in items:
+                rendered = left(item)
+                if rendered is None:
+                    return None
+                bound.append(rendered)
+            return tuple(bound)
+
+        start = lefts(walk.left)
+        if start is None:
+            return None
+        rebound: Walk
+        match walk:
+            case Recursive():
+                rebound = replace(
+                    walk,
+                    left=start,
+                    seed=tuple(tuple(bind(item) for item in row) for row in walk.seed),
+                )
+            case UntypedWalk():
+                rebound = replace(
+                    walk,
+                    left=start,
+                    seed=tuple((tag, tuple(bind(item) for item in row)) for tag, row in walk.seed),
+                )
+        return WalkSource(
+            cte=walk.cte,
+            anchor_cte=f"anchor{number + 1}",
+            alias=alias,
+            anchor=anchor,
+            columns=tuple(columns),
+            walk=rebound,
+        )
 
     def exists(self, body: BExists) -> Exists:
         """One correlated `EXISTS` group for a body bound inside a predicate.
@@ -439,6 +562,7 @@ class _Planner(_PlanRows):
                 recursive=unit.recursive,
                 uniqueness=self.trail_uniqueness(unit.trails) + self.uniqueness_in(unit.rels),
                 rowless=True,
+                hoist=True,
             ).build()
         finally:
             self._scope = saved
@@ -461,7 +585,7 @@ class _Planner(_PlanRows):
                 for trail in trails
                 for index in trail.recursions
             ]
-            group = _GroupBuilder(
+            builder = _GroupBuilder(
                 self,
                 members,
                 rels,
@@ -470,8 +594,14 @@ class _Planner(_PlanRows):
                 inferred=inferred,
                 recursive=recursive,
                 uniqueness=self.trail_uniqueness(trails) + self.uniqueness_in(rels),
-            ).build()
-            if group is not None:
+                hoist=True,
+            )
+            group = builder.build()
+            # A body whose every walk was hoisted is only those walks' anchor: its rows and
+            # predicates are what the anchor entries already read, so the membership tests
+            # replace it in the outer WHERE and nothing is evaluated twice.
+            items.extend(builder.lifted)
+            if group is not None and not builder.fully_lifted:
                 items.append(Exists(group))
         return items
 
@@ -636,6 +766,7 @@ class _Planner(_PlanRows):
                 alias,
                 where,
                 laterals,
+                walks=tuple(self.walk_sources),
                 distinct=distinct,
                 order=order,
                 offset=offset,
@@ -653,6 +784,7 @@ class _Planner(_PlanRows):
             table,
             alias,
             tuple(where_items),
+            walks=tuple(self.walk_sources),
             order=order,
             offset=offset,
             limit=limit,

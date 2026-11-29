@@ -4,6 +4,9 @@ Every table and column name is double quoted (embedded quotes doubled), every va
 `%s::<cast>` placeholder appended in textual order, and keywords are upper case. Nothing here
 decides what to select: that was decided by the planner. Operators are parenthesised by the node
 they belong to, so a comparison's operands can themselves be comparisons (`(a = b) <> (c = d)`).
+
+A query with a hoisted walk opens with one `WITH RECURSIVE` clause: its anchor entries, then the
+materialized recursive walks, before the `SELECT` that matches the target against them.
 """
 
 from __future__ import annotations
@@ -42,7 +45,10 @@ from ._plan import (
     StringCall,
     TupleNe,
     UntypedWalk,
+    Walk,
     WalkHop,
+    WalkIn,
+    WalkSource,
 )
 from ._schema import SQLQuery, quote_ident
 
@@ -68,14 +74,22 @@ _SELF_DELIMITED = (
     Or,
     CaseNull,
     Exists,
+    WalkIn,
 )
 
 
 def emit(select: Select, values: tuple[object, ...]) -> SQLQuery:
-    """Render one `SELECT`, collecting each value as its placeholder is written."""
+    """Render one `SELECT`, collecting each value as its placeholder is written.
+
+    A query with a hoisted walk opens with `WITH RECURSIVE`: one entry per walk, written before
+    the `SELECT` so the endpoint set is computed once for the whole statement.
+    """
     emitter = _Emitter(values)
     keyword = "SELECT DISTINCT" if select.distinct else "SELECT"
-    lines = [f"{keyword} {', '.join(emitter.projection(item) for item in select.columns)}"]
+    lines: list[str] = []
+    if select.walks:
+        lines.append("WITH RECURSIVE\n" + ",\n".join(emitter.walk_sources(select.walks)))
+    lines.append(f"{keyword} {', '.join(emitter.projection(item) for item in select.columns)}")
     lines.append(f"FROM {quote_ident(select.table)} AS {select.alias}")
     for lateral in select.laterals:
         lines.extend(emitter.lateral(lateral, 0))
@@ -152,6 +166,8 @@ class _Emitter:
         match expr:
             case Exists(group=group):
                 return self.exists(group, indent)
+            case WalkIn():
+                return self.walk_in(expr, indent)
             case AnyOf(items=items):
                 return self.any_of(items, indent)
             case Recursive():
@@ -209,6 +225,71 @@ class _Emitter:
         lines.append(" " * indent + ")")
         return "(\n" + "\n".join(lines)
 
+    def walk_sources(self, sources: tuple[WalkSource, ...]) -> list[str]:
+        """Every hoisted walk's `WITH RECURSIVE` entries: its anchor, then the walk itself."""
+        entries: list[str] = []
+        for source in sources:
+            entries.append(self.anchor_definition(source, 0))
+            entries.append(self.walk_definition(source.walk, 0, materialized=True, anchor=source))
+        return entries
+
+    def anchor_definition(self, source: WalkSource, indent: int) -> str:
+        """`anchor1 AS NOT MATERIALIZED (…)`: the columns one hoisted walk reads, once.
+
+        The entry is a derived table of the walk's own row scope, so it may not correlate; the
+        walk's left end and trail seed arrive as the `k1`, `k2`, … columns it projects. It is
+        referenced from the CTE's base terms only, so PostgreSQL inlines it there.
+        """
+        projection = ", ".join(
+            f"{self.expression(item.expr, indent + 2)} AS {quote_ident(item.name)}"
+            for item in source.columns
+        )
+        pad = " " * indent
+        lines = [f"{source.anchor_cte} AS NOT MATERIALIZED ("]
+        lines.extend(self.group_body(source.anchor, indent + 2, projection))
+        lines.append(f"{pad})")
+        return "\n".join(lines)
+
+    def walk_definition(
+        self, walk: Walk, indent: int, *, materialized: bool, anchor: WalkSource | None
+    ) -> str:
+        """`reach1 (…) AS MATERIALIZED (…)`: one walk's CTE, over its anchor entry if hoisted."""
+        match walk:
+            case Recursive():
+                return self._recursive_definition(walk, indent, materialized, anchor)
+            case UntypedWalk():
+                return self._untyped_definition(walk, indent, materialized, anchor)
+
+    def walk_in(self, node: WalkIn, indent: int) -> str:
+        """The target's membership in a hoisted walk's endpoint set: one semi-join, no walk.
+
+        The CTE is a statement-level entry, so this subquery only reads the endpoint set it
+        already holds; it never re-runs the walk for another candidate row.
+        """
+        lines = ["EXISTS ("]
+        lines.extend(self._consumer(node.source.walk, indent + 2))
+        lines.append(" " * indent + ")")
+        return "\n".join(lines)
+
+    def _consumer(self, walk: Walk, indent: int) -> list[str]:
+        """`SELECT 1 FROM <cte> WHERE depth BETWEEN … AND <arrival>`, indented for its place."""
+        pad = " " * indent
+        inner = " " * (indent + 2)
+        cte = walk.cte
+        match walk:
+            case Recursive():
+                sources = _ends(walk.source_columns, "src")
+                targets = _ends(walk.target_columns, "dst")
+                arrival = self._recursive_end(walk, sources, targets, _single_orientation(walk))
+            case UntypedWalk():
+                arrival = f"{cte}.current = {self._node_key(walk.right_label, walk.right)}"
+        return [
+            f"{pad}SELECT 1",
+            f"{pad}FROM {cte}",
+            f"{pad}WHERE {cte}.depth BETWEEN {walk.depth_min} AND {walk.depth_max}",
+            f"{inner}AND {arrival}",
+        ]
+
     def recursive(self, recursive: Recursive, indent: int) -> str:
         """One correlated `WITH RECURSIVE` walk: base hop, recursive hop, then the key check.
 
@@ -217,11 +298,26 @@ class _Emitter:
         """
         body = indent + 2
         pad = " " * body
-        inner = " " * (body + 2)
-        cte = recursive.cte
+        definition = self.walk_definition(recursive, body, materialized=False, anchor=None)
+        first, *rest = definition.split("\n")
+        lines = ["EXISTS (", f"{pad}WITH RECURSIVE {first}", *rest]
+        lines.extend(self._consumer(recursive, body))
+        lines.append(" " * indent + ")")
+        return "\n".join(lines)
+
+    def _recursive_definition(
+        self,
+        recursive: Recursive,
+        indent: int,
+        materialized: bool,
+        anchor: WalkSource | None,
+    ) -> str:
+        """The CTE of one typed walk: its state, its base hop, its step and its trail."""
+        pad = " " * indent
+        inner = " " * (indent + 2)
         edge = recursive.edge_alias
-        sources = tuple(f"src{i + 1}" for i in range(len(recursive.source_columns)))
-        targets = tuple(f"dst{i + 1}" for i in range(len(recursive.target_columns)))
+        sources = _ends(recursive.source_columns, "src")
+        targets = _ends(recursive.target_columns, "dst")
         plain = _single_orientation(recursive)
         state = ["depth", *sources, *targets]
         if plain is None:
@@ -234,10 +330,17 @@ class _Emitter:
             self._trail_row([self.column(column) for column in row], recursive.key_text)
             for row in recursive.seed
         ]
-        lines = ["EXISTS (", f"{pad}WITH RECURSIVE {cte} ({', '.join(state)}) AS ("]
+        lines = [
+            f"{recursive.cte} ({', '.join(state)}) AS {'MATERIALIZED ' if materialized else ''}("
+        ]
+        if recursive.include_zero:
+            lines.extend(
+                f"{inner}{line}" for line in self._recursive_zero(recursive, anchor, plain is None)
+            )
+            lines.append(f"{inner}UNION ALL")
         lines.extend(
             f"{inner}{line}"
-            for line in self._recursive_base(recursive, key_row, before, plain is None)
+            for line in self._recursive_base(recursive, key_row, before, plain is None, anchor)
         )
         lines.append(f"{inner}UNION ALL")
         lines.extend(
@@ -245,17 +348,76 @@ class _Emitter:
             for line in self._recursive_step(recursive, sources, targets, key_row, plain)
         )
         lines.append(f"{pad})")
-        lines.append(f"{pad}SELECT 1")
-        lines.append(f"{pad}FROM {cte}")
-        lines.append(
-            f"{pad}WHERE {cte}.depth BETWEEN {recursive.depth_min} AND {recursive.depth_max}"
-        )
-        lines.append(f"{inner}AND {self._recursive_end(recursive, sources, targets, plain)}")
-        lines.append(" " * indent + ")")
         return "\n".join(lines)
 
+    def _recursive_zero(
+        self, recursive: Recursive, anchor: WalkSource | None, with_state: bool
+    ) -> list[str]:
+        """The depth-0 state row: the left node itself, no edge read, an empty trail.
+
+        The zero-hop alternative is then one more row of the endpoint set instead of a key
+        comparison outside the walk. `right_is_target` says which end the walk arrived at, so the
+        row's arrival end is the one the target's label names. Both ends hold the left node's key,
+        each pinned with the same flag its end's edge column carries, so no branch of the
+        `UNION ALL` leaves PostgreSQL to resolve a collation mismatch.
+        """
+        if anchor is None:
+            raise AssertionError("internal error: a zero hop outside a hoisted walk")
+        values = ["0", *self._zero_columns(recursive)]
+        if with_state:
+            values.append("TRUE" if recursive.right_is_target else "FALSE")
+        values.append("ARRAY[]::record[]")
+        return [
+            f"SELECT {', '.join(values)}",
+            f"FROM {anchor.anchor_cte} AS {anchor.alias}",
+        ]
+
+    def _zero_columns(self, recursive: Recursive) -> list[str]:
+        """The depth-0 state's two ends: the left node's keys, pinned exactly as the base is.
+
+        The left node stands in both the source and the target end at depth zero, so each end's
+        copy takes that end's text flag from `_state_pins` — the same flags, in the same order,
+        the base and step branches pin their edge columns with. A key column the schema does not
+        declare as text would otherwise reach the union bare while the edge column beside it is
+        pinned, and only PostgreSQL's collation-resolution rule would keep the two comparable.
+        """
+        pins = self._state_pins(recursive)
+        split = len(recursive.source_text)
+        return [
+            _pinned(self._unpinned(recursive.left[index]), pin)
+            for texts in (pins[:split], pins[split:])
+            for index, pin in enumerate(texts)
+        ]
+
+    def _state_pins(self, recursive: Recursive) -> tuple[bool, ...]:
+        """The state's text flags in column order: the source end, then the target end."""
+        return (*recursive.source_text, *recursive.target_text)
+
+    def _state_columns(self, recursive: Recursive, edge: str) -> list[str]:
+        """The state's key columns: the edge row's two ends, text keys pinned to code points.
+
+        The depth-0 row projects the anchor's key columns through the same pins (`_state_pins`,
+        used by `_zero_columns`), so every branch of the `UNION ALL` carries one collation.
+        Without it a nondeterministic column collation on the table rejects the mix; with it the
+        state compares code points like every join that reads it.
+        """
+        columns = (*recursive.source_columns, *recursive.target_columns)
+        return [
+            _pinned(self._edge_column(edge, column), pin)
+            for column, pin in zip(columns, self._state_pins(recursive), strict=True)
+        ]
+
+    def _unpinned(self, expr: SqlExpr) -> str:
+        """One expression without the `Collate` it already carries: the state pin comes after."""
+        return self.expression(expr.operand if isinstance(expr, Collate) else expr, 0)
+
     def _recursive_base(
-        self, recursive: Recursive, key_row: str, before: list[str], with_state: bool
+        self,
+        recursive: Recursive,
+        key_row: str,
+        before: list[str],
+        with_state: bool,
+        anchor: WalkSource | None,
     ) -> list[str]:
         """The non-recursive term: the left node's key joins one edge row per orientation."""
         edge = recursive.edge_alias
@@ -275,18 +437,14 @@ class _Emitter:
             conditions.append(condition)
             if forward:
                 forwards.append(condition)
-        columns = [f"{edge}.{quote_ident(column)}" for column in recursive.source_columns] + [
-            f"{edge}.{quote_ident(column)}" for column in recursive.target_columns
-        ]
-        values = ["1", *columns]
+        values = ["1", *self._state_columns(recursive, edge)]
         if with_state:
             values.append(_arrival(recursive.base, forwards))
         values.append(f"ARRAY[{', '.join([key_row, *before])}]")
-        lines = [
-            f"SELECT {', '.join(values)}",
-            f"FROM {quote_ident(recursive.table)} AS {edge}",
-            f"WHERE {_any(conditions)}",
-        ]
+        lines = [f"SELECT {', '.join(values)}", f"FROM {quote_ident(recursive.table)} AS {edge}"]
+        if anchor is not None:
+            lines.append(f"CROSS JOIN {anchor.anchor_cte} AS {anchor.alias}")
+        lines.append(f"WHERE {_any(conditions)}")
         if before:
             lines.append(f"  AND NOT ({key_row} = ANY (ARRAY[{', '.join(before)}]))")
         return lines
@@ -302,10 +460,7 @@ class _Emitter:
         """The recursive term: leave the arrived node, never re-reading a trail row."""
         cte = recursive.cte
         edge = recursive.edge_alias
-        columns = [f"{edge}.{quote_ident(column)}" for column in recursive.source_columns] + [
-            f"{edge}.{quote_ident(column)}" for column in recursive.target_columns
-        ]
-        values = [f"{cte}.depth + 1", *columns]
+        values = [f"{cte}.depth + 1", *self._state_columns(recursive, edge)]
         if plain is None:
             disjuncts: list[str] = []
             forwards: list[str] = []
@@ -417,7 +572,24 @@ class _Emitter:
     # ---------------------------------------------------------------- untyped walks
 
     def untyped(self, walk: UntypedWalk, indent: int) -> str:
-        """One untyped `WITH RECURSIVE` walk: its first hops, then one branch per step.
+        """One correlated untyped `WITH RECURSIVE` walk: its first hops, then one per step."""
+        body = indent + 2
+        pad = " " * body
+        definition = self._untyped_definition(walk, body, materialized=False, anchor=None)
+        first, *rest = definition.split("\n")
+        lines = ["EXISTS (", f"{pad}WITH RECURSIVE {first}", *rest]
+        lines.extend(self._consumer(walk, body))
+        lines.append(" " * indent + ")")
+        return "\n".join(lines)
+
+    def _untyped_definition(
+        self,
+        walk: UntypedWalk,
+        indent: int,
+        materialized: bool,
+        anchor: WalkSource | None,
+    ) -> str:
+        """The CTE of one untyped walk: every first hop, one branch per later hop.
 
         Every key is compared as `ARRAY[label, key columns...]::text`, so a key of one node type
         can never be mistaken for another's, and each identity value is pinned to code points: a
@@ -426,11 +598,12 @@ class _Emitter:
         recursive term to reference the CTE exactly once, so the step branches union in one derived
         table instead of at the top level.
         """
-        body = indent + 2
-        pad = " " * body
-        inner = " " * (body + 2)
-        cte = walk.cte
-        chunks: list[list[str]] = [self._walk_base(walk, hop) for hop in walk.base]
+        pad = " " * indent
+        inner = " " * (indent + 2)
+        chunks: list[list[str]] = []
+        if walk.include_zero:
+            chunks.append(self._untyped_zero(walk, anchor))
+        chunks.extend(self._walk_base(walk, hop, anchor) for hop in walk.base)
         if walk.steps:
             chunks.append(self._walk_step(walk))
         block: list[str] = []
@@ -438,17 +611,23 @@ class _Emitter:
             if block:
                 block.append("UNION ALL")
             block.extend(chunk)
-        lines = ["EXISTS (", f"{pad}WITH RECURSIVE {cte} (current, depth, trail) AS ("]
+        lines = [
+            f"{walk.cte} (current, depth, trail) AS {'MATERIALIZED ' if materialized else ''}("
+        ]
         lines.extend(f"{inner}{line}" for line in block)
         lines.append(f"{pad})")
-        lines.append(f"{pad}SELECT 1")
-        lines.append(f"{pad}FROM {cte}")
-        lines.append(f"{pad}WHERE {cte}.depth BETWEEN {walk.depth_min} AND {walk.depth_max}")
-        lines.append(f"{inner}AND {cte}.current = {self._node_key(walk.right_label, walk.right)}")
-        lines.append(" " * indent + ")")
         return "\n".join(lines)
 
-    def _walk_base(self, walk: UntypedWalk, hop: WalkHop) -> list[str]:
+    def _untyped_zero(self, walk: UntypedWalk, anchor: WalkSource | None) -> list[str]:
+        """The depth-0 state row: the left node's identity, no hop, an empty trail."""
+        if anchor is None:
+            raise AssertionError("internal error: a zero hop outside a hoisted walk")
+        return [
+            f"SELECT {self._node_key(walk.left_label, walk.left)}, 0, ARRAY[]::text[]",
+            f"FROM {anchor.anchor_cte} AS {anchor.alias}",
+        ]
+
+    def _walk_base(self, walk: UntypedWalk, hop: WalkHop, anchor: WalkSource | None) -> list[str]:
         """The non-recursive term: one declared edge row leaving the left node, at depth one."""
         alias = hop.alias
         equality = " AND ".join(
@@ -460,11 +639,10 @@ class _Emitter:
             "1",
             self._trail_seed(walk, hop),
         ]
-        lines = [
-            "SELECT " + ", ".join(values),
-            f"FROM {quote_ident(hop.table)} AS {alias}",
-            f"WHERE {self._arrived(hop, equality)}",
-        ]
+        lines = ["SELECT " + ", ".join(values), f"FROM {quote_ident(hop.table)} AS {alias}"]
+        if anchor is not None:
+            lines.append(f"CROSS JOIN {anchor.anchor_cte} AS {anchor.alias}")
+        lines.append(f"WHERE {self._arrived(hop, equality)}")
         seed = self._seed_array(walk)
         if seed is not None:
             lines.append(f"  AND NOT ({self._trail(hop)} = ANY ({seed}))")
@@ -703,6 +881,11 @@ def _all(parts: list[str]) -> str:
 def _any(parts: list[str]) -> str:
     """A disjunction of SQL texts, parenthesised only when it has more than one part."""
     return parts[0] if len(parts) == 1 else "(" + " OR ".join(parts) + ")"
+
+
+def _ends(columns: tuple[str, ...], prefix: str) -> tuple[str, ...]:
+    """One edge end's state column names: `src1`, `src2`, … or `dst1`, `dst2`, …."""
+    return tuple(f"{prefix}{index + 1}" for index in range(len(columns)))
 
 
 def _single_orientation(recursive: Recursive) -> Orientation | None:

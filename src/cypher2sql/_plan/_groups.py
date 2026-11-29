@@ -23,6 +23,7 @@ from ._nodes import (
     Join,
     Or,
     SqlExpr,
+    WalkIn,
     _and,
 )
 from ._uniqueness import _orientations
@@ -52,6 +53,7 @@ class _GroupBuilder:
         recursive: list[_WalkPlan] | None = None,
         uniqueness: list[SqlExpr] | None = None,
         rowless: bool = False,
+        hoist: bool = False,
     ) -> None:
         self._planner = planner
         self._node_ids = sorted(node_ids)
@@ -62,6 +64,9 @@ class _GroupBuilder:
         self._recursive = recursive or []
         self._uniqueness = uniqueness or []
         self._rowless = rowless
+        self._hoist = hoist
+        # The walks this body asked the planner to lift: they need no row scope of their own.
+        self.lifted: list[WalkIn] = []
         self._outer = frozenset(outer) if outer is not None else frozenset({planner.target_alias()})
         self._present: set[tuple[str, int]] = set()
         self._aliases: set[str] = set()
@@ -107,13 +112,34 @@ class _GroupBuilder:
             rendered = self._planner.inferred_expr(expansion)
             if rendered is not None:
                 self._where.append(rendered)
+        # The anchor a hoisted walk reads: this body as it stands, uniqueness included, but
+        # without any walk (a walk asks the planner to lift it with this scope as its anchor).
+        anchor = Group(
+            self._table, self._alias, tuple(self._joins), (*self._where, *self._uniqueness)
+        )
+        lifted_here: list[WalkIn] = []
         for plan in self._recursive:
             self._check_visible(plan.walk.left, plan.walk.right)
+            lifted = self._planner.hoist(plan, anchor) if self._hoist else None
+            if lifted is not None:
+                lifted_here.append(lifted)
+                self._where.append(lifted)
+                continue
             rendered = self._planner.recursive_expr(plan)
             if rendered is not None:
                 self._where.append(rendered)
+        # A body whose every walk was lifted is only those walks' anchor: the membership tests go
+        # to the statement's `WHERE` and this body is dropped. A body that keeps another walk has
+        # its lifted walk already inside its own `WHERE`, so testing it outside too would repeat it.
+        if lifted_here and len(lifted_here) == len(self._recursive):
+            self.lifted.extend(lifted_here)
         self._where.extend(self._uniqueness)
         return Group(self._table, self._alias, tuple(self._joins), tuple(self._where))
+
+    @property
+    def fully_lifted(self) -> bool:
+        """Whether every walk this body owns was hoisted, so the body is only their anchor."""
+        return bool(self._recursive) and len(self.lifted) == len(self._recursive)
 
     def _check_visible(self, left: int, right: int) -> None:
         """Both endpoints of an expansion or walk this group renders must be readable here.

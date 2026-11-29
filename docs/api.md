@@ -405,6 +405,15 @@ declared-edge branch it unions is capped by `max_edge_branches`, and keys come b
 identity — both sides are the node itself and no edge row is read. An endpoint no walk of the bound reaches
 matches nothing.
 
+A walk whose right end is the returned node is computed once per statement when its start is read from the
+same matched row scope — the common `MATCH (x {..})-[*]->(target)` shape: the start row is one
+`anchor<i> AS NOT MATERIALIZED` entry, its state, step and endpoint are one `reach<i> AS MATERIALIZED`
+`WITH RECURSIVE` entry, and the target's `WHERE` matches its keys against that endpoint set. The number of
+candidate target rows then never multiplies the walk's work. A walk anchored *at* the returned node — the node
+it starts from is the one being selected — has no set to precompute and is evaluated per candidate row, and so
+is a walk whose start is bound outside that row scope (an earlier clause's variable): that start is not a row
+the statement-level walk can read once.
+
 Two occurrences in one path never bind the same relationship row: a join-tier expansion's hops are compared
 with the path's declared relationships inside its `EXISTS`, and a recursive walk starts its trail with the row
 each one actually binds (never both ends of an undirected edge) and never re-reads a row. A single declared

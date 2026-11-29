@@ -1,14 +1,20 @@
 """The relational plan's nodes: one dataclass per SQL construct the emitter renders.
 
-A `Select` is the target's table, its laterals, one `WHERE` and an `ORDER BY`; a `Group` is a
-subquery body, a `Lateral` a row scope joined into the same `FROM`. Nothing here decides what to
-select or where a predicate goes: the planner builds this tree, and `_emit` is its only reader.
-Aliases live on the nodes, so the emitter never computes one. `_and` is the one-place builder for
-a conjunction over an already-planned list of conjuncts."""
+A `Select` is the target's table, its laterals, its hoisted walks, one `WHERE` and an `ORDER BY`;
+a `Group` is a subquery body, a `Lateral` a row scope joined into the same `FROM`. Nothing here
+decides what to select or where a predicate goes: the planner builds this tree, and `_emit` is its
+only reader. Aliases live on the nodes, so the emitter never computes one. `_and` is the one-place
+builder for a conjunction over an already-planned list of conjuncts.
+
+A walk whose right end is the target is hoisted out of every row-scoped subquery: `WalkSource` is
+one `WITH RECURSIVE` entry evaluated once per query, and `WalkIn` is the target's membership in
+its endpoint set. `_referenced_aliases` and `_declared_aliases` let the planner prove a hoisted
+walk's anchor reads nothing from outside itself."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, fields, is_dataclass
 
 from cypher2sql._ir import (
     BStringOp,
@@ -248,14 +254,18 @@ class Recursive:
     """One correlated `WITH RECURSIVE` walk of a variable-length relationship.
 
     The state row is one edge row (`key` identifies it for the trail, `source_columns` and
-    `target_columns` carry its two ends), `at_target` says which end the walk arrived at (only an
-    undirected walk needs it), and `trail` is every row the path already read. `key_text`,
-    `source_text` and `target_text` say which of those columns compare as text — a declared edge
-    property, or an undeclared foreign key whose referenced node key is text — so the trail, the
-    hop joins and the endpoint identity all pin them to code points. `left` and `right` are the
-    pattern node keys already pinned where their declared type is text.
+    `target_columns` carry its two ends), `right_is_source`/`right_is_target` say which end of that
+    edge the right pattern node is (an undirected walk needs the state's `at_target` column to know
+    where it arrived), and `trail` is every row the path already read. `key_text`, `source_text` and
+    `target_text` say which of those columns compare as text — a declared edge property, or an
+    undeclared foreign key whose referenced node key is text — so the trail, the hop joins and the
+    endpoint identity all pin them to code points. `left` and `right` are the pattern node keys
+    already pinned where their declared type is text.
     Depth is the only stopping rule, so cyclic data terminates; the trail check is semantics, not
     cycle detection.
+
+    `include_zero` is only set for a walk hoisted into `WalkSource`: it adds the depth-0 state row
+    described there.
     """
 
     cte: str
@@ -276,6 +286,7 @@ class Recursive:
     seed: tuple[tuple[ColRef, ...], ...]
     depth_min: int
     depth_max: int
+    include_zero: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,6 +323,9 @@ class UntypedWalk:
     next; the depth counter is the stopping rule, so cyclic data terminates, and the trail is
     relationship uniqueness. `right_label` and `right` are the target endpoint's identity, `right`
     already pinned where its declared type is text.
+
+    `include_zero` is only set for a walk hoisted into `WalkSource`: it adds the depth-0 state row
+    described there.
     """
 
     cte: str
@@ -320,10 +334,47 @@ class UntypedWalk:
     steps: tuple[WalkHop, ...]
     left: tuple[SqlExpr, ...]
     right: tuple[SqlExpr, ...]
+    left_label: str
     right_label: str
     depth_min: int
     depth_max: int
     seed: tuple[tuple[int, tuple[ColRef, ...]], ...]
+    include_zero: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class WalkSource:
+    """One statement-level recursive walk, evaluated once per query.
+
+    The emitted statement opens with `WITH RECURSIVE`, so no row scope drives it: `anchor_cte` is
+    one non-recursive entry selecting the columns `columns` names — the walk's left end and the
+    edge rows the path already read — and `cte` is the recursive entry built over it. `alias` is
+    the name the walk's `left` and `seed` references give that anchor entry. The walk node is the
+    same one the correlated plan renders, so the CTE body is written exactly as it would be inline;
+    only its anchors moved. `WalkIn` is the target's membership in the endpoint set `cte` holds.
+
+    A walk whose bound allows zero hops (`include_zero`) also emits a depth-0 state row carrying
+    the left node's identity and an empty trail, so the zero-hop alternative is one more row of the
+    endpoint set instead of a key comparison outside the walk.
+    """
+
+    cte: str
+    anchor_cte: str
+    alias: str
+    anchor: Group
+    columns: tuple[Projection, ...]
+    walk: Walk
+
+
+@dataclass(frozen=True, slots=True)
+class WalkIn:
+    """The target's membership in one hoisted walk's endpoint set: one semi-join.
+
+    Rendered as `EXISTS (SELECT 1 FROM <cte> WHERE depth BETWEEN … AND <arrival>)`, so the target
+    is compared with the endpoint set the statement computed once and never re-runs the walk.
+    """
+
+    source: WalkSource
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,7 +396,9 @@ class Select:
 
     `columns` is the result's key projection in key order, `order` the same keys as operands
     (empty when the query orders nothing), and `offset`/`limit` are the bound `SKIP`/`LIMIT`
-    values emitted as `OFFSET`/`FETCH FIRST` placeholders.
+    values emitted as `OFFSET`/`FETCH FIRST` placeholders. `walks` are the query's hoisted
+    recursive walks, in walk order: the statement's `WITH RECURSIVE` entries, written before the
+    `SELECT` so each is evaluated once and not once per target row.
     """
 
     columns: tuple[Projection, ...]
@@ -353,6 +406,7 @@ class Select:
     alias: str
     where: tuple[Conjunct, ...]
     laterals: tuple[Lateral, ...] = ()
+    walks: tuple[WalkSource, ...] = ()
     distinct: bool = False
     order: tuple[OrderColumn, ...] = ()
     offset: Placeholder | None = None
@@ -383,7 +437,7 @@ type SqlExpr = (
 type Walk = Recursive | UntypedWalk
 
 
-type Conjunct = SqlExpr | Exists | AnyOf | Walk
+type Conjunct = SqlExpr | Exists | AnyOf | Walk | WalkIn
 
 
 #: Every plan node a value (as opposed to a correlated subquery) can be made of. This mirrors the
@@ -418,3 +472,25 @@ def _and(items: tuple[SqlExpr, ...]) -> SqlExpr:
 def _keyed(reference: SqlExpr, text: bool) -> SqlExpr:
     """A key column as a code-point comparison: collated when its declared type is text."""
     return Collate(reference) if text else reference
+
+
+def _plan_nodes(node: object) -> Iterator[object]:
+    """Every node of one planned tree, pre-order: tuples and dataclass fields, nothing else."""
+    yield node
+    if isinstance(node, (tuple, list)):
+        for item in node:
+            yield from _plan_nodes(item)
+    elif is_dataclass(node) and not isinstance(node, type):
+        for field in fields(node):
+            yield from _plan_nodes(getattr(node, field.name))
+
+
+def _referenced_aliases(node: object) -> set[str]:
+    """Every table alias a planned tree reads a column from."""
+    return {item.alias for item in _plan_nodes(node) if isinstance(item, ColRef)}
+
+
+def _declared_aliases(node: object) -> set[str]:
+    """Every table alias a planned tree's own `FROM`, joins and row scopes declare."""
+    declaring = (Group, Lateral, Join, CrossJoin)
+    return {item.alias for item in _plan_nodes(node) if isinstance(item, declaring)}

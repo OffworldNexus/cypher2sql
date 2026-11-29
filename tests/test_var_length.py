@@ -304,7 +304,9 @@ def test_a_declared_undirected_row_seeds_only_the_row_it_binds(
     assert "WITH RECURSIVE" in forced.sql
     assert "WITH RECURSIVE" in open_ended.sql
     # One row, named by the occurrence's detached alias; neither end's row is seeded blindly.
-    assert 'ARRAY[ROW(r1."next_id", r1."id")]' in forced.sql
+    # The anchor exposes exactly that row (its `next_id` and `id`), and the base term seeds it.
+    assert 'r1."next_id" AS "k2", r1."id" AS "k3"' in forced.sql
+    assert 'ROW(a1."k2", a1."k3")' in forced.sql
     assert 'ROW(n1."next_id", n1."id")' not in forced.sql
     assert 'ROW(n2."next_id", n2."id")' not in forced.sql
     assert keys(db, join) == keys(db, forced) == keys(db, open_ended) == []

@@ -4,9 +4,9 @@
 once as nodes and edges, write a Cypher pattern, and get back one plain SQL query that selects
 the primary keys of the nodes you asked for.
 
-**Benchmark, 2026-11-29:** on six shop query kinds over identical rows, with the same keys and filter properties indexed on both sides, the compiled SQL on PostgreSQL answered five of them in 0.4–37.7 ms (p50 per shape) where Neo4j 5 needed 3.1–63.0 ms with its HTTP round trip included (roughly 3 ms of every Neo4j figure).
-The sixth, a depth-3 walk with no target filter, did not finish inside a 15-second ceiling on PostgreSQL; its 664-row answer comes from Neo4j's run of the same statement, in 58.3 ms.
-Measured on an Intel Core i7-8700 with PostgreSQL 18.7 and `neo4j:5-community`; [method, table and indexes](https://github.com/OffworldNexus/cypher2sql/blob/develop/docs/performance.md#against-neo4j).
+**Benchmark, 2026-11-29 (0.1.0):** on six shop query kinds over identical rows, with the same keys and filter properties indexed on both sides, the compiled SQL on PostgreSQL answered five of them in 0.36–33.3 ms (p50 per shape) where Neo4j 5 needed 2.8–56.2 ms with its HTTP round trip included — 1.7–8.4× faster on each (a one-row Neo4j answer spends about 3 ms in the round trip alone).
+The sixth, a depth-3 untyped walk with no target filter, returned in 451.8 ms p50 / 465.0 ms p95, 0 of 25 runs cancelled against a 15-second ceiling every shape shares; Neo4j still wins that shape at 76.4 ms, about 6× faster, because its traversal is index-driven while the compiled walk's untyped step reads every row of every declared edge once.
+Measured on an Intel Core i7-8700 at 3.20 GHz with PostgreSQL 18.7 and `neo4j:5-community`; [method, table and indexes](https://github.com/OffworldNexus/cypher2sql/blob/develop/docs/performance.md#against-neo4j).
 
 > **Install:** `pip install cypher2sql` (or `uv add cypher2sql`); bring a driver to execute the
 > SQL — `pip install psycopg`. Python ≥ 3.12, PostgreSQL ≥ 15, no runtime dependencies. Every

@@ -309,7 +309,11 @@ def test_only_the_target_key_is_projected(chain: psycopg.Connection[tuple[object
     query = CHAIN.to_sql("MATCH (a:Node {id: 1})-[*1..2]-(b:Node) RETURN b")
 
     assert query.columns == ("id",)
-    assert query.sql.splitlines()[0] == 'SELECT n2."id"'
+    # The projection is the target's key and nothing else: at top level (the CTE bodies are
+    # indented) the statement has exactly one select list, and it is that one column.
+    assert [line for line in query.sql.splitlines() if line.startswith("SELECT ")] == [
+        'SELECT n2."id"'
+    ]
 
 
 def test_query_text_never_reaches_the_sql(chain: psycopg.Connection[tuple[object, ...]]) -> None:

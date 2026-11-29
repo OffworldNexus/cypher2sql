@@ -6,9 +6,16 @@ data, and the trail array keeps a walk from reading an edge row the path already
 whose second hop cannot leave the node it arrives at is planned as its one join, never recursed
 into a step that would compare the wrong key types. The graphs are real PostgreSQL tables, every
 test asserts the exact primary-key set, and one walk is pinned as an SQL snapshot.
+
+The randomized differential lives in `tests._walk_matrix`: 220 generated schemas, row sets and
+queries, compared against an independent enumeration of the same rows. `test_var_length_walk.py`
+owns the fixtures and assertions; that module only generates the cases.
 """
 
 from __future__ import annotations
+
+from collections.abc import Iterator, Mapping
+from typing import Any, cast
 
 import psycopg
 import pytest
@@ -20,6 +27,9 @@ from cypher2sql import (
     Schema,
     UnsupportedCypherError,
 )
+from tests import ddl
+from tests._shop import SHOP as SHOP_SCHEMA
+from tests._shop import shop as shop
 from tests._var_length import (
     CUSTOMER,
     NODE,
@@ -33,6 +43,18 @@ from tests._var_length import (
     load_composed,
 )
 from tests._var_length import chain as chain
+from tests._walk_matrix import (
+    CASES,
+    COLLATION,
+    HOISTED_ANCHOR,
+    HOISTED_CASES,
+    HOISTED_WALK,
+    PLAN_DDL,
+    PLAN_SCHEMA,
+    Case,
+    explain_nodes,
+)
+from tests.conftest import PostgresCluster, fresh_database
 from tests.helpers import snapshot
 
 # ---------------------------------------------------------------- the recursive tier
@@ -175,9 +197,59 @@ def test_zero_hops_composes_with_a_recursive_walk(
     )
     query = tight.to_sql("MATCH (a:Node {id: 1})-[:NEXT*0..2]->(b:Node) RETURN b")
 
+    # `*0..2` allows the zero-hop alternative, and the walk keeps it as a depth-0 state row, so
+    # one endpoint set holds both "the start itself" and its hops and the answer is the chain.
     assert "WITH RECURSIVE" in query.sql
-    assert 'n1."id" = n2."id"' in query.sql
+    assert "depth BETWEEN 0 AND 2" in query.sql
     assert keys(chain, query) == [(1,), (2,), (3,)]
+
+
+#: A text key the schema never declares as a property, reached through an edge column it does
+#: declare as text: only the edge side would pin, so the zero-hop row must take its pins from
+#: the same flags the base branch does.
+ZERO_HOP_DOC = Node("Doc", table="doc", key="slug", properties={"kind": str})
+ZERO_HOP_SCHEMA = Schema(
+    nodes=[ZERO_HOP_DOC],
+    edges=[
+        Edge(
+            "LINK",
+            ZERO_HOP_DOC,
+            ZERO_HOP_DOC,
+            source_columns="parent",
+            properties={"parent": str},
+        )
+    ],
+    limits=Limits(open_path_length=2),
+)
+
+
+def test_a_hoisted_zero_hop_row_pins_its_text_key(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """The depth-0 row pins the same end the base branch pins, not just declared text keys.
+
+    `slug` is a text key the schema never declares as a property, while the edge's `parent`
+    column is declared `str`: the base branch pins its source end. The depth-0 row must take that
+    flag from the base branch's own source, or it unions an unpinned anchor column against
+    `(e1."parent" COLLATE "C")` and only PostgreSQL's collation resolution keeps them comparable.
+    The rows have no keys that differ only by case, so the answer is the same either way.
+    """
+    ddl.create_case_insensitive_collation(db, "zero_ci")
+    db.execute(
+        """
+        CREATE TABLE doc (slug text COLLATE zero_ci, kind text, parent text);
+        INSERT INTO doc VALUES ('a', 'root', NULL), ('b', 'other', 'a'), ('c', 'other', 'b');
+        """
+    )
+    query = ZERO_HOP_SCHEMA.to_sql("MATCH (a:Doc {kind: 'root'})-[:LINK*0..]->(b:Doc) RETURN b")
+
+    assert HOISTED_ANCHOR in query.sql, "the zero-hop walk is hoisted"
+    zero = [line for line in query.sql.splitlines() if line.lstrip().startswith("SELECT 0,")]
+    assert len(zero) == 1, "one depth-0 state row"
+    assert zero[0].lstrip().startswith('SELECT 0, (a1."k1" COLLATE "C"),'), (
+        "the depth-0 source end is pinned exactly as the base branch's is"
+    )
+    assert keys(db, query) == [("a",), ("b",), ("c",)]
 
 
 def test_an_inferred_path_and_a_recursive_walk_compose(
@@ -435,3 +507,147 @@ def test_a_single_hop_walk_is_a_stable_snapshot(
     assert query.sql == snapshot("var_length_single_hop.sql")
     assert query.params == ()
     assert keys(lines, query) == [(1,), (2,), (3,)]
+
+
+# ---------------------------------------------------------------- one walk per query
+
+
+def test_a_depth_three_walk_is_one_materialized_cte_semi_joined_once(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """The statement computes the walk once and matches the target against that one set.
+
+    The hoisted shape is `WITH RECURSIVE`, one non-recursive `AS NOT MATERIALIZED` anchor entry,
+    one recursive `AS MATERIALIZED` walk, then the outer `SELECT` with a single `WHERE EXISTS`
+    over the walk's endpoint set. A per-candidate re-run — the defect this fixes — would have the
+    recursive CTE read the target's alias, so it could only be evaluated inside a subquery per
+    row; `Actual Loops` proves PostgreSQL runs it exactly once over 600 candidate rows.
+    """
+    db.execute(PLAN_DDL)
+    # `open_path_length` is 3 here, so `*` is a depth-1..3 walk rather than nine joins.
+    query = PLAN_SCHEMA.to_sql("MATCH (a:Node {id: 1})-[:NEXT*]->(b:Node) RETURN b")
+
+    assert query.sql.count("WITH RECURSIVE") == 1
+    assert query.sql.count(HOISTED_WALK) == 1, "one recursive CTE body, materialized"
+    assert query.sql.count(HOISTED_ANCHOR) == 1, "one anchor entry"
+    head, _, tail = query.sql.partition('SELECT n2."id"')
+    assert head
+    assert "n2." not in head, "the walk must not read the target it is matched against"
+    assert tail.count("n2.") == 1, "the target is compared with the endpoint set exactly once"
+
+    row = db.execute(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + query.sql, query.params
+    ).fetchone()
+    assert row is not None
+    document = cast(list[Mapping[str, Any]], row[0])[0]
+    unions = [
+        node for node in explain_nodes(document["Plan"]) if node["Node Type"] == "Recursive Union"
+    ]
+    assert len(unions) == 1, "one walk, one recursive union"
+    assert unions[0]["Actual Loops"] == 1, "the walk is evaluated once, not once per candidate"
+
+    assert keys(db, query) == [(2,), (3,), (4,)]
+
+
+def test_a_walk_whose_start_is_bound_by_another_path_is_not_hoisted(
+    shop: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """The DX counterexample: a separately bound start and the walk asked in a `WHERE`.
+
+    A pattern predicate's body is planned where the predicate is written, inside the `EXISTS`
+    that tests each candidate `Product`, so there is no statement-level row scope to hoist the
+    walk to and it stays correlated. The point is that the rows are right either way: only the
+    products a French customer reaches in one to three declared edges come back.
+    """
+    query = SHOP_SCHEMA.to_sql(
+        "MATCH (c:Customer {country: 'FR'}), (p:Product) WHERE (c)-[*1..3]->(p) RETURN p"
+    )
+
+    assert "WITH RECURSIVE" in query.sql
+    assert HOISTED_ANCHOR not in query.sql, "a predicate's walk has no anchor entry to read"
+    assert keys(shop, query) == [("LAMP",), ("MUG",)]
+
+
+# ---------------------------------------------------------------- randomized differential
+
+
+def test_the_differential_covers_every_documented_hazard() -> None:
+    """The matrix is only a proof if it actually contains each hazard #50 names."""
+    assert len(CASES) >= 200
+    traits = [trait for case in CASES for trait in case.traits]
+    for trait, least in (
+        ("typed", 40),
+        ("untyped", 90),
+        ("both", 40),
+        ("backward", 40),
+        ("zero", 15),
+        # Every case builds the cycle edge and its self-loop, so neither can be a sample.
+        ("cycle", len(CASES)),
+        ("self-loop", len(CASES)),
+        ("join", 60),
+        ("foreign-key", 60),
+        ("collation", 70),
+        ("text-key", 12),
+        ("target-first", 70),
+        ("answered", 60),
+        ("hoisted", HOISTED_CASES),
+    ):
+        assert traits.count(trait) >= least, f"too few {trait!r} cases"
+
+
+def test_every_hoisted_case_is_what_its_emitted_sql_says() -> None:
+    """The `hoisted` trait is read off the SQL, so a planner that stops hoisting fails here.
+
+    The shape is one `AS NOT MATERIALIZED` anchor entry and one `AS MATERIALIZED` walk. This test
+    compares the trait with the SQL of every case rather than trusting the generator: a change
+    that silently drops the hoist changes one and not the other, and the case is named.
+    """
+    hoisted = 0
+    for case in CASES:
+        sql = case.schema.to_sql(case.cypher, case.params).sql
+        emitted = HOISTED_ANCHOR in sql and HOISTED_WALK in sql
+        assert ("hoisted" in case.traits) == emitted, case.note
+        hoisted += emitted
+    assert hoisted >= HOISTED_CASES
+
+
+def test_the_matrix_reaches_a_typed_walk_in_both_tiers() -> None:
+    """A typed bound is a recursive CTE when it must be and a join chain when it need not be."""
+    typed = [case for case in CASES if "typed" in case.traits]
+    recursive = [case for case in typed if "recursive" in case.traits]
+    joins = [case for case in typed if "recursive" not in case.traits]
+
+    assert len(recursive) >= 25, "no randomized typed walk reaches the recursive CTE tier"
+    assert len(joins) >= 50, "no randomized typed walk is planned as joins"
+    # The same three-hop bound is compiled both ways: the tier follows the label walk, not the
+    # text of the bound.
+    three_hop = [case for case in typed if ":1..3:" in case.note]
+    assert any("recursive" in case.traits for case in three_hop)
+    assert any("recursive" not in case.traits for case in three_hop)
+    # Both caps are drawn, so a bound above 2 is only ever compiled where it is allowed.
+    assert {trait for case in CASES for trait in case.traits if trait.startswith("path-")} == {
+        "path-2",
+        "path-4",
+    }
+
+
+@pytest.fixture(scope="module")
+def differential(
+    pg_cluster: PostgresCluster,
+) -> Iterator[psycopg.Connection[tuple[object, ...]]]:
+    """One database for the whole matrix; every case drops and recreates its own tables."""
+    with fresh_database(pg_cluster, prefix="diff_") as conn:
+        ddl.create_case_insensitive_collation(conn, COLLATION)
+        yield conn
+
+
+@pytest.mark.parametrize("case", CASES, ids=[case.note for case in CASES])
+def test_a_randomized_walk_matches_its_trail_enumeration(
+    differential: psycopg.Connection[tuple[object, ...]], case: Case
+) -> None:
+    """The emitted query's exact key set equals the brute-force enumeration of the same rows."""
+    for statement, params in case.statements:
+        differential.execute(statement, params)
+    query = case.schema.to_sql(case.cypher, case.params)
+    rows = differential.execute(query.sql, query.params).fetchall()
+    assert sorted(rows) == list(case.expected), f"{case.note}: {case.cypher}"

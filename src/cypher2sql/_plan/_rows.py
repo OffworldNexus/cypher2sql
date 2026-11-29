@@ -48,6 +48,7 @@ from ._nodes import (
     SqlExpr,
     TupleNe,
     WalkHop,
+    WalkSource,
     _keyed,
 )
 from ._scopes import (
@@ -148,6 +149,9 @@ class _PlanRows:
         self._scope_alias: dict[int, str] = {}
         self._scope: int | None = None
         self._units: list[_Unit] = []
+        # The statement's hoisted walks: recursive CTEs outside every row scope, so each is
+        # evaluated once per query instead of once per candidate target row.
+        self.walk_sources: list[WalkSource] = []
         if self._scopes:
             self._units = self._unit_list()
             self._scope_alias = {

@@ -104,8 +104,8 @@ class Shape:
 
 
 #: The shapes `docs/performance.md` reports, in table order. The last two are the same walk:
-#: one with the target filtered by a parameter (the cost at fixture size) and one with the
-#: target pinned, which evaluates the walk once.
+#: one with the target open, matched against the endpoint set, and one with the target pinned by
+#: a parameter. Both evaluate the recursive CTE once; the pinned one matches one candidate row.
 SHAPES: Final[tuple[Shape, ...]] = (
     Shape(
         "simple match, selective filter",

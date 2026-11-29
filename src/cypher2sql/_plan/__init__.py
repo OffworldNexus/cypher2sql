@@ -39,6 +39,14 @@ A bounded variable-length relationship is a `BInferred` whose alternatives are i
 non-empty alternative is an `EXISTS` over that many joins, an empty one is the zero-hop equality
 of the two endpoints, and the alternatives are ORed.
 
+A walk whose right end is the target is hoisted out of every row scope: one materialized
+`WITH RECURSIVE` entry computes its endpoint set once for the statement, and the target's `WHERE`
+asks whether its key is in that set. The walk's own anchor — its left end and the edge rows its
+trail already read — becomes one non-recursive entry selecting just those columns, so the walk is
+evaluated once per query instead of once per candidate target. A walk anchored *at* the target, or
+inside a subquery that correlates with something the anchor cannot reproduce, keeps the inline
+correlated form, which is always correct.
+
 A query with an `OPTIONAL MATCH` cannot use that semi-join shape: a row the optional pattern
 matches nothing for has to survive, with its variables NULL. So every row scope becomes one
 `LEFT JOIN LATERAL` in the same `FROM` as the target: first the components of the pattern every
@@ -91,6 +99,8 @@ from ._nodes import (
     UntypedWalk,
     Walk,
     WalkHop,
+    WalkIn,
+    WalkSource,
 )
 from ._planner import plan
 
@@ -127,5 +137,7 @@ __all__ = [
     "UntypedWalk",
     "Walk",
     "WalkHop",
+    "WalkIn",
+    "WalkSource",
     "plan",
 ]

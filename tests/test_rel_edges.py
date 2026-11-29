@@ -590,9 +590,11 @@ def test_a_multi_hop_walk_pins_every_text_trail_key(
     assert unpinned != query.sql
     assert keys(db, SQLQuery(unpinned, query.params, query.columns)) == [("b",)]
 
-    # A declared occurrence the path already read seeds the same pinned identity.
+    # A declared occurrence the path already read seeds the same pinned identity: the anchor
+    # exposes that row's key and the base term pins it exactly like the walked row's own key.
     seeded = HOPS.to_sql(
         "MATCH (s:HopStop)-[r:HOP]->(m:HopStop)-[:HOP*]->(t:HopStop) WHERE s.code = 'a' RETURN t"
     )
-    assert 'ROW((e1."link" COLLATE "C")), ROW((r1."link" COLLATE "C"))' in seeded.sql
+    assert 'r1."link" AS "k2"' in seeded.sql
+    assert 'ROW((e1."link" COLLATE "C")), ROW((a1."k2" COLLATE "C"))' in seeded.sql
     assert keys(db, seeded) == [("c",)]

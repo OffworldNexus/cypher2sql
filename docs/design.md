@@ -130,9 +130,17 @@ many declared elements or inferred alternatives.
 The second tier is one `WITH RECURSIVE` walk per occurrence: an open-ended `*`/`*a..`, which
 `Limits.open_path_length` resolves first (`LimitExceededError` when it is unset), any bounded
 `[*a..b]` whose hops are above K, and **every untyped bound**, which has no single declared edge to
-join. A typed walk's CTE has one state row per edge row: its two end keys, which end the walk
-arrived at, and an array of the rows the path already read. Each step leaves the arrived node in an
-orientation its label allows; the trail comparison (a `ROW(key) = ANY (trail)` check) is
+join. The walk is evaluated once per query, never once per candidate row, when its start is read
+from the same row scope the statement can compute alone — the common `MATCH (x {..})-[*]->(target)`
+shape: the statement opens with `WITH RECURSIVE`, whose non-recursive `anchor1 AS NOT MATERIALIZED`
+entry selects the start row's key (and the trail rows the path already read) and whose `reach1 …
+AS MATERIALIZED` entry computes the reachable identities. When the walk's right end is the returned
+node, the outer `WHERE` asks whether that node's key is in the endpoint set, so the number of
+candidate targets cannot multiply the walk's cost; a walk anchored *at* the returned node, or one
+whose start is separately bound outside that row scope, has no set to precompute and stays inline,
+evaluated per candidate row. A typed walk's CTE has one state row per edge row: its two end keys,
+which end the walk arrived at, and an array of the rows the path already read. Each step leaves the arrived
+node in an orientation its label allows; the trail comparison (a `ROW(key) = ANY (trail)` check) is
 relationship uniqueness, not cycle detection — it compares row identities, so every key column
 whose declared type is text is pinned to code points (`(<col> COLLATE "C")`) in the base seed, in
 the step and in the `NOT (… = ANY (trail))` test, exactly as a string comparison is pinned. A
@@ -150,28 +158,34 @@ terminates and repeated nodes stay legal. Depth integers are validated, rejected
 bound, and INLINED, never strings from query text; values still travel only in `params`.
 Truncation at that depth is silent because a rewrite would change results; a *requested* bound
 above `max_path_length` raises. A `*0..b` bound ORs the zero-hop key equality with the walk when both
-ends are one node type, and `*0..0` never emits one (both sides are the node itself): two ends of
-different node types are never one row, so that alternative would compare unrelated keys. A walk with
+ends are one node type — a hoisted walk puts the depth-0 state row inside its CTE instead — and
+`*0..0` never emits one (both sides are the node itself): two ends of different node types are
+never one row, so that alternative would compare unrelated keys. A walk with
 no step to make — nothing leaves the end it arrives at, or the bound stops at the first hop — is that
-one base join as a plain `EXISTS`, so no recursive term is written for a step that cannot exist. The
-walk is correlated to both endpoint aliases, so it composes in one pattern with inferred
-OR-of-`EXISTS` alternatives and join-tier
-expansions. The number of `SELECT` branches an untyped walk unions (its base hops plus its step
-hops) is capped by `Limits.max_edge_branches`, raising `LimitExceededError` before any SQL is
-written. Output is the pks of exactly one target type; SQL stays byte-identical for identical
-input.
+one base join as a plain `EXISTS`, so no recursive term is written for a step that cannot exist.
+A walk whose right end is the returned node and whose start is read from the same row scope is
+hoisted out of every row scope and matched to the target once through its endpoint set; a walk
+between two other aliases, or one whose start is bound outside the anchor's scope, stays inline and
+correlated, so it still composes in one pattern with inferred OR-of-`EXISTS` alternatives and
+join-tier expansions. The number of `SELECT` branches an untyped walk unions (its base hops plus
+its step hops) is capped by `Limits.max_edge_branches`, raising `LimitExceededError` before any
+SQL is written. Output is the pks of exactly one target type; SQL stays byte-identical for
+identical input. Known readability gap (#45): a walk's state values and trail tags are opaque in
+the emitted SQL — an identity is `ARRAY[label, key…]::text` and a trail tag is a declaration
+position, so a DBA cannot map either back to the schema without counting `Schema.edges`;
+correctness is unaffected.
 
 Shape: the target's table is the only outer `FROM`, selecting its key columns; every other element is an
 `EXISTS` group (each key once, no `DISTINCT`, a semi-join). Elements linked other than through the target
 (relationship, `WHERE` conjunct, uniqueness check) share a group; groups are separate `EXISTS`; pieces linked
 only by predicates are `CROSS JOIN`ed. Relationship rows are compared once, where both aliases are visible:
 declared occurrences in their group, an expansion hop against the path's declared occurrences inside each
-alternative's `EXISTS`, and a recursive walk seeded with the row each declared occurrence actually
-binds — its own alias, or its single carrying end's row (an outer alias is visible in a correlated
-subquery). Two inferred occurrences of one edge type
-in one path would need one row stream over
-the whole path, which is not built, so the binder refuses them rather than emitting two walks that could both
-read the same row.
+alternative's `EXISTS`, and a recursive walk seeded with the row each declared occurrence
+actually binds — its own alias, or its single carrying end's row — which a hoisted walk reads
+through its anchor entry and an inline one through the enclosing subquery. Two inferred
+occurrences of one edge type in one path would need one row stream over the whole path, which is
+not built, so the binder refuses them rather than emitting two walks that could both read the
+same row.
 
 **Optional groups.** A query with an `OPTIONAL MATCH` has several row scopes. The mandatory clauses before the
 first `OPTIONAL MATCH` form the pattern every row has; from that clause on, every clause that declares a node,

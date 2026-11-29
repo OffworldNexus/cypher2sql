@@ -305,41 +305,49 @@ is at most `max_path_length`. The walk carries the rows it has read and stops at
 cycle, so it never reads a row twice; a chain longer than N is cut there silently — no error — and keys
 beyond N hops are not returned. Two expansions of the same relationship type in one path would need one walk over the
 whole path, which is not built, so they are refused rather than risking a repeated row. This block
-reaches both products without naming a hop count, and prints the walk it compiles:
+reaches both products without naming a hop count, and prints the walk it compiles; `anchor1` holds
+the start product's key as `k1`, and `reach1` is the set of products reachable from it:
 ```python
 reaches = shelf.to_sql("MATCH (p:Product {sku: 'MUG'})-[:SUBSTITUTE*]->(alt:Product) RETURN alt")
 print(reaches.sql)
 print(keys(reaches))
 ```
 ```text title="output"
+WITH RECURSIVE
+anchor1 AS NOT MATERIALIZED (
+  SELECT n1."sku" AS "k1"
+  FROM "product" AS n1
+  WHERE n1."sku" COLLATE "C" = %s::text
+),
+reach1 (depth, src1, dst1, trail) AS MATERIALIZED (
+  SELECT 1, (e1."product_sku" COLLATE "C"), (e1."alternative_sku" COLLATE "C"), ARRAY[ROW((e1."product_sku" COLLATE "C"), (e1."alternative_sku" COLLATE "C"))]
+  FROM "substitute" AS e1
+  CROSS JOIN anchor1 AS a1
+  WHERE (e1."product_sku" COLLATE "C") = a1."k1" COLLATE "C"
+  UNION ALL
+  SELECT reach1.depth + 1, (e1."product_sku" COLLATE "C"), (e1."alternative_sku" COLLATE "C"), reach1.trail || ROW((e1."product_sku" COLLATE "C"), (e1."alternative_sku" COLLATE "C"))
+  FROM reach1
+  JOIN "substitute" AS e1 ON (e1."product_sku" COLLATE "C") = (reach1.dst1 COLLATE "C")
+  WHERE reach1.depth < 8
+    AND NOT (ROW((e1."product_sku" COLLATE "C"), (e1."alternative_sku" COLLATE "C")) = ANY (reach1.trail))
+)
 SELECT n2."sku"
 FROM "product" AS n2
 WHERE EXISTS (
   SELECT 1
-  FROM "product" AS n1
-  WHERE n1."sku" COLLATE "C" = %s::text
-    AND EXISTS (
-      WITH RECURSIVE reach1 (depth, src1, dst1, trail) AS (
-        SELECT 1, e1."product_sku", e1."alternative_sku", ARRAY[ROW((e1."product_sku" COLLATE "C"), (e1."alternative_sku" COLLATE "C"))]
-        FROM "substitute" AS e1
-        WHERE (e1."product_sku" COLLATE "C") = n1."sku" COLLATE "C"
-        UNION ALL
-        SELECT reach1.depth + 1, e1."product_sku", e1."alternative_sku", reach1.trail || ROW((e1."product_sku" COLLATE "C"), (e1."alternative_sku" COLLATE "C"))
-        FROM reach1
-        JOIN "substitute" AS e1 ON (e1."product_sku" COLLATE "C") = (reach1.dst1 COLLATE "C")
-        WHERE reach1.depth < 8
-          AND NOT (ROW((e1."product_sku" COLLATE "C"), (e1."alternative_sku" COLLATE "C")) = ANY (reach1.trail))
-      )
-      SELECT 1
-      FROM reach1
-      WHERE reach1.depth BETWEEN 1 AND 8
-        AND (reach1.dst1 COLLATE "C") = n2."sku" COLLATE "C"
-    )
+  FROM reach1
+  WHERE reach1.depth BETWEEN 1 AND 8
+    AND (reach1.dst1 COLLATE "C") = n2."sku" COLLATE "C"
 )
 [('BOOK',), ('LAMP',)]
 ```
-`depth` is how many `substitute` rows the walk has read and `trail` is those rows, so the
-`NOT (... = ANY (trail))` line is the same one-path-never-reuses-a-row rule as the `<>` above.
+`src1` and `dst1` are the edge row's two ends: the product the walk left and the product it
+arrived at. `depth` is how many `substitute` rows the walk has read and `trail` is those rows, so
+the `NOT (... = ANY (trail))` line is the same one-path-never-reuses-a-row rule as the `<>` above.
+Because the start comes from the same matched row, the statement reads `anchor1` once, then computes
+every reachable product in `reach1` once; the outer query asks which candidate products that set
+holds, so the walk's cost depends on how much is reachable, not on how many products you might
+return.
 ## 11. Walk any declared edge
 A variable-length pattern with no type walks every declared edge the arrow allows. Here it finds the products a
 French customer can reach within two declared edges, without naming `PLACED` or `CONTAINS`:
@@ -349,33 +357,35 @@ print(any_path.sql)
 print(any_path.params, keys(any_path))
 ```
 ```text title="output"
+WITH RECURSIVE
+anchor1 AS NOT MATERIALIZED (
+  SELECT n1."id" AS "k1"
+  FROM "customer" AS n1
+  WHERE n1."country" COLLATE "C" = %s::text
+),
+reach1 (current, depth, trail) AS MATERIALIZED (
+  SELECT ARRAY['Order', e11."id"::text]::text COLLATE "C", 1, ARRAY['0:' || ARRAY[e11."customer_id"::text, e11."id"::text]::text COLLATE "C"]
+  FROM "order" AS e11
+  CROSS JOIN anchor1 AS a1
+  WHERE e11."customer_id" = a1."k1"
+  UNION ALL
+  SELECT step1.next_key, reach1.depth + 1, reach1.trail || step1.identity
+  FROM reach1
+  JOIN (
+    SELECT ARRAY['Order', e12."order_id"::text]::text COLLATE "C" AS cursor_key, ARRAY['Product', e12."product_sku"::text]::text COLLATE "C" AS next_key, '1:' || ARRAY[e12."order_id"::text, e12."product_sku"::text]::text COLLATE "C" AS identity
+    FROM "order_line" AS e12
+    WHERE e12."product_sku" IS NOT NULL
+  ) AS step1 ON step1.cursor_key = reach1.current
+  WHERE reach1.depth < 2
+    AND NOT (step1.identity = ANY (reach1.trail))
+)
 SELECT n2."sku"
 FROM "product" AS n2
 WHERE EXISTS (
   SELECT 1
-  FROM "customer" AS n1
-  WHERE n1."country" COLLATE "C" = %s::text
-    AND EXISTS (
-      WITH RECURSIVE reach1 (current, depth, trail) AS (
-        SELECT ARRAY['Order', e11."id"::text]::text COLLATE "C", 1, ARRAY['0:' || ARRAY[e11."customer_id"::text, e11."id"::text]::text COLLATE "C"]
-        FROM "order" AS e11
-        WHERE e11."customer_id" = n1."id"
-        UNION ALL
-        SELECT step1.next_key, reach1.depth + 1, reach1.trail || step1.identity
-        FROM reach1
-        JOIN (
-          SELECT ARRAY['Order', e12."order_id"::text]::text COLLATE "C" AS cursor_key, ARRAY['Product', e12."product_sku"::text]::text COLLATE "C" AS next_key, '1:' || ARRAY[e12."order_id"::text, e12."product_sku"::text]::text COLLATE "C" AS identity
-          FROM "order_line" AS e12
-          WHERE e12."product_sku" IS NOT NULL
-        ) AS step1 ON step1.cursor_key = reach1.current
-        WHERE reach1.depth < 2
-          AND NOT (step1.identity = ANY (reach1.trail))
-      )
-      SELECT 1
-      FROM reach1
-      WHERE reach1.depth BETWEEN 1 AND 2
-        AND reach1.current = ARRAY['Product', (n2."sku" COLLATE "C")::text]::text COLLATE "C"
-    )
+  FROM reach1
+  WHERE reach1.depth BETWEEN 1 AND 2
+    AND reach1.current = ARRAY['Product', (n2."sku" COLLATE "C")::text]::text COLLATE "C"
 )
 ('FR',) [('LAMP',), ('MUG',)]
 ```

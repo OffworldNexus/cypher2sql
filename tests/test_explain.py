@@ -297,18 +297,28 @@ def test_the_recursive_walk_is_one_cte(
     measurement = _by_name(measured, SHAPES[3].name)
     unions = _recursive_unions(measurement.plan)
     assert len(unions) == 1, "one walk, one recursive union — never one per hop"
-    # The walk is filtered by the target key, so it is re-evaluated for each candidate target —
-    # at most once per product row, never once per hop or per branch.
-    assert 1 <= unions[0]["Actual Loops"] <= SIZES["product"]
+    # The walk is hoisted out of every row scope and matched to the target once, so the number
+    # of candidate targets never multiplies its cost: it runs once, never once per product row.
+    assert unions[0]["Actual Loops"] == 1
 
 
-def test_pinning_the_recursive_target_evaluates_the_walk_once(
+def test_a_pinned_target_is_one_indexed_row_against_the_endpoint_set(
     measured: Sequence[Measurement],
 ) -> None:
+    """The pinned shape's own property: its target side is one key lookup, not a scan.
+
+    `test_the_recursive_walk_is_one_cte` proves the walk itself runs once for both shapes; this
+    one proves the pinned target is still read through its key, so the semi-join over the endpoint
+    set cannot quietly become a scan of every candidate product.
+    """
     measurement = _by_name(measured, SHAPES[4].name)
-    unions = _recursive_unions(measurement.plan)
-    assert len(unions) == 1
-    assert unions[0]["Actual Loops"] == 1, "one pinned target means one evaluation of the walk"
+    nodes = _relation_nodes(measurement.plan, "product")
+    assert nodes, "the pinned target must be read"
+    assert all(node["Node Type"] != "Seq Scan" for node in nodes)
+    assert _index_served(measurement.plan, "product")
+    assert all(int(node["Actual Rows"]) == 1 for node in nodes), (
+        "every product access is one key lookup: the pinned start and the pinned target"
+    )
 
 
 # ---------------------------------------------------------------- the collation trap
