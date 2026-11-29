@@ -8,11 +8,6 @@ data rather than patterns, and `=~` must match the whole string.
 
 The `IN $skus` and `CONTAINS` predicates are pinned as SQL snapshots, values are proven absent
 from the SQL text (they travel only in `params`), and a repeat compile is proven byte-identical.
-
-Known duplication, recorded rather than refactored here: the `snapshot` helper repeats the one
-in several other test modules (folding it into `conftest.py` is a separate change), and
-`test_in_a_list_parameter` and `test_compilation_is_deterministic` spell out the same `IN $skus`
-query.
 """
 
 from __future__ import annotations

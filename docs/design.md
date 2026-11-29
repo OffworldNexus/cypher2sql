@@ -567,16 +567,22 @@ can never be mistaken for the expected error and promoted early.
    makes OR-of-`EXISTS` safe; rejected: requiring every pattern to name an edge type.
 6. **Docs harness:** pending markers plus fence-level `requires:`, never a silent skip.
 7. **TCK:** per-scenario derived schema; rejected a generic `jsonb` schema (a path no user has).
-8. **Strings:** every string comparison and ordering is code-point order (`COLLATE "C"`), never the
+8. **Strings:** every comparison and ordering of a declared-text operand is code-point order (`COLLATE "C"`), never the
    column's or the database's default collation. Cypher defines string order over code points, and the
    emitted keys feed access control, so a case-insensitive or ICU-nondeterministic collation must not
    be able to add, drop or reorder a row; PostgreSQL's `=`, its substring search and its ordering
-   comparisons all follow the collation otherwise. Every text *column* operand of a comparison,
-   `IN`, `STARTS WITH`/`ENDS WITH`/`CONTAINS`/`=~`, and a text key's order operand is emitted as a
-   `Collate`, so the pin exists in one place; a bound value keeps its bare `%s::text` cast, because
-   the column's pin decides the comparison. No predicate is left comparing through the column's
-   collation, nondeterministic or not. Rejected: trusting the default collation and
-   documenting the caveat (results would then depend on a database setting the query never names);
+   comparisons all follow the collation otherwise. Every text operand whose side the declaration
+   types — a comparison column, an `IN`, `STARTS WITH`/`ENDS WITH`/`CONTAINS`/`=~` operand, and a
+   text key's order operand — is emitted as a `Collate`, so the pin exists in one place; a link
+   whose edge column is declared but whose node key is not gets the `Collate` on the edge side
+   only. One explicit `Collate` decides the collation of the whole comparison, so the bare
+   operand is still compared by code point (the index consequence lives in api.md). A bound value
+   keeps its bare `%s::text` cast, because the column's pin decides the comparison. No pinned predicate
+   is left comparing through the column's collation; a link whose two key columns are both
+   undeclared compares under their own collation, which is why declaring both keys is the safe
+   choice. Rejected: trusting
+   the default collation and documenting the caveat (results would then depend on a database
+   setting the query never names);
    rejected: refusing non-`C` columns (ordinary `en_US`/ICU text columns are the common case). Cost: a
    pinned comparison of a column with another collation needs an expression index or a `COLLATE "C"`
    declaration (api.md).

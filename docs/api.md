@@ -111,11 +111,17 @@ on a declared `str` key uses the same code-point order, so one query never mixes
 which PostgreSQL does not match against a plain btree index on the column. Keep those index-served
 with a matching expression index — `CREATE INDEX customer_country_code_point ON customer (country
 COLLATE "C")` — or declare the column `COLLATE "C"` in the first place (`country text COLLATE
-"C"`). A pattern link needs an expression index only for a side that is pinned. When the node key
-is declared `str`, both sides are: the edge's foreign-key or join-table column is compared through
-`COLLATE "C"` even when the edge does not declare it — the declared side decides — so give it
-`CREATE INDEX order_line_product_sku_c ON order_line (product_sku COLLATE "C")` or declare it
-`COLLATE "C"`. When the edge column alone is declared `str`, only that side needs the index. When
+"C"`). A pattern link is pinned when either of its key columns is declared `str`, and the pin may be
+written on one operand or on both — but an explicit `COLLATE "C"` on either one decides the
+collation of the whole comparison, so **both** sides compare by code point, including a column
+the declaration leaves untyped. The index consequence is therefore two-sided: give every text
+column of a pinned link either a matching expression index or a `COLLATE "C"` declaration. When
+the node key is declared `str`, the edge's foreign-key or join-table column is compared through
+`COLLATE "C"` even when the edge does not declare it, so index both —
+`CREATE INDEX order_line_product_sku_c ON order_line (product_sku COLLATE "C")` and
+`CREATE INDEX product_sku_c ON product (sku COLLATE "C")`. When the edge column alone
+is declared `str` it is the same: the node key is still compared under `COLLATE "C"`, so an
+index on the pinned side alone leaves the other side on a sequential scan. When
 neither side is declared, the link compares with no pin and the plain foreign-key index still
 serves it.
 
