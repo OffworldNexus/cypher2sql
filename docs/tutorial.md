@@ -25,7 +25,7 @@ conn = psycopg.connect(autocommit=True)
 def keys(q): return sorted(conn.execute(q.sql, q.params).fetchall())
 ```
 ## 2. Describe your schema once
-A `Node` maps a table to a label and names its primary key (a tuple when composite); `properties` maps property names to column types (`Column` renames). A key column is a property only if listed, like `sku` below.
+A `Node` maps a table to a label and names its primary key (a tuple when composite); `properties` maps property names to column types (`Column` renames). A key column is a property only if listed, like `sku` below. Declare each key column in `properties` with its type too, like `id` below, because a variable-length walk then knows the key's type and can use the key column's index for each hop instead of comparing rendered text.
 An `Edge` names the columns pointing at each end's key: a foreign key names one side (`source_columns="customer_id"` lives in the target's table, whose own side is its key); a join table names both sides and its `table`.
 ```python
 from cypher2sql import Column, Edge, Limits, Node, Schema
@@ -371,11 +371,13 @@ reach1 (current, depth, trail) AS MATERIALIZED (
   UNION ALL
   SELECT step1.next_key, reach1.depth + 1, reach1.trail || step1.identity
   FROM reach1
-  JOIN (
-    SELECT ARRAY['Order', e12."order_id"::text]::text COLLATE "C" AS cursor_key, ARRAY['Product', e12."product_sku"::text]::text COLLATE "C" AS next_key, '1:' || ARRAY[e12."order_id"::text, e12."product_sku"::text]::text COLLATE "C" AS identity
+  CROSS JOIN LATERAL (
+    SELECT ARRAY['Product', e12."product_sku"::text]::text COLLATE "C" AS next_key, '1:' || ARRAY[e12."order_id"::text, e12."product_sku"::text]::text COLLATE "C" AS identity
     FROM "order_line" AS e12
-    WHERE e12."product_sku" IS NOT NULL
-  ) AS step1 ON step1.cursor_key = reach1.current
+    WHERE (reach1.current::text[])[1] = 'Order'
+      AND e12."order_id" = (reach1.current::text[])[2]::bigint
+      AND e12."product_sku" IS NOT NULL
+  ) AS step1
   WHERE reach1.depth < 2
     AND NOT (step1.identity = ANY (reach1.trail))
 )
@@ -390,7 +392,10 @@ WHERE EXISTS (
 ('FR',) [('LAMP',), ('MUG',)]
 ```
 `current` is one node's identity as text: its label followed by its key columns, so a `Customer` key can never
-match an `Order` key with the same value. Each branch leaves the current node, and `trail` collects the
+match an `Order` key with the same value. Each hop branch reads only the one current row: the label test
+`(reach1.current::text[])[1] = 'Order'` skips branches that cannot leave that node type, and the key test
+`e12."order_id" = (reach1.current::text[])[2]::bigint` compares the frontier key with the edge table's own key
+column, so the edge table's index serves the lookup. Each branch leaves the current node, and `trail` collects the
 `tag:key` identity of every edge row walked; `NOT (step1.identity = ANY (reach1.trail))` is the same
 one-path-never-reuses-a-row rule as step 10. `->` follows every declared edge forward, `<-` every declared edge
 backward, and `-` both ways. The walk counts hops and stops at the last hop that can land on `p`, never past the

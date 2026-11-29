@@ -76,12 +76,27 @@ def property_type(pg: PgType) -> PropertyType:
     return _PROPERTY_TYPES[pg]
 
 
+def declared_pg_type(owner: NodeType | EdgeType, column: str) -> PgType | None:
+    """The PostgreSQL type a declared column travels as, or `None` when it is not declared.
+
+    A column the declaration does not list as a property has no declared type; only `Column`
+    entries carry one, and their Python type is the whole declaration. `Column` aliases let two
+    property names name one column: when those entries disagree the column has no single declared
+    type, so this returns `None` rather than whichever entry came first. Only a type that can be
+    trusted to describe the column may drive a cast; `text_key` keeps the pin regardless.
+    """
+    declared = {pg_type(entry.type) for entry in owner.properties.values() if entry.name == column}
+    return declared.pop() if len(declared) == 1 else None
+
+
 def text_key(owner: NodeType | EdgeType, column: str) -> bool:
     """Whether a key column is declared as a text property, so it compares by code point.
 
     A key column the declaration does not list as a property has no declared type; its own
     column collation then decides, so no `COLLATE "C"` is pinned for it. `edge_side_text` adds
     the one thing a declaration does say about undeclared foreign keys: the key they point at.
+    Every entry naming the column is consulted: two property names may alias one column, and a
+    single non-text entry must not drop the pin the text entry asks for.
     """
     return any(
         entry.name == column and pg_type(entry.type) is PgType.TEXT

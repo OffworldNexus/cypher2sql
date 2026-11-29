@@ -12,10 +12,12 @@ reach1 (current, depth, trail) AS MATERIALIZED (
   UNION ALL
   SELECT step1.next_key, reach1.depth + 1, reach1.trail || step1.identity
   FROM reach1
-  JOIN (
-    SELECT ARRAY['Node', e12."next_id"::text]::text COLLATE "C" AS cursor_key, ARRAY['Node', e12."id"::text]::text COLLATE "C" AS next_key, '0:' || ARRAY[e12."next_id"::text, e12."id"::text]::text COLLATE "C" AS identity
+  CROSS JOIN LATERAL (
+    SELECT ARRAY['Node', e12."id"::text]::text COLLATE "C" AS next_key, '0:' || ARRAY[e12."next_id"::text, e12."id"::text]::text COLLATE "C" AS identity
     FROM "node" AS e12
-  ) AS step1 ON step1.cursor_key = reach1.current
+    WHERE (reach1.current::text[])[1] = 'Node'
+      AND e12."next_id" = (reach1.current::text[])[2]::bigint
+  ) AS step1
   WHERE reach1.depth < 2
     AND NOT (step1.identity = ANY (reach1.trail))
 )

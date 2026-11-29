@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from ._ir import BStringOp, ConstValue, Orientation
+from ._ir import BStringOp, ConstValue, Orientation, PgType
 from ._plan import (
     And,
     AnyEq,
@@ -591,12 +591,12 @@ class _Emitter:
     ) -> str:
         """The CTE of one untyped walk: every first hop, one branch per later hop.
 
-        Every key is compared as `ARRAY[label, key columns...]::text`, so a key of one node type
-        can never be mistaken for another's, and each identity value is pinned to code points: a
-        state, a cursor and a trail entry all carry `COLLATE "C"`, so both sides of every identity
-        comparison run by code point whatever the columns' collations. PostgreSQL allows the
-        recursive term to reference the CTE exactly once, so the step branches union in one derived
-        table instead of at the top level.
+        The walk's state, its endpoint keys and a trail entry are all text values pinned to code
+        points — a state and an endpoint carry `ARRAY[label, key columns...]`, a trail entry its
+        `tag:key` identity, and each is `COLLATE "C"` — so every identity comparison runs by code
+        point whatever the columns' collations. PostgreSQL allows the recursive term to reference
+        the CTE from a lateral subquery in its `FROM`, so the step branches union inside one
+        lateral entry (see `_walk_step`) instead of at the top level of the recursive term.
         """
         pad = " " * indent
         inner = " " * (indent + 2)
@@ -666,31 +666,89 @@ class _Emitter:
         return _all(conditions) if conditions else ""
 
     def _walk_step(self, walk: UntypedWalk) -> list[str]:
-        """The recursive term: leave the current node, never reading a row the trail holds."""
+        """The recursive term: leave the current node, never reading a row the trail holds.
+
+        One lateral entry holds a branch per hop, and the frontier row drives each branch: the
+        branch compares its edge table's own key columns with the frontier's key components (see
+        `_frontier_join`) instead of matching a rendered cursor, so the recursion reads an index
+        from the small frontier rather than scanning and sorting every edge row. The label guard
+        comes first in each branch, so a branch whose leaving label is not the current node's is
+        skipped before its table is touched. Every branch reads the one frontier row the lateral
+        is correlated with, so the recursive term still holds a single reference to the walk's
+        own states and stays one `WITH RECURSIVE` entry.
+        """
         cte = walk.cte
         step = walk.step
+        frontier = f"{cte}.current"
         branches: list[str] = []
         for hop in walk.steps:
             if branches:
                 branches.append("  UNION ALL")
             branches.append(
-                f"  SELECT {self._hop_key(hop, hop.from_label, hop.from_columns)} AS cursor_key, "
-                f"{self._hop_key(hop, hop.to_label, hop.to_columns)} AS next_key, "
+                f"  SELECT {self._hop_key(hop, hop.to_label, hop.to_columns)} AS next_key, "
                 f"{self._trail(hop)} AS identity"
             )
             branches.append(f"  FROM {quote_ident(hop.table)} AS {hop.alias}")
+            conditions = [
+                f"({frontier}::text[])[1] = {_text_literal(hop.from_label)}",
+                *self._frontier_join(hop, frontier),
+            ]
             arrived = self._arrived(hop)
             if arrived:
-                branches.append(f"  WHERE {arrived}")
+                conditions.append(arrived)
+            branches.append(f"  WHERE {conditions[0]}")
+            branches.extend(f"    AND {condition}" for condition in conditions[1:])
         return [
             f"SELECT {step}.next_key, {cte}.depth + 1, {cte}.trail || {step}.identity",
             f"FROM {cte}",
-            "JOIN (",
+            "CROSS JOIN LATERAL (",
             *branches,
-            f") AS {step} ON {step}.cursor_key = {cte}.current",
+            f") AS {step}",
             f"WHERE {cte}.depth < {walk.depth_max}",
             f"  AND NOT ({step}.identity = ANY ({cte}.trail))",
         ]
+
+    def _frontier_join(self, hop: WalkHop, frontier: str) -> list[str]:
+        """One hop's key join: the edge row's leaving end is the frontier node's key.
+
+        The frontier carries one text component per key column, after its label: `[label, k1, …]`.
+        A typed branch compares the edge column with the frontier component cast to the column's
+        declared type — the cast is on the frontier value, so an index on the edge table's own key
+        columns can serve the recursive term. A branch that cannot prove such a type compares as
+        pinned text instead, which must cast the edge column to text and knowingly gives that index
+        up (see `_frontier_key`): correctness before speed.
+        """
+        return [
+            self._frontier_key(hop, column, text, kind, index + 2, frontier)
+            for index, (column, text, kind) in enumerate(
+                zip(hop.from_columns, hop.from_text, hop.from_types, strict=True)
+            )
+        ]
+
+    def _frontier_key(
+        self,
+        hop: WalkHop,
+        column: str,
+        text: bool,
+        kind: PgType | None,
+        position: int,
+        frontier: str,
+    ) -> str:
+        """One frontier component against one edge column: typed when the cast is exact.
+
+        The component is the frontier's text rendering of a node key. A typed branch casts the
+        *frontier* value and leaves the edge column bare. Otherwise the comparison is pinned code
+        points: a text column keeps its own type, and a column whose declared type cannot prove a
+        cast exact (`kind` is `None`, see `_frontier_type`) must be cast to text instead, which
+        matches what the rendered cursor compared before.
+        """
+        edge = self._edge_column(hop.alias, column)
+        if kind is not None and not text:
+            return f"{edge} = ({frontier}::text[])[{position}]::{kind.value}"
+        component = _pinned(f"({frontier}::text[])[{position}]", True)
+        if text:
+            return f"{_pinned(edge, True)} = {component}"
+        return f"(({edge})::text{_PIN}) = {component}"
 
     def _hop_key(self, hop: WalkHop, label: str, columns: tuple[str, ...]) -> str:
         """One end of a hop as a comparable code-point text value: its label and key columns."""

@@ -18,7 +18,7 @@ The examples below share this schema:
 from cypher2sql import Edge, Node, Schema
 
 customer = Node("Customer", table="customer", key="id", properties={"country": str})
-order = Node("Order", table="order", key="id")
+order = Node("Order", table="order", key="id", properties={"id": int})
 shop = Schema(
     nodes=[customer, order], edges=[Edge("PLACED", customer, order, source_columns="customer_id")]
 )
@@ -399,7 +399,8 @@ there, so keys beyond it are not returned.
 A non-zero untyped bound is one `WITH RECURSIVE` walk over the declared edge set: `->` reads every declared
 edge forward, `<-` every declared edge backward, and an undirected `-` both ways. Only the hops that can still
 reach the target within the remaining depth are emitted; each reads any row of its declared edge whose leaving
-key equals the current node's key, and one path never reads the same edge row twice. The walk stops at the
+key equals the current node's key — declaring that key in `properties` with its type is what lets the hop cast
+the frontier key back and use the edge column's index — and one path never reads the same edge row twice. The walk stops at the
 last hop that can land on the target, never past `b` (or `open_path_length` for `*`/`*a..`), each
 declared-edge branch it unions is capped by `max_edge_branches`, and keys come back once each; `*0..0` is the
 identity — both sides are the node itself and no edge row is read. An endpoint no walk of the bound reaches

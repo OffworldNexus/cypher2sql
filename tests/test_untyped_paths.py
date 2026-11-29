@@ -11,10 +11,13 @@ an untyped bound never charges `max_pattern_size`, and the walk's `SELECT` branc
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 import psycopg
 import pytest
 
 from cypher2sql import (
+    Column,
     CypherSemanticError,
     Edge,
     LimitExceededError,
@@ -24,6 +27,7 @@ from cypher2sql import (
     SQLQuery,
     UnsupportedCypherError,
 )
+from cypher2sql._ir import declared_pg_type, text_key
 from tests import ddl
 from tests.helpers import snapshot
 
@@ -334,6 +338,121 @@ def test_a_representative_untyped_walk_matches_its_snapshot(
 
     assert query.sql == snapshot("untyped_walk_chain.sql")
     assert keys(chain, query) == [(2,), (3,)]
+
+
+# ---------------------------------------------------------------- the step's key join
+
+
+#: The edge declares its own type for the foreign-key column, and it is not its node key's type, so
+#: no cast of the frontier's text key back to `double precision` can be proven exact.
+MIXED = Node("Mixed", table="mixed", key="id", properties={"id": int})
+MIXED_SCHEMA = Schema(
+    nodes=[MIXED],
+    edges=[
+        Edge("NEXT", MIXED, MIXED, source_columns="next_id", properties={"next_id": float}),
+    ],
+)
+
+MIXED_DDL = """
+CREATE TABLE mixed (id bigint PRIMARY KEY, next_id double precision);
+INSERT INTO mixed VALUES (1, NULL), (9007199254740993, 1), (2, 9007199254740992.0);
+"""
+
+
+def test_a_frontier_key_without_a_provable_cast_compares_as_text(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """The step casts the frontier's text key only when the declaration proves the cast exact.
+
+    Here the edge column is declared `float` while the node key it carries is declared `int`, so
+    the emitter keeps the text comparison. The rows prove the difference: `9007199254740993` is
+    not `9007199254740992.0` as text, while casting it to a double rounds onto the neighbouring
+    key and would return a node the walk never reached. Correctness first: a declaration
+    PostgreSQL cannot reconcile costs an index, never a wrong key.
+    """
+    db.execute(MIXED_DDL)
+    query = MIXED_SCHEMA.to_sql("MATCH (a:Mixed {id: 1})-[*1..2]->(b:Mixed) RETURN b")
+
+    assert keys(db, query) == [(9007199254740993,)]
+
+
+FLOAT_KEY = Node("FloatKey", table="float_node", key="id", properties={"id": float})
+FLOAT_WALK = Schema(
+    nodes=[FLOAT_KEY],
+    edges=[Edge("NEXT", FLOAT_KEY, FLOAT_KEY, source_columns="next_id")],
+)
+
+NUMERIC_KEY = Node("NumericKey", table="numeric_node", key="id", properties={"id": Decimal})
+NUMERIC_WALK = Schema(
+    nodes=[NUMERIC_KEY],
+    edges=[Edge("NEXT", NUMERIC_KEY, NUMERIC_KEY, source_columns="next_id")],
+)
+
+
+def test_a_float_walk_key_keeps_the_text_comparison(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """A `float` key is never cast back: its text rendering need not round-trip.
+
+    Under `extra_float_digits = 0` a double renders at fifteen significant digits, so casting the
+    frontier's text key back compares a *different* value and the walk loses the row it should
+    reach; the largest double's rendering even rounds past the maximum and raises
+    `NumericValueOutOfRange`. Both sides of the pinned text comparison render the same way, so the
+    two-hop walk still arrives: the target is pinned to the far end, whose key the server renders
+    exactly, so the assertion does not depend on how the intermediate key is displayed.
+    """
+    db.execute("SET extra_float_digits = 0")
+    db.execute(
+        """
+        CREATE TABLE float_node (id double precision PRIMARY KEY, next_id double precision);
+        INSERT INTO float_node VALUES (1, NULL), (1.2345678901234567, 1), (2, 1.2345678901234567);
+        """
+    )
+    query = FLOAT_WALK.to_sql("MATCH (a:FloatKey {id: 1})-[*1..2]->(b:FloatKey {id: 2}) RETURN b")
+
+    assert keys(db, query) == [(2.0,)]
+
+
+def test_a_numeric_walk_key_keeps_the_text_comparison(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """A `numeric` key is never cast back: scale is part of the text key, not of the value.
+
+    `1.2300` and `1.23` are one `numeric` value but two different text keys, so a cast would let
+    the walk reach a node the text comparison never matched. The key set is the one it had
+    before: the edge row carrying `1.23` is not reached from a node keyed `1.2300`.
+    """
+    db.execute(
+        """
+        CREATE TABLE numeric_node (id numeric PRIMARY KEY, next_id numeric);
+        INSERT INTO numeric_node VALUES (1, NULL), (1.2300, 1), (2, 1.23);
+        """
+    )
+    query = NUMERIC_WALK.to_sql("MATCH (a:NumericKey {id: 1})-[*1..2]->(b:NumericKey) RETURN b")
+
+    assert keys(db, query) == [(Decimal("1.2300"),)]
+
+
+#: Two property names aliasing one column, the non-text entry first: the text entry must still
+#: pin the column, and the disagreement leaves it with no single type to cast to.
+ALIASED = Node(
+    "Aliased",
+    table="aliased",
+    key="code",
+    properties={"size": Column("code", int), "name": Column("code", str)},
+)
+
+
+def test_a_column_declared_twice_keeps_its_code_point_pin() -> None:
+    """`Column` aliases may name one column twice; one text entry pins it, whatever comes first.
+
+    The first entry must not decide: a declaration that names the column as text and as an
+    integer keeps `COLLATE "C"` (a case-insensitive column collation may not hide or merge keys),
+    and a column two entries disagree about has no single declared type, so no frontier key is
+    ever cast to whichever type came first.
+    """
+    assert text_key(ALIASED, "code")
+    assert declared_pg_type(ALIASED, "code") is None
 
 
 # ---------------------------------------------------------------- composition

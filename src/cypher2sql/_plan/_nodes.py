@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, fields, is_dataclass
+from typing import Final
 
 from cypher2sql._ir import (
     BStringOp,
@@ -22,7 +23,9 @@ from cypher2sql._ir import (
     Op,
     Orientation,
     PgType,
+    declared_pg_type,
 )
+from cypher2sql._schema import EdgeType, NodeType
 
 #: PostgreSQL's identifier limit: a projected column name longer than this is shortened.
 _MAX_IDENT = 63
@@ -294,9 +297,11 @@ class WalkHop:
     """One declared edge row read in one direction inside an untyped walk.
 
     `from_columns`/`to_columns` are the edge's two ends, `key` identifies its row for the trail,
-    and `tag` names the declared edge: both orientations of one edge share it. `landing_table` and
-    `landing_key` let the emitter drop a non-null check that is provably true: the landing columns
-    are that table's own key columns.
+    and `tag` names the declared edge: both orientations of one edge share it. `from_types` is the
+    type each leaving-end column is compared as against the walk's text frontier, or `None` where
+    the declaration cannot prove a cast exact and the text comparison stands (see
+    `_frontier_type`). `landing_table` and `landing_key` let the emitter drop a non-null check that
+    is provably true: the landing columns are that table's own key columns.
     """
 
     alias: str
@@ -304,6 +309,7 @@ class WalkHop:
     from_label: str
     from_columns: tuple[str, ...]
     from_text: tuple[bool, ...]
+    from_types: tuple[PgType | None, ...]
     to_label: str
     to_columns: tuple[str, ...]
     to_text: tuple[bool, ...]
@@ -472,6 +478,39 @@ def _and(items: tuple[SqlExpr, ...]) -> SqlExpr:
 def _keyed(reference: SqlExpr, text: bool) -> SqlExpr:
     """A key column as a code-point comparison: collated when its declared type is text."""
     return Collate(reference) if text else reference
+
+
+#: The declared types an untyped walk may cast a text frontier component back to: the ones whose
+#: text rendering is a faithful key. For each, `x::text::t` is `x` in the same session and two
+#: values render alike exactly when they are equal, so the typed equality is the text comparison's.
+#: `NUMERIC` is absent because it keeps scale (`'1.2300'::numeric = '1.23'::numeric` is true while
+#: their text keys differ) and `DOUBLE_PRECISION` because its text round trip is not exact: under
+#: `extra_float_digits = 0` most values come back changed and near-maximum ones raise
+#: `NumericValueOutOfRange`. Anything not listed keeps the pinned text comparison.
+_EXACT_CASTS: Final[frozenset[PgType]] = frozenset(
+    {PgType.BIGINT, PgType.BOOLEAN, PgType.UUID, PgType.DATE, PgType.TIMESTAMPTZ}
+)
+
+
+def _frontier_type(edge: EdgeType, column: str, node: NodeType, key: str) -> PgType | None:
+    """The type an untyped walk's text frontier component is cast to, or `None` for text.
+
+    The frontier renders each node key as text, so a cast back is only taken when the declaration
+    proves it exact: the edge column and the node key column it carries must declare the same
+    type, and that type must be one of `_EXACT_CASTS`. A column the edge declares itself decides
+    its own type, an undeclared foreign key takes the type of the key it points at.
+
+    Everything else returns `None`, the pinned text comparison: a differing or undeclared type,
+    `numeric`, `double precision`, and a text column (`TEXT` is not in `_EXACT_CASTS` because the
+    pinned comparison is already the right one for it — `_frontier_key` checks `text` first).
+    Correctness before an index.
+    """
+    own = declared_pg_type(edge, column)
+    pointed = declared_pg_type(node, key)
+    carried = pointed if own is None else own
+    if carried is None or carried is not pointed or carried not in _EXACT_CASTS:
+        return None
+    return carried
 
 
 def _plan_nodes(node: object) -> Iterator[object]:

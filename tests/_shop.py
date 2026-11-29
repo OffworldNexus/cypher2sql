@@ -28,7 +28,9 @@ PRODUCT = Node(
     key="sku",
     properties={"sku": str, "price": Column("price_cents", int)},
 )
-ORDER = Node("Order", table="order", key="id", properties={"customer_id": int})
+# The key is declared as a property, as the tutorial declares it, so an untyped walk can compare
+# the frontier's text key with `order.id`'s own type instead of falling back to a text comparison.
+ORDER = Node("Order", table="order", key="id", properties={"id": int, "customer_id": int})
 REVIEW = Node(
     "Review",
     table="review",

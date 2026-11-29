@@ -49,6 +49,7 @@ from ._nodes import (
     TupleNe,
     WalkHop,
     WalkSource,
+    _frontier_type,
     _keyed,
 )
 from ._scopes import (
@@ -706,7 +707,8 @@ class _PlanRows:
 
         Each end's columns say whether they compare as text, from the edge's own property
         declarations or from the node key an undeclared foreign key points at, so the emitter
-        pins exactly the hop joins that need it.
+        pins exactly the hop joins that need it. `from_types` says which type the recursive step
+        casts the walk's text frontier component to (see `_frontier_type`).
         """
         edge = hop.edge_type
         forward = hop.orientation is Orientation.FORWARD
@@ -721,6 +723,10 @@ class _PlanRows:
             from_columns=from_columns,
             from_text=tuple(
                 edge_side_text(edge, column, leaving, key)
+                for column, key in zip(from_columns, leaving.key, strict=True)
+            ),
+            from_types=tuple(
+                _frontier_type(edge, column, leaving, key)
                 for column, key in zip(from_columns, leaving.key, strict=True)
             ),
             to_label=landing.label,

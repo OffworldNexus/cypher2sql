@@ -12,14 +12,16 @@ fixture and `tests/perf_report.py` reproduce the table from a scratch database.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Any
+from typing import Any, Final
 
 import psycopg
 import pytest
 from psycopg import sql
 
 from cypher2sql import LimitExceededError, Limits, SQLQuery
+from tests._shop import SHOP
 from tests.conftest import PostgresCluster, fresh_database
 from tests.perf_fixture import (
     ALTERNATIVES,
@@ -318,6 +320,46 @@ def test_a_pinned_target_is_one_indexed_row_against_the_endpoint_set(
     assert _index_served(measurement.plan, "product")
     assert all(int(node["Actual Rows"]) == 1 for node in nodes), (
         "every product access is one key lookup: the pinned start and the pinned target"
+    )
+
+
+#: An untyped depth-three walk from one product: a declared-edge hop that can still reach the
+#: target label is a step branch, and the join table between orders and products is the one large
+#: relation a branch reads.
+UNTYPED_WALK: Final = "MATCH (p:Product {sku: $sku})-[*1..3]-(q:Product) RETURN q"
+
+#: The untyped walk's recursive term reads this edge table once per frontier row.
+_BIG_EDGE: Final = "order_line"
+
+
+def test_an_untyped_walk_step_reaches_the_edge_table_through_its_keys(
+    shop: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """The untyped recursion is frontier-driven: no step may scan the large edge table.
+
+    A step branch used to read a derived table over every declared edge row and match a rendered
+    text cursor, which at benchmark size is a sequential scan plus an external sort per recursion
+    level (see "The walk, before and after" in `docs/performance.md`). A branch must instead join
+    its edge table's own key columns against the frontier's key components, so PostgreSQL reaches
+    the edge table through an index from the small frontier. The failure carries the plan: a
+    regression here is a plan regression, and it has to be diagnosable from CI output.
+    """
+    query = SHOP.to_sql(UNTYPED_WALK, {"sku": "MUG"})
+    plan = explain(shop, query)["Plan"]
+    unions = _recursive_unions(plan)
+    assert len(unions) == 1, "one walk, one recursive union — never one per hop"
+    assert unions[0]["Actual Loops"] == 1
+    assert len(unions[0]["Plans"]) == 2, "one anchor term, one recursive term"
+    recursive = unions[0]["Plans"][1]
+    nodes = [node for node in plan_nodes(recursive) if node.get("Relation Name") == _BIG_EDGE]
+    assert nodes, f"the step must read the {_BIG_EDGE} edge table"
+    assert not [node for node in nodes if node["Node Type"] == "Seq Scan"], (
+        f"the untyped step must not scan the {_BIG_EDGE} edge table; plan:\n"
+        + json.dumps(plan, indent=2, default=str)
+    )
+    assert all(node["Node Type"] in _INDEX_ACCESS for node in nodes), (
+        f"every {_BIG_EDGE} access in the step must go through an index; plan:\n"
+        + json.dumps(plan, indent=2, default=str)
     )
 
 
