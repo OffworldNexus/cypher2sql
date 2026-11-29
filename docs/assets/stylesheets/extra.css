@@ -1,0 +1,11 @@
+.md-typeset table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+}
+.md-typeset table::-webkit-scrollbar { height: 6px; }
+.md-typeset table::-webkit-scrollbar-thumb {
+    background: var(--md-default-fg-color--lighter);
+    border-radius: 3px;
+}

@@ -4,21 +4,35 @@ Compile a Cypher pattern over your PostgreSQL schema into one parameterized `SEL
 ```python
 from cypher2sql import Edge, Node, Schema
 
-customer = Node("Customer", table="customer", key="id", properties={"country": str})
-order = Node("Order", table="order", key="id")
+customer = Node(
+    "Customer",
+    table="customer",
+    key="id",
+    properties={"country": str},
+)
+order = Node(
+    "Order",
+    table="order",
+    key="id",
+)
 shop = Schema(
     nodes=[customer, order],
-    edges=[Edge("PLACED", customer, order, source_columns="customer_id")],
+    edges=[
+        Edge(
+            "PLACED",
+            customer,
+            order,
+            source_columns="customer_id",
+        ),
+    ],
 )
-q = shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c", {"country": "FR"})
-print(q.sql)
-print(q.params)
+q = shop.to_sql(
+    "MATCH (c:Customer) RETURN c",
+)
+print(q.params, q.columns)
 ```
 ```text title="output"
-SELECT n1."id"
-FROM "customer" AS n1
-WHERE n1."country" COLLATE "C" = %s::text
-('FR',)
+() ('id',)
 ```
 **Status: 0.1.0 (pre-1.0)** — the API may still change; every example below runs in the test suite, except the four t-string blocks across these docs, which run in CI on Python 3.14 (on 3.13 they are skipped with a visible count, never silently).
 
@@ -28,47 +42,86 @@ Semantics, collation, limits and the full error catalog: [api-semantics](api-sem
 ## The Python API
 
 ### Declare once
-```text
-Node(label: str, *, table: str, key: str | tuple[str, ...],
-     properties: Mapping[str, PropertyType | Column] | None = None)
-Edge(type: str, source: NodeType, target: NodeType, *,
-     source_columns: str | tuple[str, ...] | None = None,
-     target_columns: str | tuple[str, ...] | None = None, table: str | None = None,
-     properties: Mapping[str, PropertyType | Column] | None = None,
-     key: str | tuple[str, ...] | None = None)
-Column(name: str, type: PropertyType)
-Schema(*, nodes: Iterable[NodeType], edges: Iterable[EdgeType] = (),
-       limits: Limits = Limits())
-Limits(*, max_query_length: int = 10_000, max_nesting: int = 32,
-       max_pattern_size: int = 32, max_path_length: int = 8,
-       max_inferred_paths: int = 32, max_edge_branches: int = 32,
-       open_path_length: int | None = None)
-```
+`Node(label, *, table, key, properties=None)`
+
+| Parameter | Type |
+|---|---|
+| `label` | `str` |
+| `table` | `str` |
+| `key` | <code>str</code> &#124; <code>tuple</code> |
+| `properties` | <code>mapping</code> &#124; <code>None</code> |
+
+`Edge(type, source, target, *, ...)`
+
+| Parameter | Type |
+|---|---|
+| `source_columns` | <code>str</code> &#124; <code>tuple</code> &#124; <code>None</code> |
+| `target_columns` | <code>str</code> &#124; <code>tuple</code> &#124; <code>None</code> |
+| `table` | <code>str</code> &#124; <code>None</code> |
+| `properties` | <code>mapping</code> &#124; <code>None</code> |
+| `key` | <code>str</code> &#124; <code>tuple</code> &#124; <code>None</code> |
+
+`Column(name, type)`
+
+| Parameter | Type |
+|---|---|
+| `name` | `str` |
+| `type` | `PropertyType` |
+
+`Schema(*, nodes, edges=(), limits=Limits())`
+
+| Parameter | Type |
+|---|---|
+| `nodes` | `iterable` |
+| `edges` | `iterable` |
+| `limits` | `Limits` |
+
+`Limits(**bounds)` — the seven fields and their defaults are in [Limits](api-semantics.md#limits).
+
 Declare once, infer the rest. A `Node` names its table, primary key and queryable properties; a `Column` renames one (`{"price": Column("price_cents", int)}`). A key column does not need to be listed in `properties` to be selected or joined; list it when you want `n.key` in a predicate. An `Edge` names the columns that hold each end's key: `source_columns` alone is a foreign key in the target's table, `target_columns` alone the reverse, and both plus `table` a join table. `Schema` validates every declaration, copies it, and stays immutable.
 
 `Edge(key=...)` names one edge row (default: the distinct source then target columns, so no edge matches twice); `Edge.properties` are columns of its table; a `type` may recur between different label pairs.
 
-| Name | Kind |
-|---|---|
-| `Schema` | class |
-| `Node`, `Edge`, `Column` | classes |
-| `NodeType`, `EdgeType` | protocols |
-| `PropertyType` | type alias |
-| `Limits` | class |
-| `SQLQuery` | frozen dataclass |
-| `TemplateLike` | protocol |
-| `Cypher2SQLError` | base exception |
+`Schema`
+:   class
+
+`Node`, `Edge`, `Column`
+:   classes
+
+`NodeType`, `EdgeType`
+:   protocols
+
+`PropertyType`
+:   type alias
+
+`Limits`
+:   class
+
+`SQLQuery`
+:   frozen dataclass
+
+`TemplateLike`
+:   protocol
+
+`Cypher2SQLError`
+:   base exception
 
 `Schema` is the only compiler: it accepts any objects with the read-only attributes of `NodeType` and `EdgeType` (structural `typing.Protocol`s, so an ORM adapter can satisfy them), and `Node`/`Edge` are the shipped implementations. `NodeType` needs `label`, `table`, `key` and `properties`; `EdgeType` requires `type`, `source`, `target`, `table`, `source_columns`, `target_columns`, `key` and `properties`. `PropertyType` is the eight Python types a property may have: [`str`, `int`, `float`, `bool`, `decimal.Decimal`, `datetime.date`, `datetime.datetime` and `uuid.UUID`](api-semantics.md#mixing-property-types). `Limits` bounds compilation of untrusted queries ([details](api-semantics.md#limits)).
 
 ### Schema.to_sql
-```text
-Schema.to_sql(cypher: str | TemplateLike, params: Mapping[str, object] | None = None) -> SQLQuery
-```
+`schema.to_sql(cypher, params=None) -> SQLQuery`
+
+| Parameter | Type |
+|---|---|
+| `cypher` | `str` or `TemplateLike` |
+| `params` | `mapping` or `None` |
+
 `to_sql` is pure: it never opens a connection, and the same input always produces byte-identical SQL. `params` supplies `$name` values (extras are ignored); every value is bound, never placed in the SQL text. The result is the returned node's key set, each key once, and is unordered unless the query orders it. A `$param` must fit the declared property type, or `ParameterError` names the parameter and the type — never the value. A label/type selector is the one exception; see [Selector parameters](#selector-parameters).
 
 ```python
-q = shop.to_sql("MATCH (c:Customer) RETURN c")
+q = shop.to_sql(
+    "MATCH (c:Customer) RETURN c",
+)
 print(q.sql)
 print(q.params, q.columns)
 ```
@@ -80,7 +133,7 @@ FROM "customer" AS n1
 
 ### SQLQuery
 ```text
-SQLQuery.to_template() -> Template  # needs Python >= 3.14
+q.to_template() -> Template  # Python 3.14
 ```
 
 | Attribute | Meaning |
@@ -93,7 +146,10 @@ SQLQuery.to_template() -> Template  # needs Python >= 3.14
 
 `to_template()` builds a PEP 750 `Template` from the same SQL and params, for nesting into a psycopg ≥ 3.3 t-string; it needs Python 3.14.
 ```python {requires="py3.14"}
-q = shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c", {"country": "FR"})
+q = shop.to_sql(
+    "MATCH (c:Customer {country: $country}) RETURN c",
+    {"country": "FR"},
+)
 print(q.to_template().values, q.params)
 ```
 ```text title="output"

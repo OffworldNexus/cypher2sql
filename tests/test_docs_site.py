@@ -278,6 +278,21 @@ def test_no_table_leaks_as_raw_pipe_text(site: Path) -> None:
     assert not leaked, "a Markdown table rendered as raw pipe text: " + "; ".join(leaked)
 
 
+def test_the_table_scroll_stylesheet_is_built_and_linked(site: Path) -> None:
+    """Every page loads the CSS that gives wide tables a horizontal scroll affordance."""
+    stylesheet = site / "assets" / "stylesheets" / "extra.css"
+    assert stylesheet.is_file(), "assets/stylesheets/extra.css is not in the built site"
+    text = stylesheet.read_text(encoding="utf-8")
+    assert ".md-typeset table" in text
+    assert "overflow-x: auto" in text
+    pages = sorted(site.rglob("*.html"))
+    for page in pages:
+        html_text = page.read_text(encoding="utf-8")
+        assert "assets/stylesheets/extra.css" in html_text, (
+            f"{page.relative_to(site).as_posix()} does not link the stylesheet"
+        )
+
+
 def test_every_internal_link_and_anchor_resolves(site: Path) -> None:
     checked = 0
     for document in sorted(site.rglob("*.html")):

@@ -10,6 +10,7 @@ site_dir = "site"
 # Working notes for maintainers (LESSONS, research) never become a public page.
 exclude_docs = "notes/*"
 copyright = "Copyright &copy; 2026 OffworldNexus"
+extra_css = ["assets/stylesheets/extra.css"]
 
 nav = [
   { "Home" = "index.md" },

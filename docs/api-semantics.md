@@ -4,9 +4,28 @@
 ```python
 from cypher2sql import Edge, Node, Schema
 
-customer = Node("Customer", table="customer", key="id", properties={"country": str})
-order = Node("Order", table="order", key="id")
-shop = Schema(nodes=[customer, order], edges=[Edge("PLACED", customer, order, source_columns="customer_id")])
+customer = Node(
+    "Customer",
+    table="customer",
+    key="id",
+    properties={"country": str},
+)
+order = Node(
+    "Order",
+    table="order",
+    key="id",
+)
+shop = Schema(
+    nodes=[customer, order],
+    edges=[
+        Edge(
+            "PLACED",
+            customer,
+            order,
+            source_columns="customer_id",
+        ),
+    ],
+)
 ```
 
 ### Strings and collation
