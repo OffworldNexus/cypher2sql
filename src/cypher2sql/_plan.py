@@ -272,7 +272,11 @@ class Group:
 
 @dataclass(frozen=True, slots=True)
 class Projection:
-    """One column a left-joined group exposes: `n2."title" AS "n2:title"`."""
+    """One select-list expression and the column name it returns.
+
+    A left-joined group exposes `n2."title" AS "n2:title"`; the outer `SELECT` projects a key
+    column, bare or as the same `Collate` operand the `ORDER BY` uses under `DISTINCT`.
+    """
 
     name: str
     expr: SqlExpr
@@ -382,15 +386,36 @@ class UntypedWalk:
 
 
 @dataclass(frozen=True, slots=True)
-class Select:
-    """One `SELECT` over the target's table, with its top-level conjuncts in order."""
+class OrderColumn:
+    """One `ORDER BY` operand and its direction.
 
-    columns: tuple[ColRef, ...]
+    The operand is a key column, wrapped in `Collate` when its declared type is `str`, so a text
+    key orders by code point whatever the database's default collation. The direction is per
+    column; the query's `DESC` sets it on every key column.
+    """
+
+    operand: SqlExpr
+    descending: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Select:
+    """One `SELECT` over the target's table, with its top-level conjuncts in order.
+
+    `columns` is the result's key projection in key order, `order` the same keys as operands
+    (empty when the query orders nothing), and `offset`/`limit` are the bound `SKIP`/`LIMIT`
+    values emitted as `OFFSET`/`FETCH FIRST` placeholders.
+    """
+
+    columns: tuple[Projection, ...]
     table: str
     alias: str
     where: tuple[Conjunct, ...]
     laterals: tuple[Lateral, ...] = ()
     distinct: bool = False
+    order: tuple[OrderColumn, ...] = ()
+    offset: Placeholder | None = None
+    limit: Placeholder | None = None
 
 
 type SqlExpr = (
@@ -652,13 +677,25 @@ class _Planner:
 
     def select(self) -> Select:
         alias = self.alias(self._target)
-        columns = tuple(
-            self._ref(("node", self._target), column) for column in self._bound.target.node_type.key
-        )
         table = self._bound.target.node_type.table
+        order = self._order()
+        distinct = self._distinct()
+        columns = self._projections(order if distinct else ())
+        offset = self._page(self._bound.skip)
+        limit = self._page(self._bound.limit)
         if self._units:
             where, laterals = self._lateral_mode()
-            return Select(columns, table, alias, where, laterals, distinct=self._distinct())
+            return Select(
+                columns,
+                table,
+                alias,
+                where,
+                laterals,
+                distinct=distinct,
+                order=order,
+                offset=offset,
+                limit=limit,
+            )
         where_items: list[Conjunct] = []
         where_items.extend(self._outer_properties())
         where_items.extend(self._outer_where())
@@ -666,7 +703,59 @@ class _Planner:
         where_items.extend(self._group_predicates())
         where_items.extend(self._outer_paths())
         where_items.extend(self._outer_uniqueness())
-        return Select(columns, table, alias, tuple(where_items))
+        return Select(
+            columns,
+            table,
+            alias,
+            tuple(where_items),
+            order=order,
+            offset=offset,
+            limit=limit,
+        )
+
+    def _projections(self, order: tuple[OrderColumn, ...]) -> tuple[Projection, ...]:
+        """The target's key columns, as the order operands when `DISTINCT` needs them there.
+
+        PostgreSQL requires every `SELECT DISTINCT` order expression to appear in the select
+        list, and a collated operand is a different expression from the bare column. Projecting
+        the very operand the `ORDER BY` uses makes the two identical; with no `DISTINCT`, the
+        select list stays the bare key columns.
+        """
+        keys = self._bound.target.node_type.key
+        if order:
+            return tuple(
+                Projection(column, item.operand) for item, column in zip(order, keys, strict=True)
+            )
+        return tuple(
+            Projection(column, self._ref(("node", self._target), column)) for column in keys
+        )
+
+    def _order(self) -> tuple[OrderColumn, ...]:
+        """The target's key columns in key order, all ascending or all descending.
+
+        The order is the key's, not the pattern's or the query's: `ORDER BY o` sorts by every key
+        column in key order, which is also what makes a composite key's result deterministic. A
+        text key reuses the `Collate` node a string comparison emits.
+        """
+        order = self._bound.order
+        if order is None:
+            return ()
+        columns: list[OrderColumn] = []
+        for key in order.keys:
+            operand: SqlExpr = self._ref(("node", self._target), key.column)
+            if key.text:
+                operand = Collate(operand)
+            columns.append(OrderColumn(operand, order.descending))
+        return tuple(columns)
+
+    def _page(self, value: BValue | None) -> Placeholder | None:
+        """One bound `SKIP`/`LIMIT` value as the `Placeholder` the emitter writes."""
+        if value is None:
+            return None
+        rendered = self.predicate(value)
+        if not isinstance(rendered, Placeholder):
+            raise AssertionError("internal error: a page value is not a placeholder")
+        return rendered
 
     def _distinct(self) -> bool:
         """Whether a surviving unit can turn one target row into several.

@@ -29,6 +29,7 @@ from cypher2sql._ast import (
     Query,
     RelPat,
     Return,
+    SortDirection,
     Where,
     Xor,
 )
@@ -224,10 +225,45 @@ def test_in_needs_a_list_literal_or_a_parameter() -> None:
 
 
 def test_clauses_after_return_are_unsupported_with_their_span() -> None:
-    with pytest.raises(UnsupportedCypherError, match="LIMIT is not supported yet") as caught:
-        parse_query("MATCH (c:Customer) RETURN c LIMIT 1")
+    text = "MATCH (c:Customer) RETURN c UNION MATCH (d:Customer) RETURN d"
 
-    assert caught.value.span == (28, 33)
+    with pytest.raises(UnsupportedCypherError, match="UNION is not supported yet") as caught:
+        parse_query(text)
+
+    assert caught.value.span == (text.index("UNION"), text.index("UNION") + 5)
+
+
+def test_return_parses_order_skip_and_limit() -> None:
+    text = "MATCH (c:Customer) RETURN DISTINCT c ORDER BY c DESC SKIP $skip LIMIT 10"
+    returned = parse_query(text).clauses[1]
+
+    assert isinstance(returned, Return)
+    assert returned.distinct
+    assert returned.order is not None
+    assert returned.order.var.text == "c"
+    assert returned.order.direction is SortDirection.DESC
+    assert returned.skip is not None
+    assert isinstance(returned.skip.value, Param)
+    assert returned.skip.value.name == "skip"
+    assert returned.limit is not None
+    assert isinstance(returned.limit.value, Lit)
+    assert returned.limit.value.value == 10
+
+
+def test_ordering_by_something_other_than_the_variable_is_refused_at_parse() -> None:
+    with pytest.raises(UnsupportedCypherError, match="ordering by a property"):
+        parse_query("MATCH (c:Customer) RETURN c ORDER BY c.name")
+
+    with pytest.raises(UnsupportedCypherError, match="ordering by an expression"):
+        parse_query("MATCH (c:Customer) RETURN c ORDER BY c + 1")
+
+
+def test_page_operands_and_their_placement_are_checked() -> None:
+    with pytest.raises(CypherSyntaxError, match="LIMIT must be an integer literal"):
+        parse_query("MATCH (c:Customer) RETURN c LIMIT 1.5")
+
+    with pytest.raises(CypherSyntaxError, match="SKIP must follow RETURN"):
+        parse_query("MATCH (c:Customer) SKIP 1 RETURN c")
 
 
 def test_a_relationship_pattern_parses_its_direction_and_type() -> None:

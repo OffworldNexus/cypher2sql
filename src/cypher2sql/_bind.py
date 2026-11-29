@@ -60,6 +60,7 @@ from ._ast import (
     NodePat,
     Not,
     Or,
+    Page,
     Param,
     Path,
     PatternPredicate,
@@ -69,6 +70,7 @@ from ._ast import (
     RelPat,
     Return,
     Selector,
+    SortDirection,
     StringOp,
     StringPredicate,
     Var,
@@ -123,6 +125,8 @@ from ._ir import (
     BNot,
     BNullWhen,
     BOr,
+    BOrder,
+    BOrderKey,
     Bound,
     BOwner,
     BPath,
@@ -484,10 +488,36 @@ class _Binder:
             where = wheres[0]
         else:
             where = BAnd(tuple(wheres))
+        # The page is validated before anything is returned, so a bad `$skip`/`$limit` is the
+        # error even when the pattern itself is unsatisfiable and no row could ever come back.
+        order = self._order(target_return, target)
+        page_values: list[object] = []
+        skip = None if target_return.skip is None else self._page(target_return.skip, page_values)
+        limit = (
+            None if target_return.limit is None else self._page(target_return.limit, page_values)
+        )
         if unsatisfiable:
             # An empty interval cannot match: `WHERE FALSE`, with no `EXISTS` and no parameter
             # left behind (every value bound while validating the pattern is dropped with it).
-            return Bound(target, (), (), (), (), (), (), BConst(ConstValue.FALSE), ())
+            return Bound(
+                target,
+                (),
+                (),
+                (),
+                (),
+                (),
+                (),
+                BConst(ConstValue.FALSE),
+                tuple(page_values),
+                order=order,
+                skip=skip,
+                limit=limit,
+            )
+        values = tuple(self._values)
+        if skip is not None:
+            skip = BValue(skip.index + len(values), skip.pg_type)
+        if limit is not None:
+            limit = BValue(limit.index + len(values), limit.pg_type)
         return Bound(
             target,
             tuple(nodes),
@@ -497,9 +527,83 @@ class _Binder:
             tuple(trails),
             tuple(properties),
             where,
-            tuple(self._values),
+            values + tuple(page_values),
             tuple(scopes),
+            order=order,
+            skip=skip,
+            limit=limit,
         )
+
+    def _order(self, clause: Return, target: BNode) -> BOrder | None:
+        """Resolve `ORDER BY v` against the returned variable and its declared key types.
+
+        The result is a key set, so ordering is by the target's key columns alone: naming any
+        other variable is refused with a hint, and an unknown name is the usual semantic error.
+        A key column whose declared property type is `str` orders by code point (the planner
+        pins `COLLATE "C"`); a key column no property declares has no declared type of its own.
+        """
+        item = clause.order
+        if item is None:
+            return None
+        if item.var.text != clause.var.text:
+            if item.var.text not in self._variables:
+                raise self._unknown_variable(item.var.text, item.var.span)
+            raise UnsupportedCypherError(
+                "cannot order by a variable other than the returned one",
+                query=self._text,
+                span=item.var.span,
+                hint="the result is a key set: ORDER BY the variable RETURN names, e.g. ORDER BY o",
+            )
+        node_type = target.node_type
+        keys = tuple(BOrderKey(column, _text_key(node_type, column)) for column in node_type.key)
+        return BOrder(keys, item.direction is SortDirection.DESC)
+
+    def _page(self, page: Page, values: list[object]) -> BValue:
+        """One `SKIP`/`LIMIT` operand as a bound `bigint`: a literal, or a checked `$param`.
+
+        Either operand is a value, never SQL text, so the emitted SQL always reads `%s::bigint`.
+        A negative or out-of-int64 literal is a compile error; the same in a `$param` is a
+        `ParameterError` naming the parameter and never echoing its value.
+        """
+        match page.value:
+            case Lit(value=value, span=span):
+                if not isinstance(value, int) or isinstance(value, bool):
+                    raise AssertionError("internal error: a page literal must be an int")
+                if value < 0:
+                    raise CypherSyntaxError(
+                        f"{page.keyword} must be a non-negative integer",
+                        query=self._text,
+                        span=span,
+                        hint="a page value is zero or more; leave SKIP or LIMIT out instead",
+                    )
+                values.append(value)
+                return BValue(len(values) - 1, PgType.BIGINT)
+            case Param(name=name, span=span):
+                source = self._param_value(name, span)
+                page_value = source.value
+                if type(page_value) is not int:
+                    raise ParameterError(
+                        f"parameter {source.shown} must be an integer",
+                        query=self._text,
+                        span=span,
+                        hint="pass a non-negative int for SKIP or LIMIT",
+                    )
+                if page_value < 0:
+                    raise ParameterError(
+                        f"parameter {source.shown} must be non-negative",
+                        query=self._text,
+                        span=span,
+                        hint="a page value is zero or more",
+                    )
+                if page_value > _INT64_MAX:
+                    raise ParameterError(
+                        f"parameter {source.shown} is beyond bigint",
+                        query=self._text,
+                        span=span,
+                        hint=f"pass at most {_INT64_MAX}",
+                    )
+                values.append(page_value)
+                return BValue(len(values) - 1, PgType.BIGINT)
 
     def _with(self, clause: With) -> BExpr:
         """Apply one `WITH`: resolve its items, bind its filter, then commit the new scope.
@@ -2728,6 +2832,18 @@ class _Binder:
     def _value(self, value: object, pg: PgType) -> BValue:
         self._values.append(value)
         return BValue(len(self._values) - 1, pg)
+
+
+def _text_key(node_type: NodeType, column: str) -> bool:
+    """Whether a key column is declared as a text property, so it orders by code point.
+
+    A key column the declaration does not list as a property has no declared type; its own
+    column collation then decides the order, so no `COLLATE "C"` is emitted for it.
+    """
+    return any(
+        entry.name == column and pg_type(entry.type) is PgType.TEXT
+        for entry in node_type.properties.values()
+    )
 
 
 def _declared_properties_hint(properties: Mapping[str, Column]) -> str | None:

@@ -421,7 +421,7 @@ WHERE o1."found" IS NULL
 () [(4,)]
 ```
 The `WHERE` is a boundary, not a predicate pushed into the optional body: written inside the `OPTIONAL MATCH`, `o IS NULL` would filter the orders it found, match nothing for every customer and bring all four back. Outside, the optional side's `found` column decides, and since `o IS NULL` pins that group to its one null row no `DISTINCT` is needed.
-`WITH c, o` keeps exactly those variables; anything bound earlier is gone afterwards, and a later reference to it is a `CypherSemanticError` naming it. Rename with `WITH c AS customer` — the keys do not change — and chain clauses with another `WITH` to rebind again. `WITH DISTINCT` is accepted and does nothing: the result is a key set already. Only whole variables are supported for 0.1.0: aggregation, a function call, a property projection, `WITH *`, `ORDER BY`, `SKIP` and `LIMIT` raise `UnsupportedCypherError` with a hint. The `WHERE` after the `WITH` may also name variables bound before it — `WITH c WHERE o IS NULL` compiles and keeps the customers without orders.
+`WITH c, o` keeps exactly those variables; anything bound earlier is gone afterwards, and a later reference to it is a `CypherSemanticError` naming it. Rename with `WITH c AS customer` — the keys do not change — and chain clauses with another `WITH` to rebind again. `WITH DISTINCT` is accepted and does nothing: the result is a key set already. Only whole variables are supported for 0.1.0: aggregation, a function call, a property projection, `WITH *`, `ORDER BY`, `SKIP` and `LIMIT` inside `WITH` raise `UnsupportedCypherError` with a hint. The `WHERE` after the `WITH` may also name variables bound before it — `WITH c WHERE o IS NULL` compiles and keeps the customers without orders.
 ## 14. Ask whether something exists, do not fetch it
 A permission question is not a fetch. "Has this customer ordered the lamp?" needs a yes or no per customer, not the order rows, and a pattern written in `WHERE` is exactly that question. Wrap the pattern in `EXISTS { ... }` when it needs a `WHERE` or names of its own:
 ```python
@@ -563,3 +563,54 @@ WHERE starts_with(n1."name", %s::text)
 ('A', 'a') [(1,), (3,)]
 ```
 `STARTS WITH` is PostgreSQL's `starts_with` (which needs PostgreSQL ≥ 15), `CONTAINS` is `position(needle in value) > 0`, and `ENDS WITH` — which PostgreSQL has no function for — is `right(value, length(needle)) = needle`, the one that binds its needle twice. None is `LIKE`. An empty needle matches every non-NULL string, and NULL on either side makes the answer NULL, which `NOT` keeps NULL, so a customer with no name is never in the result. `=~` matches a regular expression against the whole string: the pattern is a bound parameter wrapped in `^(?: … )$`, so `'ab'` matches `ab` but not the `ab` inside `abc`, and `NOT` emits PostgreSQL's `!~`. Anchoring is Cypher's own whole-string match; a `^` or `$` in the pattern is redundant but harmless. The engine is PostgreSQL's POSIX regular expressions, not Java's, so `\d` and character classes work while Java-only constructs do not — `\Q…\E` is not supported, so escape metacharacters with a backslash. A pattern whose parentheses are unbalanced, or that starts with a `(?flags)` group, is refused at compile time; any other pattern PostgreSQL cannot parse raises `psycopg.errors.InvalidRegularExpression` when you run the SQL, and the pattern value never appears in the SQL.
+
+## 16. Order and page the keys
+A key set has no order until you ask for one. `ORDER BY o` sorts by `o`'s key columns in key order, and `SKIP`/`LIMIT` page the result after that sort; every value is bound, so a page never becomes SQL text:
+```python
+page = shop.to_sql(
+    "MATCH (c:Customer)-[:PLACED]->(o:Order) RETURN o ORDER BY o SKIP $skip LIMIT $limit",
+    {"skip": 1, "limit": 1},
+)
+print(page.sql)
+print(page.params, conn.execute(page.sql, page.params).fetchall())
+```
+```text output
+SELECT n2."id"
+FROM "order" AS n2
+WHERE EXISTS (
+  SELECT 1
+  FROM "customer" AS n1
+  WHERE n2."customer_id" = n1."id"
+)
+ORDER BY n2."id"
+OFFSET %s::bigint
+FETCH FIRST (%s::bigint) ROWS ONLY
+(1, 1) [(11,)]
+```
+`OFFSET` and `FETCH FIRST` take `$skip` and `$limit` as `%s::bigint` parameters, in the query's own `SKIP` then `LIMIT` order (`FETCH FIRST` accepts only a parenthesised cast, hence the brackets). `LIMIT 0` returns no row, `SKIP` past the end returns nothing, and a negative literal is a compile error while a negative, oversized or non-`int` parameter is a `ParameterError` naming the parameter and never its value. A query without `ORDER BY` still compiles; the rows PostgreSQL picks for a page are then not deterministic.
+
+`DESC` reverses every key column, which matters for a composite key. A review is identified by `(customer_id, product_sku)`, so both columns flip:
+```python
+reviews = shop.to_sql("MATCH (r:Review) RETURN r ORDER BY r DESC")
+print(reviews.sql)
+print(conn.execute(reviews.sql, reviews.params).fetchall())
+```
+```text output
+SELECT n1."customer_id", n1."product_sku"
+FROM "review" AS n1
+ORDER BY n1."customer_id" DESC, n1."product_sku" DESC
+[(3, 'BOOK'), (2, 'MUG'), (1, 'LAMP')]
+```
+A key column declared as a `str` property orders by code point under `COLLATE "C"`, so `BOOK` comes before `LAMP` before `MUG` whatever the database's default collation:
+```python
+products = shop.to_sql("MATCH (p:Product) RETURN p ORDER BY p")
+print(products.sql)
+print(conn.execute(products.sql, products.params).fetchall())
+```
+```text output
+SELECT n1."sku"
+FROM "product" AS n1
+ORDER BY n1."sku" COLLATE "C"
+[('BOOK',), ('LAMP',), ('MUG',)]
+```
+A key column you did not declare as a property — `Review.product_sku` above — keeps its own column collation. `DISTINCT` dedupes the keys first, then the order and the page apply to that list; a collated text key is projected as the same expression it is ordered by, so PostgreSQL accepts `SELECT DISTINCT` with `ORDER BY` and `LIMIT`. Ordering is by the returned variable alone: a property (`ORDER BY p.sku`), another variable or an expression raises `UnsupportedCypherError` with a hint, because the result is a key set, not a projection.

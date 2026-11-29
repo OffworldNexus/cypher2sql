@@ -480,6 +480,27 @@ class BExists:
 
 
 @dataclass(frozen=True, slots=True)
+class BOrderKey:
+    """One key column of the result's order; `text` says its declared type is `str`.
+
+    A text key is pinned to code-point order (`COLLATE "C"`), exactly like a string comparison.
+    A key column the schema does not declare as a property has no declared type, so it orders
+    under the column's own collation and `text` is false.
+    """
+
+    column: str
+    text: bool
+
+
+@dataclass(frozen=True, slots=True)
+class BOrder:
+    """`ORDER BY v [ASC|DESC]`: the target's key columns, in key order, one direction."""
+
+    keys: tuple[BOrderKey, ...]
+    descending: bool
+
+
+@dataclass(frozen=True, slots=True)
 class Bound:
     """A fully resolved query: the target node, the whole pattern, predicates and values.
 
@@ -488,6 +509,9 @@ class Bound:
     a later `MATCH` that declares nothing of its own. Every other clause keeps its own `BScope` in
     `scopes`, in clause order, so nothing downstream has to re-derive which rows may be missing or
     which clause a relationship's uniqueness belongs to.
+
+    `order`, `skip` and `limit` are the query's page: `order` names the key columns to sort by,
+    and the two values are bound at `values[skip.index]`/`values[limit.index]` as `bigint`.
     """
 
     target: BNode
@@ -500,6 +524,9 @@ class Bound:
     where: BExpr
     values: tuple[object, ...]
     scopes: tuple[BScope, ...] = ()
+    order: BOrder | None = None
+    skip: BValue | None = None
+    limit: BValue | None = None
 
 
 type BExpr = (

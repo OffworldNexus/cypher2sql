@@ -35,6 +35,8 @@ from ._ast import (
     NodePat,
     Not,
     Or,
+    OrderItem,
+    Page,
     Param,
     Path,
     PatternPredicate,
@@ -45,6 +47,7 @@ from ._ast import (
     RelPat,
     Return,
     Selector,
+    SortDirection,
     StringOp,
     StringPredicate,
     Var,
@@ -113,6 +116,10 @@ _AGGREGATE_FUNCTIONS = frozenset(
 )
 _WITH_ITEM_HINT = "WITH keeps whole variables: list them, optionally renaming one with AS"
 _WITH_ORDER_HINT = "filter with WHERE instead; a key set has no order or page in this compiler"
+_ORDER_HINT = "the result is a key set: order by the variable RETURN names, e.g. ORDER BY o"
+_PAGE_HINT = "write an integer literal or a $parameter, e.g. SKIP 10 or LIMIT $limit"
+_CLAUSE_ORDER_HINT = "write RETURN v ORDER BY v SKIP n LIMIT n, in that order"
+_ORDERING_CLAUSES = frozenset({"ORDER", "SKIP", "LIMIT"})
 _OPERATOR_KEYWORDS = frozenset(
     {"AND", "OR", "XOR", "NOT", "IS", "IN", "STARTS", "ENDS", "CONTAINS"}
 )
@@ -203,8 +210,8 @@ class _Parser:
         token = self._peek()
         return token.kind is TokenKind.KEYWORD and token.text.upper() in words
 
-    def _syntax(self, reason: str, span: Span) -> CypherSyntaxError:
-        return CypherSyntaxError(reason, query=self._query, span=span)
+    def _syntax(self, reason: str, span: Span, *, hint: str | None = None) -> CypherSyntaxError:
+        return CypherSyntaxError(reason, query=self._query, span=span, hint=hint)
 
     def _unsupported(self, token: Token, feature: str) -> UnsupportedCypherError:
         return UnsupportedCypherError(
@@ -283,6 +290,12 @@ class _Parser:
 
     def _raise_clause_error(self) -> Never:
         token = self._peek()
+        if token.kind is TokenKind.KEYWORD and token.text.upper() in _ORDERING_CLAUSES:
+            raise self._syntax(
+                f"{_UNSUPPORTED_CLAUSES[token.text.upper()]} must follow RETURN",
+                token.span,
+                hint="put ORDER BY, SKIP and LIMIT at the end of the query, after RETURN",
+            )
         if token.kind is TokenKind.KEYWORD and token.text.upper() in _UNSUPPORTED_CLAUSES:
             raise self._unsupported(token, _UNSUPPORTED_CLAUSES[token.text.upper()])
         raise self._syntax(f"expected a clause, found {describe(token)}", token.span)
@@ -388,6 +401,13 @@ class _Parser:
                 )
 
     def _return(self) -> Return:
+        """`RETURN [DISTINCT] var [ORDER BY var [ASC|DESC]] [SKIP operand] [LIMIT operand]`.
+
+        The ordering item and the two page operands are parsed here, but only the binder decides
+        whether the ordering names the returned variable and whether a page value is a
+        non-negative integer. `ORDER BY` of a property, a function or any other expression is
+        refused here, with the reason, before it can reach the binder as a value.
+        """
         start = self._advance()
         distinct = False
         if self._at_keyword("DISTINCT"):
@@ -408,7 +428,155 @@ class _Parser:
             )
         if trailing.kind is TokenKind.COMMA:
             raise self._unsupported(trailing, "returning several values")
-        return Return(var, distinct, (start.span[0], var.span[1]))
+        order = self._order() if self._at_keyword("ORDER") else None
+        skip = self._page("SKIP") if self._at_keyword("SKIP") else None
+        limit = self._page("LIMIT") if self._at_keyword("LIMIT") else None
+        self._reject_page_misplacement(limit=limit is not None)
+        end = var.span[1]
+        for parsed in (order, skip, limit):
+            if parsed is not None:
+                end = parsed.span[1]
+        return Return(var, distinct, order, skip, limit, (start.span[0], end))
+
+    def _order(self) -> OrderItem:
+        """`ORDER BY var [ASC|DESC]`: one bare variable, never a property or expression."""
+        start = self._advance()
+        self._expect_keyword("BY")
+        token = self._peek()
+        if token.kind is TokenKind.EOF or (
+            token.kind is TokenKind.KEYWORD and token.text.upper() in {"ORDER", "SKIP", "LIMIT"}
+        ):
+            raise self._syntax(
+                f"ORDER BY needs the returned variable after it, found {describe(token)}",
+                token.span,
+                hint=_ORDER_HINT,
+            )
+        if not self._starts_order_name(token):
+            raise UnsupportedCypherError(
+                "ordering by an expression is not supported yet",
+                query=self._query,
+                span=token.span,
+                hint=_ORDER_HINT,
+            )
+        var = self._name("the returned variable")
+        if self._peek().kind is TokenKind.DOT:
+            self._advance()
+            key = self._name("a property name")
+            raise UnsupportedCypherError(
+                "ordering by a property is not supported yet",
+                query=self._query,
+                span=(var.span[0], key.span[1]),
+                hint=_ORDER_HINT,
+            )
+        if self._peek().kind is TokenKind.LPAREN:
+            raise UnsupportedCypherError(
+                "a function call is not supported yet",
+                query=self._query,
+                span=(var.span[0], self._peek().span[1]),
+                hint=_ORDER_HINT,
+            )
+        direction = SortDirection.ASC
+        end = var.span[1]
+        direction_token = self._peek()
+        written = direction_token.text.upper()
+        if written == "ASC":
+            end = self._advance().span[1]
+        elif written == "DESC":
+            self._advance()
+            direction = SortDirection.DESC
+            end = direction_token.span[1]
+        elif written in ("ASCENDING", "DESCENDING"):
+            raise self._syntax(
+                f"write {'ASC' if written == 'ASCENDING' else 'DESC'} for the direction, "
+                f"found {describe(direction_token)}",
+                direction_token.span,
+                hint="only ASC and DESC are compiled, in that spelling",
+            )
+        trailing = self._peek()
+        if trailing.kind is TokenKind.COMMA:
+            raise UnsupportedCypherError(
+                "ordering by several values is not supported yet",
+                query=self._query,
+                span=trailing.span,
+                hint=_ORDER_HINT,
+            )
+        if self._at_keyword("ORDER"):
+            raise self._syntax(
+                "ORDER BY may appear only once", trailing.span, hint=_CLAUSE_ORDER_HINT
+            )
+        if trailing.kind is not TokenKind.EOF and not self._at_keyword("SKIP", "LIMIT"):
+            raise UnsupportedCypherError(
+                "ordering by an expression is not supported yet",
+                query=self._query,
+                span=(start.span[0], trailing.span[1]),
+                hint=_ORDER_HINT,
+            )
+        return OrderItem(var, direction, (start.span[0], end))
+
+    def _starts_order_name(self, token: Token) -> bool:
+        """Whether the token after `ORDER BY` can open the one variable an order item names."""
+        if token.kind is TokenKind.KEYWORD and (
+            token.text.upper() in _LITERAL_KEYWORDS or token.text.upper() in _OPERATOR_KEYWORDS
+        ):
+            return False
+        return token.kind in (TokenKind.IDENT, TokenKind.KEYWORD)
+
+    def _page(self, keyword: str) -> Page:
+        """`SKIP`/`LIMIT` with an integer literal or a `$param`; a negative literal is parsed.
+
+        A literal above `2^63-1` is refused here, naming the clause; a negative literal is kept
+        so the binder can refuse it by name ("SKIP must be a non-negative integer") instead of a
+        syntax error about a missing value. Every other operand shape is refused here, with the
+        shape that was written.
+        """
+        start = self._advance()
+        token = self._peek()
+        value: Lit | Param
+        if token.kind is TokenKind.INTEGER:
+            self._advance()
+            value = self._page_literal(keyword, token, sign=1)
+        elif token.kind is TokenKind.MINUS and self._peek(1).kind is TokenKind.INTEGER:
+            minus = self._advance()
+            number = self._advance()
+            literal = self._page_literal(keyword, number, sign=-1)
+            value = Lit(literal.value, (minus.span[0], number.span[1]))
+        elif token.kind in (TokenKind.PARAM, TokenKind.INTERPOLATION):
+            self._advance()
+            value = Param(cast(str, token.value), token.span)
+        else:
+            raise self._syntax(
+                f"{keyword} must be an integer literal or a $parameter, found {describe(token)}",
+                token.span,
+                hint=_PAGE_HINT,
+            )
+        return Page(keyword, value, (start.span[0], value.span[1]))
+
+    def _page_literal(self, keyword: str, token: Token, *, sign: int) -> Lit:
+        """One page literal, refused at parse when it is above the `bigint` range."""
+        value = cast(int, token.value) * sign
+        if value > _INT64_MAX:
+            raise self._syntax(
+                f"{keyword} must be an integer in 0 … 2^63-1",
+                token.span,
+                hint="leave SKIP or LIMIT out instead of paging beyond bigint",
+            )
+        return Lit(value, token.span)
+
+    def _reject_page_misplacement(self, *, limit: bool) -> None:
+        """`ORDER BY`, `SKIP` and `LIMIT` appear once each, in that order, after `RETURN`."""
+        token = self._peek()
+        if self._at_keyword("ORDER"):
+            raise self._syntax(
+                "ORDER BY must come before SKIP and LIMIT",
+                token.span,
+                hint=_CLAUSE_ORDER_HINT,
+            )
+        if self._at_keyword("SKIP"):
+            raise self._syntax(
+                "SKIP must come before LIMIT" if limit else "SKIP may appear only once", token.span
+            )
+        if self._at_keyword("LIMIT"):
+            raise self._syntax("LIMIT may appear only once", token.span)
 
     def _where(self) -> Where:
         start = self._advance()

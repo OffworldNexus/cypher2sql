@@ -29,7 +29,10 @@ Before the AST, the front-end checks `len(.strings) == len(.interpolations) + 1`
 Stages are pure functions over frozen, slotted dataclasses dispatched with `match`; `a AND b AND c` parses to n-ary nodes and every recursive descent is counted, so tree depth is ≤ `max_nesting`.
 
 - **AST** (`_ast.py`), each node has `span: Span` (0-based `[start, end)`): `Query(clauses)`; `Match(paths, where, optional)`,
-  `With(items, where, distinct)` (`WithItem(name, alias)` is one whole variable, optionally renamed), `Return(var, distinct)`,
+  `With(items, where, distinct)` (`WithItem(name, alias)` is one whole variable, optionally renamed),
+  `Return(var, distinct, order: OrderItem | None, skip: Page | None, limit: Page | None)`
+  (`OrderItem(var, direction: SortDirection)` is the one returned variable and `ASC`/`DESC`; `Page(keyword, value)`
+  holds an integer `Lit` or a `Param`, so a negative literal reaches the binder for its own refusal),
   `Create(paths)` (TCK fixtures only; binder rejects); `Path(elements)` of `NodePat(var,
   labels, props)` / `RelPat(var, types, direction, length, props)`, where `length` is a `Length(min, max, span)` hop
   bound (`max` is `None` for an open-ended `*a..`); expressions `Lit`, `Param`, `Var`, `Prop`, `Cmp`,
@@ -65,10 +68,13 @@ Stages are pure functions over frozen, slotted dataclasses dispatched with `matc
   `And`, `Or`, `Xor`, `Not`, `IsNull`, `Fold(guard, negated)`, `NullWhen(guard, operand)` (a pattern predicate
   over a missing optional variable), `Exists(body)`; literals and
   `$params` are `Value`s, `n:Label` is already `Const`, `And`/`Or` n-ary.
-- **Plan** (`_plan.py`): `Select(columns, table, alias, where)`; `where` = conjunction of `Conjunct` =
-  `SqlExpr | Exists | AnyOf | Walk`; `Exists(group)` is one correlated `EXISTS`, `AnyOf` the OR of alternative
-  bodies; `Recursive` (a typed CTE) and `UntypedWalk` (an untyped CTE over `WalkHop`
-  branches); `Walk = Recursive | UntypedWalk`; `Join(table, alias, on)`, `CrossJoin`; `SqlExpr` =
+- **Plan** (`_plan.py`): `Select(columns, table, alias, where, laterals=(), distinct=False, order=(), offset=None, limit=None)`.
+  `where` is a conjunction of `Conjunct` = `SqlExpr | Exists | AnyOf | Walk`; `Exists(group)` is one correlated
+  `EXISTS`, `AnyOf` the OR of alternative bodies; `Recursive` (a typed CTE) and `UntypedWalk` (an untyped CTE over
+  `WalkHop` branches); `Walk = Recursive | UntypedWalk`. `Projection(name, expr)` is one select-list expression
+  and the key name it returns; `OrderColumn(operand, descending)` is one `ORDER BY` operand (the target's key
+  columns in key order, a text key wrapped in `Collate`) and `offset`/`limit` are the bound page `Placeholder`s.
+  `Join(table, alias, on)`, `CrossJoin`; `SqlExpr` =
   `ColRef(alias, column)`, `Placeholder(value_index, pg_type, array=False)`, operators, `Bool`,
   `CaseNull(guard, value)`, `AnyEq(column, values: Placeholder)` (membership in one bound array),
   `StringCall(op, column, operand)`, `Regex(column, pattern, negated=False)`;
@@ -285,6 +291,21 @@ declared and an optional pattern merely *used* is fine.
   Column vs column: `=`/ordering add `AND (a <> 'NaN' OR b IS NULL) AND (b <> 'NaN' OR a IS NULL)`, `<>`
   adds `OR (a = 'NaN' AND b IS NOT NULL) OR (b = 'NaN' AND a IS NOT NULL)`; these NULL cases stay NULL.
   `'NaN'` is `Const(NAN)` text.
+- **Ordering and paging:** `ORDER BY v` orders by the target's key columns, in key order, and `DESC` sets the
+  direction on every one of them (a composite key reverses as a whole). A text key is a `Collate` operand for
+  both the `ORDER BY` and, under `SELECT DISTINCT`, the select list: PostgreSQL requires every distinct order
+  expression to appear in the select list, and decorating only the order side would hide the column from that
+  check. `DISTINCT` therefore dedupes the key list first, and the order and the page apply to that list. A key
+  column declared as a `str` property is emitted `COLLATE "C"` — code-point order, the same rule a string
+  comparison follows — and a key column no property declares has no declared type, so its column's collation
+  decides. `SKIP`/`LIMIT` are never inlined: each is one `%s::bigint` placeholder, in
+  `OFFSET` then `FETCH FIRST … ROWS ONLY` (so `params` follows the query's own `SKIP` then `LIMIT`).
+  PostgreSQL's `FETCH FIRST` grammar takes only a `c_expr`, which a cast is not, so that one placeholder is
+  parenthesised; `OFFSET` takes a full expression and is not. A positive literal above `2^63-1` is refused at
+  parse with `CypherSyntaxError` naming `SKIP`/`LIMIT`, a negative literal at bind, a non-int, negative or
+  out-of-int64 `$param` raises `ParameterError` naming the parameter, and `LIMIT 0` is a valid (empty) page — no
+  `Limits` field is involved, because the bound is int64 itself. Without `ORDER BY`, a page is legal and
+  PostgreSQL's row choice is not deterministic, which the docs state rather than hide.
 - **Format:** keywords upper case; one clause per line; `AND` continuation indented two spaces; an `EXISTS (`
   body indented two more, `)` aligned. Same input → byte-identical text (no set/dict dependence; schema order
   = declaration order).
@@ -374,7 +395,7 @@ in_scope_floor = 54   # must equal the number of "in" entries; lowering it needs
 | `write-query` | the query mutates (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`) | no |
 | `projection` | returns anything but one node variable (properties, relationships, paths, several columns) | no |
 | `aggregation` | depends on aggregates (`count`, `collect`, …) | not in 0.1.0 |
-| `ordering-paging` | depends on `ORDER BY`, `SKIP`, `LIMIT` | no (keys are a set) |
+| `ordering-paging` | an `ORDER BY`, `SKIP` or `LIMIT` the compiler does not support: inside `WITH`, ordering by a property, another variable or an expression, or a page combined with an out-of-scope projection | only when the query is otherwise in scope; query-level `ORDER BY v`, `SKIP` and `LIMIT` after `RETURN` compile, and the set comparison ignores order |
 | `unsupported-clause` | `UNWIND`, `UNION`, `CALL`, `FOREACH`, procedures and a named path (`MATCH p = …`) are not in 0.1.0. A second `MATCH`, `OPTIONAL MATCH` and `WITH` compile, so an *error-expecting* query using them is here only because its TCK detail is one we cannot reproduce (see [Compile-error expectations](#compile-error-expectations)); a query that also needs an out-of-scope feature (an aggregate, ordering, a write, an unsupported setup) lands in that category. Typed and untyped open-ended `*`/`*a..` are compiled, so they are not such constructs. A query that returns something other than one node variable is `projection` even when it also has one of those, e.g. `MATCH (a)-[r*1..1]->(b) RETURN r` | no while the detail is unverifiable |
 | `unsupported-expression` | functions/operators outside our expression language that 0.1.0 does not promise (temporal, maps, `CASE`, comprehensions, type conversion, a label test on an already-bound variable inside a pattern predicate), and an *error-expecting* scenario on a promised form whose expected error is never reached (the construct is not compiled, or the binder reports a different compile-time error first). A row-returning query using one of the promised features is `planned` | no while the construct is uncompiled |
 | `regex-dialect` | a `=~` scenario whose expected answer only Java's regular-expression engine gives; PostgreSQL matches with POSIX ARE, which is a different dialect | no; hand-set only, never emitted by the classifier |
@@ -432,6 +453,14 @@ Promotions are recorded here as they land. The list/string slice took the floor 
 String10 [1]–[3], [6], [7], [9] and String11 [1]–[2] — 20 scenarios, all row-returning, so
 none needed a compile-error detail. Its `=~` reclassification list is empty: String13 and
 String14 are empty feature stubs, so no scenario had to move to `regex-dialect`.
+
+The query-level ordering/page slice took the floor from 54 to 56 with `ReturnSkipLimit1 [4]`
+(`SKIP 0`) and `ReturnSkipLimit2 [3]` (`LIMIT 0`), both row-returning, so neither needed a
+compile-error detail; the set comparison cannot see order, and these two pin syntax and the empty
+page rather than an ordering. Every other ordering-paging row stays out: most order by a property
+or an expression, page inside `WITH`, project a property or an aggregate, or expect a compile-time
+error whose detail (`NonConstantExpression`, `NegativeIntegerArgument`, `InvalidArgumentType`) the
+runner has no honest predicate for.
 
 A scenario that expects a compile-time error is `in` or `planned` only when both its `Type` and its
 `Detail` are in the two tables below (`test_every_running_error_expectation_is_verifiable` covers

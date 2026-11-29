@@ -27,11 +27,13 @@ Schema(*, nodes: Iterable[NodeType], edges: Iterable[EdgeType] = (), limits: Lim
 Schema.to_sql(cypher: str | Template, params: Mapping[str, object] | None = None) -> SQLQuery
 ```
 `Schema(...)` validates every declaration, raising `SchemaError` on the first problem; it copies every declaration at construction, then is immutable and thread-safe.
-`to_sql` is pure (no database access; same input, byte-identical SQL) and raises a `QueryError` subclass when it cannot compile; the query ends in `RETURN [DISTINCT] v`, the keys of every matching row of `v`'s table, each once, unordered.
+`to_sql` is pure (no database access; same input, byte-identical SQL) and raises a `QueryError` subclass when it cannot compile; the query ends in
+`RETURN [DISTINCT] v [ORDER BY v [ASC|DESC]] [SKIP operand] [LIMIT operand]` — the keys of every matching row of `v`'s
+table, each once. The result is **unordered** unless the query orders it.
 
 `params` supplies `$name` values (extras ignored). A `$param` must fit the property's declared type
 ([table](#node-and-column)), so PostgreSQL never rejects or echoes it; a missing one raises `ParameterError` naming
-`$name`, a misfit one naming `$name` and the declared type, never the value; the one exception is a label/type selector, whose rejected text is echoed so the message can name the declaration it should have been. A caller `$param` of another non-numeric type is
+`$name`, a misfit one naming `$name` and the declared type, never the value; the one exception is a label/type selector, whose rejected text is echoed so the message can name the declaration it should have been. A `SKIP`/`LIMIT` parameter is an `int` (not `bool`) in 0 … 2⁶³−1 and binds as `%s::bigint`; a negative, oversized or non-`int` one raises `ParameterError` naming it, never its value. A caller `$param` of another non-numeric type is
 rejected (a silently empty result is a bug); `c.country = 5` is false (null when `country` is null), `<>` true on non-null
 and null on null, ordering with a different type is null, so `NOT` skips only the NULL row; NaN compares false (`<>`: true)
 whether the NaN is in the column or the value. Cypher's `int` and `float` are one domain for a *value* compared
@@ -48,6 +50,51 @@ against the neighbouring double (`rating < 9007199254740993` emits `"rating" <= 
 Same-type numeric pairs (`int`/`int`, `float`/`float`, `Decimal`/`Decimal`) and `int` versus `Decimal`
 compare exactly in PostgreSQL; a `float` property never compares with an `int` or `Decimal` property in
 0.1.0 (see [Mixing property types](#mixing-property-types)). Values never enter Cypher text: use `$param`.
+
+### Ordering and paging
+`ORDER BY v` orders the returned variable's key columns, in key order; a bare item is ascending and `DESC`
+reverses every key column, so `ORDER BY o DESC` on a composite key sorts by all of them, each reversed. The
+result is unordered unless the query says otherwise; `ORDER BY` on anything but the returned variable — a
+property (`ORDER BY o.id`), another variable or an expression — raises `UnsupportedCypherError` with a hint,
+because the result is a key set, not a projection.
+
+`SKIP` and `LIMIT` take an integer literal or a `$param`, and either binds as one `%s::bigint` parameter:
+`SKIP` becomes `OFFSET`, `LIMIT` becomes `FETCH FIRST … ROWS ONLY`, and neither value ever enters the SQL
+text. Both are allowed without `ORDER BY`; the rows PostgreSQL then picks (and drops) are not deterministic.
+`LIMIT 0` returns no row. A negative or out-of-`bigint` literal is a `CypherSyntaxError` naming
+`SKIP`/`LIMIT`; a negative, out-of-`bigint` or non-`int` `$param` is a `ParameterError` naming the
+parameter and never its value.
+
+`DISTINCT` dedupes the key list first, then the order applies to the final keys, and `SKIP`/`LIMIT` page
+that ordered, deduplicated list. A key column declared as a `str` property orders by code point
+(`COLLATE "C"`, the same rule string comparisons follow), and is projected as that same collated
+expression so `SELECT DISTINCT` and its `ORDER BY` agree; a key column you did not declare as a property
+has no declared type, so its own column collation decides.
+```python
+q = shop.to_sql(
+    "MATCH (c:Customer)-[:PLACED]->(o:Order) RETURN o ORDER BY o DESC SKIP $skip LIMIT $limit",
+    {"skip": 10, "limit": 5},
+)
+print(q.sql)
+print(q.params, q.columns)
+```
+```text output
+SELECT n2."id"
+FROM "order" AS n2
+WHERE EXISTS (
+  SELECT 1
+  FROM "customer" AS n1
+  WHERE n2."customer_id" = n1."id"
+)
+ORDER BY n2."id" DESC
+OFFSET %s::bigint
+FETCH FIRST (%s::bigint) ROWS ONLY
+(10, 5) ('id',)
+```
+`OFFSET` is written before `FETCH FIRST`, so `q.params` follows the query's own `SKIP` then `LIMIT`
+order; PostgreSQL's `FETCH FIRST` takes only a `c_expr`, so the cast is parenthesised there. `OFFSET`
+takes a full expression and carries none. Both clauses are `%s::bigint`: a page value is a bound
+parameter like every other value.
 
 ### Mixing property types
 A `float` property never compares with an `int` or `Decimal` property in 0.1.0 (PostgreSQL rounds the pair
@@ -259,7 +306,18 @@ bound itself was refused, not satisfied by no path.
 `WHERE` over `n.prop` and `r.prop` with `= <> < <= > >=`, `IN`, `STARTS WITH`, `ENDS WITH`,
 `CONTAINS`, `=~`, `AND OR XOR NOT`, `IS [NOT] NULL`, `n:Label`;
 literals; `$params` (a value, or a declared label or type as a selector); t-string interpolations;
-`RETURN [DISTINCT] v`.
+`RETURN [DISTINCT] v [ORDER BY v [ASC|DESC]] [SKIP operand] [LIMIT operand]`.
+
+`ORDER BY` names the returned variable alone — a property, another variable or an expression raises
+`UnsupportedCypherError` with a hint — and orders by its key columns in key order; `DESC` reverses every
+one of them. `SKIP` and `LIMIT` each take an integer literal or a `$param`, bound as `%s::bigint`: a
+negative or out-of-`bigint` literal is a `CypherSyntaxError` naming the clause, a negative, oversized
+or non-`int` `$param` is a `ParameterError` naming the parameter and never its value, and `LIMIT 0` is
+valid. Both clauses are
+allowed without `ORDER BY`, which makes the chosen rows non-deterministic. `DISTINCT` dedupes the keys
+first, then the order and the page apply to the final list. A key column declared as a `str` property
+orders by code point (`COLLATE "C"`); a key column not declared as a property has no declared type, so
+its column's collation decides. See [Ordering and paging](#ordering-and-paging).
 
 `IN` tests a property against a list: `n.prop IN ['a', 'b']` or `n.prop IN $list`. A property
 list compiles to one bound array, `n."prop" = ANY(%s::text[])`, cast to the property's type. An

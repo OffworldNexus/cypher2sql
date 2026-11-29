@@ -61,12 +61,48 @@ class With:
     span: Span
 
 
+class SortDirection(StrEnum):
+    """Which way `ORDER BY` sorts: ascending unless the query writes `DESC`."""
+
+    ASC = "ascending"
+    DESC = "descending"
+
+
+@dataclass(frozen=True, slots=True)
+class Page:
+    """One `SKIP`/`LIMIT` operand: an integer literal or one `$param` value.
+
+    `keyword` is `SKIP` or `LIMIT` as written, so a bind error names the clause it belongs to.
+    The operand is structure, never SQL text: both kinds bind as one `bigint` parameter.
+    """
+
+    keyword: str
+    value: Lit | Param
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class OrderItem:
+    """`ORDER BY var [ASC|DESC]`: the returned variable, whose key columns decide the order."""
+
+    var: Name
+    direction: SortDirection
+    span: Span
+
+
 @dataclass(frozen=True, slots=True)
 class Return:
-    """`RETURN [DISTINCT] var`; the variable names the table whose keys come back."""
+    """`RETURN [DISTINCT] var [ORDER BY var [ASC|DESC]] [SKIP operand] [LIMIT operand]`.
+
+    The variable names the table whose keys come back; `order` is only ever that variable, so a
+    plan orders by its key columns (composite keys included, in key order).
+    """
 
     var: Name
     distinct: bool
+    order: OrderItem | None
+    skip: Page | None
+    limit: Page | None
     span: Span
 
 

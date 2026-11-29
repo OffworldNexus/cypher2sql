@@ -133,9 +133,10 @@ def test_an_unsupported_clause_carries_its_own_span() -> None:
 
     assert type(error) is UnsupportedCypherError
     assert str(error) == (
-        "ORDER BY is not supported yet (line 1, column 29)\n"
+        "ordering by a property is not supported yet (line 1, column 38)\n"
         "  MATCH (c:Customer) RETURN c ORDER BY c.name\n"
-        "                              ^^^^^"
+        "                                       ^^^^^^\n"
+        "hint: the result is a key set: order by the variable RETURN names, e.g. ORDER BY o"
     )
 
 

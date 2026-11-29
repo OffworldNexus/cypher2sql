@@ -31,8 +31,10 @@ from ._plan import (
     Nan,
     Not,
     Or,
+    OrderColumn,
     Parity,
     Placeholder,
+    Projection,
     Recursive,
     Regex,
     Select,
@@ -70,15 +72,17 @@ def emit(select: Select, values: tuple[object, ...]) -> SQLQuery:
     """Render one `SELECT`, collecting each value as its placeholder is written."""
     emitter = _Emitter(values)
     keyword = "SELECT DISTINCT" if select.distinct else "SELECT"
-    lines = [f"{keyword} {', '.join(emitter.column(column) for column in select.columns)}"]
+    lines = [f"{keyword} {', '.join(emitter.projection(item) for item in select.columns)}"]
     lines.append(f"FROM {quote_ident(select.table)} AS {select.alias}")
     for lateral in select.laterals:
         lines.extend(emitter.lateral(lateral, 0))
     lines.extend(emitter.where(select.where, 0))
+    lines.extend(emitter.order(select.order))
+    lines.extend(emitter.page(select.offset, select.limit))
     return SQLQuery(
         sql="\n".join(lines),
         params=tuple(emitter.params),
-        columns=tuple(column.column for column in select.columns),
+        columns=tuple(item.name for item in select.columns),
     )
 
 
@@ -92,6 +96,10 @@ class _Emitter:
     def column(self, column: ColRef) -> str:
         return f"{column.alias}.{quote_ident(column.column)}"
 
+    def projection(self, item: Projection) -> str:
+        """One select-list expression; the name it returns is decided by the planner."""
+        return self.expression(item.expr, 0)
+
     # ---------------------------------------------------------------- clauses
 
     def where(self, conjuncts: tuple[Conjunct, ...], indent: int) -> list[str]:
@@ -101,6 +109,39 @@ class _Emitter:
         pad = " " * indent
         lines = [f"{pad}WHERE {self.conjunct(conjuncts[0], indent)}"]
         lines.extend(f"{pad}  AND {self.conjunct(item, indent + 2)}" for item in conjuncts[1:])
+        return lines
+
+    def order(self, order: tuple[OrderColumn, ...]) -> list[str]:
+        """`ORDER BY` every key operand, each `DESC` when the query reversed the key.
+
+        An operand is the same expression the select list projects, so a `SELECT DISTINCT` and
+        its `ORDER BY` always agree. A text key is a `Collate` node ordered by code point, the
+        same rule a string comparison follows; a key with no declared type keeps its collation.
+        """
+        if not order:
+            return []
+        operands: list[str] = []
+        for item in order:
+            operand = self.expression(item.operand, 0)
+            if item.descending:
+                operand += " DESC"
+            operands.append(operand)
+        return ["ORDER BY " + ", ".join(operands)]
+
+    def page(self, offset: Placeholder | None, limit: Placeholder | None) -> list[str]:
+        """`OFFSET`/`FETCH FIRST`, each a bound `bigint`; never a number from the query text.
+
+        `OFFSET` is written first, so the parameter order follows the query's own `SKIP` then
+        `LIMIT`. PostgreSQL's `FETCH FIRST` takes only a `c_expr`, which a cast is not, so the
+        placeholder is parenthesised there (`FETCH FIRST (%s::bigint) ROWS ONLY`); `OFFSET` takes a
+        full expression and needs none. Both clauses are valid without an `ORDER BY`; the row
+        choice is then PostgreSQL's.
+        """
+        lines: list[str] = []
+        if offset is not None:
+            lines.append(f"OFFSET {self.expression(offset, 0)}")
+        if limit is not None:
+            lines.append(f"FETCH FIRST ({self.expression(limit, 0)}) ROWS ONLY")
         return lines
 
     def conjunct(self, expr: Conjunct, indent: int) -> str:

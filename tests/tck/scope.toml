@@ -11,7 +11,7 @@
 # else in this file are not preserved by the next run.
 
 [ratchet]
-in_scope_floor = 54
+in_scope_floor = 56
 
 ["clauses/call/Call1.feature"]
 "[1] Standalone call to procedure that takes no arguments and yields no results" = "setup-unsupported"
@@ -848,7 +848,7 @@ in_scope_floor = 54
 "[1] Start the result from the second row" = "ordering-paging"
 "[2] Start the result from the second row by param" = "ordering-paging"
 "[3] SKIP with an expression that does not depend on variables" = "setup-unsupported"
-"[4] Accept skip zero" = "ordering-paging"
+"[4] Accept skip zero" = "in"
 "[5] SKIP with an expression that depends on variables should fail" = "ordering-paging"
 "[6] Negative parameter for SKIP should fail" = "runtime-error"
 "[7] Negative SKIP should fail" = "ordering-paging"
@@ -860,7 +860,7 @@ in_scope_floor = 54
 ["clauses/return-skip-limit/ReturnSkipLimit2.feature"]
 "[1] Limit to two hits" = "unsupported-clause"
 "[2] Limit to two hits with explicit order" = "ordering-paging"
-"[3] LIMIT 0 should return an empty result" = "ordering-paging"
+"[3] LIMIT 0 should return an empty result" = "in"
 "[4] Handle ORDER BY with LIMIT 1" = "ordering-paging"
 "[5] ORDER BY with LIMIT 0 should not generate errors" = "ordering-paging"
 "[6] LIMIT with an expression that does not depend on variables" = "setup-unsupported"

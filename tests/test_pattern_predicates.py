@@ -788,10 +788,10 @@ def test_a_comparison_brackets_a_case_expression_operand() -> None:
     """
     from cypher2sql._emit import emit
     from cypher2sql._ir import ConstValue, Op
-    from cypher2sql._plan import Bool, CaseNull, Cmp, ColRef, Select
+    from cypher2sql._plan import Bool, CaseNull, Cmp, ColRef, Projection, Select
 
     case = CaseNull(Bool(ConstValue.TRUE), Bool(ConstValue.FALSE))
-    columns = (ColRef("n1", "id"),)
+    columns = (Projection("id", ColRef("n1", "id")),)
 
     compared = emit(
         Select(columns, "customer", "n1", (Cmp(Op.NE, case, Bool(ConstValue.TRUE)),)), ()
