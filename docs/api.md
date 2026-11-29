@@ -428,7 +428,18 @@ single-relationship `--`, emitted as OR-of-`EXISTS`; no path at all is a `Cypher
 foreign keys that would relate them (a longer path, or more than `max_inferred_paths` equally short paths —
 declare an `Edge` or raise the limit — is a `LimitExceededError`).
 
-Before 0.1.0: writes and other projections are not planned.
+### Not supported in 0.1.0
+Each construct below is valid Cypher that this compiler refuses with `UnsupportedCypherError` and a
+hint, never a bare syntax error; the alternative is usually one query away.
+
+| You write | Why it cannot compile | Do this instead |
+|---|---|---|
+| `RETURN count(*)`, `RETURN sum(o.total)` | the result is a key set, not a number | return the node variable and count its keys around the SQL (`len(rows)`, `SELECT count(*) FROM (...)`) |
+| `UNWIND $rows AS row` | `UNWIND` emits rows, not one node type's keys | filter a property with `IN` — a list literal or one list `$param` — or compile one query per value |
+| `RETURN p[0]`, `RETURN size(p.sku)` | a key set has no elements or length | return the variable; read the pieces you need alongside its keys |
+| a list literal or a list/pattern comprehension in `RETURN` | it builds a value, and the result is keys | ask a pattern question with a pattern predicate or `EXISTS { MATCH ... }` in `WHERE`, then return the variable |
+| `WITH *` | `WITH` keeps exactly the variables you list | name them: `WITH a, b` |
+| `CREATE`, `MERGE`, `SET`, `DELETE`; `RETURN *`, `RETURN n.name`, `RETURN n, m` | the compiler reads one node type's keys: it never writes and makes no projection | `RETURN` the node variable alone; run writes with your own SQL |
 
 ## Errors
 ```text

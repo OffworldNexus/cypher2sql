@@ -375,6 +375,47 @@ def test_returning_several_values_is_unsupported() -> None:
         parse_query("MATCH (c:Customer) RETURN c, c")
 
 
+@pytest.mark.parametrize(
+    ("text", "reason", "written", "hint"),
+    [
+        (
+            "MATCH (p:Product) RETURN count(*)",
+            "aggregation is not supported yet",
+            "count(",
+            "return the variable; its key columns are selected for you",
+        ),
+        (
+            "MATCH (p:Product) RETURN size(p.sku)",
+            "a function call is not supported yet",
+            "size(",
+            "return the variable; its key columns are selected for you",
+        ),
+        (
+            "MATCH (p:Product) RETURN p[0]",
+            "list indexing is not supported yet",
+            "p[",
+            "return the variable; its key columns are selected for you",
+        ),
+        (
+            "MATCH (p:Product) RETURN [x IN [1, 2] WHERE x > 1]",
+            "returning a list or a comprehension is not supported yet",
+            "[",
+            "ask the question with a pattern predicate or EXISTS { MATCH ... } in WHERE; "
+            "then return the variable",
+        ),
+    ],
+)
+def test_a_returned_value_that_is_not_a_variable_is_unsupported_with_a_teaching_hint(
+    text: str, reason: str, written: str, hint: str
+) -> None:
+    with pytest.raises(UnsupportedCypherError) as caught:
+        parse_query(text)
+
+    assert caught.value.reason == reason
+    assert caught.value.span == (text.index(written), text.index(written) + len(written))
+    assert caught.value.hint == hint
+
+
 # ---------------------------------------------------------------- limits
 
 

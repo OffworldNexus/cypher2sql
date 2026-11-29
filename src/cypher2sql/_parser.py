@@ -117,6 +117,11 @@ _AGGREGATE_FUNCTIONS = frozenset(
 _WITH_ITEM_HINT = "WITH keeps whole variables: list them, optionally renaming one with AS"
 _WITH_ORDER_HINT = "filter with WHERE instead; a key set has no order or page in this compiler"
 _ORDER_HINT = "the result is a key set: order by the variable RETURN names, e.g. ORDER BY o"
+_RETURN_VALUE_HINT = "return the variable; its key columns are selected for you"
+_RETURN_COMPREHENSION_HINT = (
+    "ask the question with a pattern predicate or EXISTS { MATCH ... } in WHERE; "
+    "then return the variable"
+)
 _PAGE_HINT = "write an integer literal or a $parameter, e.g. SKIP 10 or LIMIT $limit"
 _CLAUSE_ORDER_HINT = "write RETURN v ORDER BY v SKIP n LIMIT n, in that order"
 _ORDERING_CLAUSES = frozenset({"ORDER", "SKIP", "LIMIT"})
@@ -415,8 +420,35 @@ class _Parser:
             distinct = True
         if self._peek().kind is TokenKind.STAR:
             raise self._unsupported(self._peek(), "RETURN *")
+        if self._peek().kind is TokenKind.LBRACKET:
+            opening = self._peek()
+            raise UnsupportedCypherError(
+                "returning a list or a comprehension is not supported yet",
+                query=self._query,
+                span=opening.span,
+                hint=_RETURN_COMPREHENSION_HINT,
+            )
         var = self._name("a variable")
         trailing = self._peek()
+        if trailing.kind is TokenKind.LPAREN:
+            feature = (
+                "aggregation" if var.text.upper() in _AGGREGATE_FUNCTIONS else "a function call"
+            )
+            raise UnsupportedCypherError(
+                f"{feature} is not supported yet",
+                query=self._query,
+                span=(var.span[0], trailing.span[1]),
+                hint=_RETURN_VALUE_HINT,
+            )
+        if trailing.kind is TokenKind.LBRACKET:
+            # `p[0]` and `p[0..2]`: a key set has no elements, so indexing is refused here
+            # rather than falling through to the trailing-token syntax error.
+            raise UnsupportedCypherError(
+                "list indexing is not supported yet",
+                query=self._query,
+                span=(var.span[0], trailing.span[1]),
+                hint=_RETURN_VALUE_HINT,
+            )
         if trailing.kind is TokenKind.DOT:
             self._advance()
             property_name = self._name("a property name")

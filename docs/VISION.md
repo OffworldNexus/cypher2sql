@@ -67,11 +67,15 @@ architect, issue-tracked):
 
 There is one release target at a time, and it must be genuinely usable: no demo or "foundation"
 releases. **0.1.0** is the working library: schema protocol, `MATCH`/`WHERE`/`RETURN`,
-`OPTIONAL MATCH`, `WITH`, bounded variable-length paths, `EXISTS`, lists and string predicates,
-TCK adapter with every scenario accounted for, hardening and limits, and PyPI packaging.
+query-level `ORDER BY`/`SKIP`/`LIMIT`, `OPTIONAL MATCH`, `WITH`, bounded and unbounded
+variable-length paths, pattern predicates / `EXISTS`, lists/`IN`, string predicates and POSIX
+`=~`, TCK adapter with every scenario accounted for, hardening and limits, and PyPI packaging.
 Anything after that is driven by real usage and human-filed issues.
 
 ## Out of scope (for now)
 
 Writes (CREATE/MERGE/SET/DELETE as user queries), returning anything other than one node's
 primary keys, other SQL dialects, runtime schema introspection, a query-execution layer.
+Inside 0.1.0 the compiler also refuses, with `UnsupportedCypherError`: aggregation/`count()`,
+`UNWIND`, list indexing/`size()`, list and pattern comprehensions, `WITH *`, and writes or other
+projections; the [API reference](api.md#not-supported-in-010) gives each one's alternative.
