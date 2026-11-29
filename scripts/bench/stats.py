@@ -1,8 +1,8 @@
 """Percentiles over every timed run — never a minimum, never a cherry-picked sample.
 
-`summarize` reports p50 and p95 of the whole sample with linear interpolation between ranks
-(the default of `numpy.percentile`), and the number of runs it saw, so a table can never be read
-as more than it is.
+`summarize` keeps every timing it saw, in run order, alongside p50 and p95 of the whole sample
+with linear interpolation between ranks (the default of `numpy.percentile`), and the number of
+runs it saw, so a table can never be read as more than it is and a chart can plot the raw runs.
 """
 
 from __future__ import annotations
@@ -33,11 +33,17 @@ def percentile(values: Sequence[float], fraction: float) -> float:
 
 @dataclass(frozen=True, slots=True)
 class Summary:
-    """One timing sample: its size, its median and its 95th percentile, in milliseconds."""
+    """One timing sample: its size, its raw runs, its median and its 95th percentile.
+
+    `samples_ms` is every timed run after the discarded warm-ups, in run order and never sorted,
+    filtered or truncated; `p50_ms` and `p95_ms` are computed from those exact numbers, so the
+    artifact can be re-derived from its own samples.
+    """
 
     runs: int
     p50_ms: float
     p95_ms: float
+    samples_ms: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,11 +73,17 @@ def median(values: Sequence[float]) -> float:
 
 
 def summarize(values: Sequence[float]) -> Summary:
-    """p50/p95 of a sample of wall-clock seconds, in milliseconds, over every run."""
+    """p50/p95 of a sample of wall-clock seconds, in milliseconds, over every run.
+
+    Seconds become milliseconds once, before the percentiles, so the published figures are
+    recomputable from `samples_ms` and no run is dropped on the way.
+    """
     if not values:
         raise ValueError("summarize of an empty sample")
+    samples = tuple(value * 1_000 for value in values)
     return Summary(
-        runs=len(values),
-        p50_ms=percentile(values, 0.50) * 1_000,
-        p95_ms=percentile(values, 0.95) * 1_000,
+        runs=len(samples),
+        p50_ms=percentile(samples, 0.50),
+        p95_ms=percentile(samples, 0.95),
+        samples_ms=samples,
     )

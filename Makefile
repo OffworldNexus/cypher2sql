@@ -1,5 +1,5 @@
 # Release steps (version bump, CHANGELOG, gates, wheel smoke) live in docs/release.md.
-.PHONY: check fmt lint types test tck check-py314 docs docs-check bench bench-check
+.PHONY: check fmt lint types test tck check-py314 docs docs-check bench bench-check charts
 
 UV := uv run --frozen
 # 3.14 lives under `.cache/` (gitignored), next to the PostgreSQL cluster, not at the repo root.
@@ -36,9 +36,16 @@ docs-check:
 # Both bench targets need Docker: they start a `neo4j:5-community` container pinned by index
 # digest, which means a network pull the first time. `make bench` loads the same shop into
 # PostgreSQL (a private throwaway cluster unless PGBENCH_DSN names one) and Neo4j at 2,000 and
-# 200,000 orders, times six shapes on both and prints the table `docs/performance.md` publishes.
+# 200,000 orders, times six shapes on both, writes `scripts/bench/bench.json` with every raw
+# sample, and regenerates the SVGs `docs/assets/charts/` publishes from that artifact.
 bench:
 	$(UV) python -m scripts.bench
+	$(UV) python -m scripts.bench.charts
+
+# The charts alone: read the tracked artifact and rewrite `docs/assets/charts/`. Deterministic,
+# Docker-free, so a documentation change never needs a re-measurement to redraw a figure.
+charts:
+	$(UV) python -m scripts.bench.charts
 
 # The equality gate alone: the small dataset, both engines, every shape's keys compared.
 bench-check:

@@ -1,30 +1,71 @@
-# Performance: what a compiled query costs
-Compiling is pure Python over your declarations; running the result is one parameterized `SELECT`. This page records both for four representative query shapes on a real shop database — the recursive walk measured once with the target unpinned and once with it pinned — and states the plan properties the emitted SQL relies on. [Against Neo4j](#against-neo4j) at the end loads the same shop into a real graph database and measures six query kinds side by side, plus the one-time load each engine paid to get the rows in. Numbers move with hardware and cache warmth — the commands below and the invariants in `tests/test_explain.py` are the contract, the table is one honest sample.
+# Performance: compiled Cypher on PostgreSQL against Neo4j
 
-Two things are *pinned* below, and they are unrelated: a text comparison is **code-point pinned** when the emitted SQL adds `COLLATE "C"` (see [the collation trap](#the-collation-trap)), while a recursive walk is **pinned** when a key filter fixes its target and **unpinned** when the target is left open. The *pinned image* in the Neo4j section is the container digest — nothing to do with either.
+Six shop query shapes and a one-time load, measured on identical rows on both engines on 2026-11-29.
 
-## Build the fixture
-The fixture is the tutorial's shop at scale. The `tests.*` imports and the module command below need a repo checkout: the sdist ships the library and its docs, not the test suite. One command builds it in a scratch database and prints the table on this page — it drops and recreates its six tables, so point it somewhere disposable:
-```bash
-createdb shop_perf
-PGDATABASE=shop_perf uv run python -m tests.perf_fixture
-```
-The builder is also importable, which is how that command, this page and the test share it:
-```python
-import psycopg
-from tests.perf_fixture import SIZES, build_fixture
+**Up to 17.1× faster than Neo4j; median 6.1× across six query shapes; geometric mean 5.5×.** Every comparison is end-to-end, on the same dataset, with the same keys and filter properties indexed on both sides.
 
-conn = psycopg.connect(autocommit=True)
-build_fixture(conn)
-print(", ".join(f"{table} {count:,}" for table, count in SIZES.items()))
-```
-```text title="output"
-customer 10,000, order 50,000, order_line 100,000, product 10,000, review 20,000, substitute 20,000
-```
-`build_fixture` creates the tutorial's tables through `tests/_shop.py` and `tests/ddl.py`, loads deterministic rows with `generate_series`, creates the indexes the shapes need, and runs `ANALYZE`, so the planner works from real statistics rather than guesses.
+**One-time load of the same 603,500 rows: 8.781 s in PostgreSQL against 26.786 s for Neo4j (3.1×), and no migration at all for PostgreSQL.**
 
-## The four shapes
-- **Simple match, selective filter** — `MATCH (c:Customer {country: $country}) RETURN c`: one table, one equality. The emitted query is the whole story:
+![Box plots comparing PostgreSQL and Neo4j: upper panel end-to-end read queries (ms, log scale), lower panel one-time raw load in seconds (s, log scale); lower is better, and every Neo4j figure includes its HTTP round trip](assets/charts/combined.svg)
+
+*Upper panel: end-to-end read queries (ms, log scale). Lower panel: one-time raw load in seconds (s, log scale). Lower is better, and every Neo4j figure includes its HTTP round trip. [Method and caveats](#methodology).*
+
+## The numbers
+
+All figures are milliseconds as p50 / p95 over 25 timed runs; lower is better.
+
+| Shape (rows) | PostgreSQL end-to-end (ms, p50/p95) | Neo4j end-to-end (ms, p50/p95) |
+|---|---|---|
+| 1. Single hop (400) | 1.027 / 1.294 | 8.712 / 9.770 |
+| 2. Join-table hop (1) | 0.813 / 1.153 | 2.705 / 3.619 |
+| 3. Products bought by one country (2,000) | 32.431 / 42.440 | 51.827 / 69.592 |
+| 4. Products within three hops of one customer (664) | 4.511 / 5.435 | 77.200 / 113.355 |
+| 5. Property filter (95) | 0.532 / 0.583 | 2.857 / 3.447 |
+| 6. Paging (20) | 0.377 / 0.473 | 2.542 / 3.252 |
+
+Each chart below isolates one shape. The dotted 1× line marks Neo4j's p50, so the PostgreSQL box can be read as its distance from that reference.
+
+**1. Single hop: one customer's orders (400 rows).**
+![Box plots for one customer's orders: PostgreSQL p50 1.03 ms, Neo4j p50 8.71 ms](assets/charts/shape-1.svg)
+PostgreSQL 1.027 ms p50 against Neo4j 8.712 ms — 8.5× faster; lower is better, and the dotted 1× line marks Neo4j's p50.
+
+**2. Join-table hop: an order's products with quantity ≥ 2 (1 row).**
+![Box plots for one order's products: PostgreSQL p50 0.81 ms, Neo4j p50 2.70 ms](assets/charts/shape-2.svg)
+PostgreSQL 0.813 ms p50 against Neo4j 2.705 ms — 3.3× faster; lower is better, and the dotted 1× line marks Neo4j's p50.
+
+**3. Inferred A–C–B: products bought by one country (2,000 rows).**
+![Box plots for products bought by one country: PostgreSQL p50 32.43 ms, Neo4j p50 51.83 ms](assets/charts/shape-3.svg)
+PostgreSQL 32.431 ms p50 against Neo4j 51.827 ms — 1.6× faster; lower is better, and the dotted 1× line marks Neo4j's p50.
+
+**4. Untyped walk: depth 3 from one customer (664 rows).**
+![Box plots for the depth-3 untyped walk: PostgreSQL p50 4.51 ms, Neo4j p50 77.20 ms](assets/charts/shape-4.svg)
+PostgreSQL 4.511 ms p50 against Neo4j 77.200 ms — 17.1× faster; lower is better, and the dotted 1× line marks Neo4j's p50.
+
+**5. Property filter: one category under a price bound (95 rows).**
+![Box plots for one category under a price bound: PostgreSQL p50 0.53 ms, Neo4j p50 2.86 ms](assets/charts/shape-5.svg)
+PostgreSQL 0.532 ms p50 against Neo4j 2.857 ms — 5.4× faster; lower is better, and the dotted 1× line marks Neo4j's p50.
+
+**6. Paging: 20 customers by key with SKIP/LIMIT (20 rows).**
+![Box plots for a 20-row page of customers: PostgreSQL p50 0.38 ms, Neo4j p50 2.54 ms](assets/charts/shape-6.svg)
+PostgreSQL 0.377 ms p50 against Neo4j 2.542 ms — 6.7× faster; lower is better, and the dotted 1× line marks Neo4j's p50.
+
+## What the multiplier is made of
+
+The timed PostgreSQL run is `Schema.to_sql(...)` plus `psycopg` execute and fetch over the local socket, so its samples include the compile; the compile-only table below isolates that share, 0.2–0.6 ms at p50 across the six shapes. Neo4j's own parse and plan happen inside its HTTP round trip, which its figures include.
+
+### Compile is not execution
+
+| Shape | Compile p50 (µs) | Compile p95 (µs) |
+|---|---|---|
+| 1. Single hop | 486 | 543 |
+| 2. Join-table hop | 603 | 668 |
+| 3. Products bought by one country | 511 | 556 |
+| 4. Products within three hops of one customer | 554 | 1,035 |
+| 5. Property filter | 357 | 386 |
+| 6. Paging | 218 | 237 |
+
+A compiled pattern is one plain `SELECT`. This is `MATCH (c:Customer {country: $country}) RETURN c` compiled:
+
 ```python
 from tests.perf_fixture import SHAPES
 
@@ -37,94 +78,106 @@ SELECT n1."id"
 FROM "customer" AS n1
 WHERE n1."country" COLLATE "C" = %s::text
 ```
-- **Two typed hops** — `MATCH (c:Customer {country: $country})-[:PLACED]->(:Order)-[:CONTAINS]->(p:Product) RETURN p`: the target in `FROM`, the rest of the path in one correlated `EXISTS`.
-- **Untyped, inferred, at the alternative cap** — `MATCH (c:Customer {country: $country})--(p:Product {sku: $sku}) RETURN p`: no single edge joins `:Customer` and `:Product`, so the compiler infers the shortest path and the schema used here declares 32 equally short ones — exactly [`max_inferred_paths`](api.md#limits). A 33rd is refused with a `LimitExceededError`.
-- **Recursive walk** — `MATCH (p:Product {sku: $sku})-[:SUBSTITUTE*1..3]->(alt:Product) RETURN alt`: `*1..3` stands for nine joins, above this schema's five-join [`max_pattern_size`](api.md#limits), so it compiles to one `WITH RECURSIVE` walk. The table measures it without a target filter and again with the target pinned, `MATCH (p:Product {sku: $sku})-[:SUBSTITUTE*1..3]->(alt:Product {sku: $to}) RETURN alt`.
 
-The declarations are the tutorial's: `SHOP` in `tests/_shop.py`, and the inferred-path and walk schemas with their two limits are `CAP_SHOP` and `SHELF` in `tests/perf_fixture.py`.
+Each win below comes from the plan, not from a different answer. The keys returned by both engines were identical on all six shapes.
 
-## Measured numbers
-All five rows were measured 2026-11-29 in one run against the fixture above — 10,000 customers, 50,000 orders, 100,000 order lines, 10,000 products, 20,000 reviews and 20,000 substitution rows — on an Intel Core i7-8700 at 3.20 GHz (6 cores / 12 threads; this run had 8 logical CPUs available) with 32 GiB of RAM, Linux 6.12, and **PostgreSQL 18.7** with database collation `en_US.UTF-8`, from one client, after a warm-up execution, with the server's default `work_mem`, JIT and parallelism settings. The emitted SQL pins a relationship join to code points whenever either key column is declared `str` (see [Strings and collation](api.md#strings-and-collation)); this run measured that pinned SQL. The shapes, names and plan properties in the last column are asserted on every run by `tests/test_explain.py`.
+- **Single hop.** The customer is a primary-key lookup and the orders are one `EXISTS` reached through `order_customer_id`; the answer is 400 keys.
+- **Join-table hop.** The order's two lines come from the `order_line` primary key `(order_id, product_sku)`, the quantity predicate is applied there, and `product_sku_c` fetches the surviving product.
+- **Inferred A–C–B.** The country filter, `order_customer_id` and the `order_line` key carry the chain. The 2,000 distinct products are the only wide step, which is why 32.431 ms is the smallest multiplier.
+- **Untyped walk.** Each recursive step looks the edge table up from the current frontier row by its own key columns, so the plan is an index-only scan per frontier row rather than a full read of every edge row; that is the 17.1×.
+- **Property filter.** The composite `product_category_price_c` index serves both the pinned category and the price bound.
+- **Paging.** The country index serves the filter, and only 20 keys are returned after `ORDER BY id` with `SKIP`/`LIMIT`.
 
-- **Compile** — `Schema.to_sql(...)` wall time, median of 5 calls, in microseconds.
-- **Planning / Execution** — median of 5 `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` runs, in milliseconds.
-- **Rows** — primary keys returned.
-- **Shared buffers** — shared blocks hit plus read for the whole query, taken from the plan root; a node's own counters already include its children's, so summing every node would count the same blocks many times.
+### Where Neo4j could still win
 
-| Shape | Compile (µs, median of 5) | Planning | Execution | Rows | Shared buffers | Plan (top of tree) |
-|---|---|---|---|---|---|---|
-| simple match, selective filter | 394 µs | 0.023 ms | 0.066 ms | 100 | 66 hit + 0 read | Bitmap Heap Scan → Bitmap Index Scan |
-| two typed hops (join tier) | 620 µs | 0.247 ms | 7.168 ms | 201 | 2,843 hit + 0 read | Hash Join → Seq Scan |
-| untyped inferred path, 32 alternatives (`max_inferred_paths`) | 2,536 µs | 5.035 ms | 0.221 ms | 1 | 15 hit + 0 read | Nested Loop → Index Only Scan |
-| recursive `[*1..3]` walk (`WITH RECURSIVE`) | 399 µs | 0.167 ms | 4.912 ms | 14 | 429 hit + 0 read | Nested Loop → Recursive Union → Nested Loop → Index Only Scan |
-| recursive walk, pinned target (`WITH RECURSIVE`) | 432 µs | 0.143 ms | 0.035 ms | 1 | 8 hit + 0 read | Nested Loop → Recursive Union → Nested Loop → Index Only Scan |
+On these six shapes Neo4j wins none at p50. The Neo4j figures at 2.542–2.857 ms sit at the roughly 3 ms HTTP floor, while PostgreSQL returns those answers in 0.377–0.813 ms, so those ratios measure the driver as much as the engine. A native graph engine still wins when traversal is the only work and the depth is far greater than three; that case is not measured here.
+
+### PostgreSQL only: compile, plan, execute
+
+These five rows are a separate, earlier measurement on the same host and the smaller shop fixture: 10,000 customers, 50,000 orders, 100,000 order lines, 10,000 products, 20,000 reviews and 20,000 substitution rows. They are not mixed into the Neo4j ratios above.
+
+Compile is the wall time of `Schema.to_sql(...)`, median of 5 calls. Execution and planning are the median of 5 `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` runs.
+
+| Shape (rows) | Compile (µs, median of 5) | Execution (ms, median of 5) |
+|---|---|---|
+| Simple match, selective filter (100) | 394 | 0.066 |
+| Two typed hops, join tier (201) | 620 | 7.168 |
+| Untyped inferred path, 32 alternatives (1) | 2,536 | 0.221 |
+| Recursive `[*1..3]` walk (14) | 399 | 4.912 |
+| Recursive walk, pinned target (1) | 432 | 0.035 |
+
+| Shape | Planning (ms, median of 5) | Shared buffers |
+|---|---|---|
+| Simple match, selective filter | 0.023 | 66 hit + 0 read |
+| Two typed hops, join tier | 0.247 | 2,843 hit + 0 read |
+| Untyped inferred path, 32 alternatives | 5.035 | 15 hit + 0 read |
+| Recursive `[*1..3]` walk | 0.167 | 429 hit + 0 read |
+| Recursive walk, pinned target | 0.143 | 8 hit + 0 read |
+
+Shared buffers are the root plan's blocks hit plus read; a node's counters already include its children's, so summing every node would count the same blocks many times.
+
+- **Selective match:** `Bitmap Heap Scan` → `Bitmap Index Scan`. The test fails if the shape stops being reached through an index that applies the pinned collation.
+- **Two typed hops:** one `Hash Join` over a `Seq Scan`. The target is read once because the emitted SQL keeps it in `FROM` and the correlated key inside `EXISTS`; the test accepts that scan only when the plan's own estimate expects at least half the table.
+- **Inferred path:** `Nested Loop` → `Index Only Scan`. The plan holds 32 sibling subplans with no nesting, so doubling the alternatives roughly doubles the plan rather than squaring it.
+- **Recursive walk:** one statement-level `WITH RECURSIVE`, one `Recursive Union`, one loop, whether or not the target key is pinned. The test asserts both rows and the emitted SQL is snapshot-tested.
+
+Compilation stays sub-millisecond except for the 32-alternative shape, where the emitted `OR EXISTS` list is 32 times the SQL. Execution is where the differences live, and they are plan differences, not SQL-text differences.
 
 Print the same table on your own server:
+
 ```python
+import psycopg
+from tests.perf_fixture import build_fixture
 from tests.perf_report import report
 
+conn = psycopg.connect(autocommit=True)
+build_fixture(conn)
 print(report(conn))
 ```
-Compilation is sub-millisecond except for the 32-alternative shape, where the emitted `OR EXISTS` list is 32 times the SQL: 394 µs to 2,536 µs across these rows. Execution is where the differences live, and they are plan differences, not SQL-text differences.
 
-## What the plans do — and what the test asserts
-- **The selective match is index-served.** `customer.country` is filtered through the expression index below; the plan is a bitmap index scan, no sequential scan. `tests/test_explain.py` fails if this shape stops being reached through an index that applies the pinned collation.
-- **The two-hop shape's `EXISTS` is a semi-join, not a per-row re-scan.** Its plan is one hashed semi-join whose hash is built once (`Actual Loops` = 1). Its target, `product`, is sequentially scanned: the emitted SQL keeps the target in `FROM` and the correlated key inside `EXISTS`, so PostgreSQL hashes the 1,000 matching order lines and reads `product` once. The test accepts a target seq scan only when the plan's own `Plan Rows` for that scan expects to read at least half the table — an estimate, never a text match.
-- **The alternative cap multiplies branches, not loops.** The inferred-path plan holds 32 sibling subplans; no alternative is nested inside another, and doubling the alternative count roughly doubles the plan instead of squaring it. The target is pinned here so the row measures one answer; the 32 branches are emitted either way.
-- **The recursive walk is one CTE, evaluated once per query.** The statement opens with `WITH RECURSIVE`: a non-recursive entry selects the start product's key, the recursive entry computes every reachable product, and the outer `SELECT` tests each candidate key against that one endpoint set. The plan therefore contains exactly one `Recursive Union`, never one per hop, and it reports one loop: the number of candidate products does not multiply the walk's cost. A pre-pin sample of the old, correlated plan — the target key threaded into the walk, so the CTE re-ran per candidate product — took 488.152 ms for the same answer on the same fixture; it predates the join-pin change, so read it as a sample of the old plan, not a clean A/B against the 4.912 ms row above. What proves the change is the shape: one statement-level CTE and one loop, asserted by `tests/test_explain.py` for both rows, with the emitted SQL asserted by `tests/test_var_length_walk.py`. Pinning the target (the last row) still runs it once, for 0.035 ms of execution.
+### The collation trap
 
-## The collation trap
-Every comparison against a value is emitted with `COLLATE "C"` so results follow code points, not your database's collation (see [Strings and collation](api.md#strings-and-collation)). A btree index on a `text` column with another collation cannot serve `column COLLATE "C" = $1`, so the fixture adds the matching expression indexes:
-```python
-from tests.perf_fixture import collation_c_indexes
+Every comparison against a value is emitted with `COLLATE "C"` so results follow code points, not your database's collation (see [Strings and collation](api.md#strings-and-collation)). A btree index on a `text` column with another collation cannot serve `column COLLATE "C" = $1`, so add the matching expression indexes: `CREATE INDEX customer_country_c ON customer ((country COLLATE "C"))` and `CREATE INDEX product_sku_c ON product ((sku COLLATE "C"))`.
 
-collation_c_indexes(conn)
-```
-The helper is idempotent and runs the equivalent of `CREATE INDEX IF NOT EXISTS customer_country_c ON customer ((country COLLATE "C"))` and `CREATE INDEX IF NOT EXISTS product_sku_c ON product ((sku COLLATE "C"))`.
+A pinned link is compared by code point on **both** sides, so **both** text columns need a matching expression index or a `COLLATE "C"` declaration; an index on one side alone is not enough. For the order-line link that means `CREATE INDEX order_line_product_sku_c ON order_line (product_sku COLLATE "C")` as well as `product_sku_c`. A declared node key pins the edge's undeclared foreign-key or join-table column too, and when neither key column is declared both keep their own collation and the plain index serves the link.
 
-The numbers above were measured **with these expression indexes** on a database whose default collation is `en_US.UTF-8`. With only the plain `CREATE INDEX customer_country ON customer (country)` the same selective match falls back to a sequential scan; `tests/test_explain.py` measures that case too. Declaring the columns `text COLLATE "C"` in your DDL makes their primary-key indexes serve the comparison with no extra index. A join link is pinned when either of its two key columns is declared `str`, and a walk pins its state, endpoint and trail the same way. The pin may be written on one operand or on both, but an explicit `COLLATE "C"` decides the collation of the whole comparison: **both** sides are compared by code point, so both text columns of a pinned link need a matching expression index or a `COLLATE "C"` declaration. A declared node key pins the edge's undeclared foreign-key or join-table column too; a declared edge column still leaves the node key compared under `COLLATE "C"`. When neither key column is declared, both keep their own collation and the plain index serves the link. So an index on the pinned side alone is not enough, and on a non-`C` text column the plain index does not serve the pinned comparison: give the link both, `CREATE INDEX order_line_product_sku_c ON order_line (product_sku COLLATE "C")` and `CREATE INDEX product_sku_c ON product (sku COLLATE "C")`, or declare both columns `COLLATE "C"` in the DDL. `collation_c_indexes()` currently creates only `customer_country_c` and `product_sku_c`; add the same `(column COLLATE "C")` pattern for every text column of every pinned link your shapes read, both sides.
+## Methodology
 
-## Against Neo4j
-The obvious alternative for these shapes is a graph database, so the same shop was loaded into a pinned `neo4j:5-community` container and the same six query kinds were measured on both. `make bench` does the whole thing: it needs Docker and a network pull the first time, boots its own throwaway PostgreSQL cluster, loads 2,000 orders for the equality check and 200,000 for the timings, and prints this section's table.
-```bash
-make bench
-```
-Both engines get identical rows, with the same keys and filter properties indexed on both sides: PostgreSQL's primary keys, foreign-key indexes and `COLLATE "C"` expression indexes on one side, Neo4j's uniqueness constraints and indexes on the same key and filter properties on the other. After each load — at 2,000 orders and again at 200,000 — the harness counts every PostgreSQL table and every Neo4j label and relationship type, and fails unless all of them equal the generator's counts; the run above verified 603,500 table rows, 203,500 nodes and 601,000 relationships at the large size. `make bench-check` loads only the 2,000-order dataset, verifies the same counts, and fails loudly unless both engines return the same keys for all six shapes; it passed, 6 of 6.
+### What was timed
 
-Measured 2026-11-29 on an Intel Core i7-8700 at 3.20 GHz (6 cores / 12 threads; this run had 8 logical CPUs available), 32 GiB of RAM, Linux 6.12.118, with **PostgreSQL 18.7** (database collation `en_US.UTF-8`) and **Neo4j 5.26.34** from `neo4j:5-community` (heap 2G, pagecache 1G) pinned by index digest `sha256:c5fd91e41d44858ea678813fd53f8e60602e771a7656c502385247ffbcb0aec0`. Dataset seed `20261129`: 500 customers, 2,000 products, 1,000 reviews, 200,000 orders and 400,000 order lines.
+Measured 2026-11-29 on an Intel Core i7-8700 at 3.20 GHz (8 logical cores), 32 GiB of RAM, Linux 6.12.118+deb13-amd64, Python 3.13.18, **PostgreSQL 18.7** with database collation `en_US.UTF-8`, and **Neo4j** from `neo4j:5-community` (heap 2G, pagecache 1G), pinned by digest `sha256:c5fd91e41d44858ea678813fd53f8e60602e771a7656c502385247ffbcb0aec0`.
 
-| Shape | Rows | cypher2sql compile only (µs, p50/p95) | cypher2sql compile + execute, PostgreSQL (ms, p50/p95) | Neo4j end to end, HTTP included (ms, p50/p95) |
-|---|---|---|---|---|
-| 1. single hop: one customer's orders | 400 | 468 / 529 | 1.005 / 1.282 | 8.486 / 9.898 |
-| 2. join-table hop: an order's products (quantity >= 2) | 1 | 394 / 582 | 0.555 / 0.846 | 2.836 / 3.428 |
-| 3. inferred A-C-B: products bought by one country | 2,000 | 510 / 558 | 32.734 / 41.984 | 52.990 / 60.983 |
-| 4. untyped walk: depth 3 from one customer | 664 | 456 / 554 | 4.288 / 7.372 (0/25 cancelled) | 71.755 / 83.517 |
-| 5. property filter: one category under a price bound | 95 | 222 / 236 | 0.370 / 0.427 | 2.682 / 2.888 |
-| 6. paging: 20 customers by key, SKIP/LIMIT | 20 | 212 / 228 | 0.373 / 0.427 | 2.685 / 3.508 |
+Dataset seed `20261129`: 500 customers, 2,000 products, 1,000 reviews, 200,000 orders and 400,000 order lines. That is 603,500 rows, or 203,500 nodes and 601,000 relationships in Neo4j.
 
-**Rows** is the key count the shape returns at the timing size. p50/p95 are over 25 runs per measurement after 3 discarded warm-ups, linearly interpolated over every run — no minimum, no discarded outlier. **Compile-only** is the pure-Python compile of our Cypher in microseconds: it touches no database and is not comparable with either execution column. **PostgreSQL** is `Schema.to_sql(...)` plus `psycopg` execute and fetch over a local Unix socket; **Neo4j** is the whole HTTP transactional round trip (`POST /db/neo4j/tx/commit`, JSON in and out), which puts a floor of roughly 3 ms under even a one-row answer.
+After every load — at 2,000 orders and again at 200,000 — the benchmark counts every PostgreSQL table and every Neo4j label and relationship type, and fails unless all equal the generator's counts. The recorded run verified 603,500 table rows, 203,500 nodes and 601,000 relationships at the large size.
 
-**The walk, through three plans.** The first plan threaded the target key into the walk, so the statement re-ran the recursive CTE once per candidate product: every timed run hit the harness's 15-second ceiling, and the shape could only be reported as a lower bound. The second made it one statement-level CTE over the start customer — `WITH RECURSIVE anchor1 …, reach1 … AS MATERIALIZED`, then one semi-join against the target — so it ran once, at **451.786 ms** p50 with 0 of 25 runs cancelled, but every recursive step still built its candidates from a full read of the edge table, sorted on a constructed key. The step is now frontier-driven: one `CROSS JOIN LATERAL` per recursive term holds a `UNION ALL` branch per hop, each branch reading the frontier row's label and key and looking its edge table up by its own key columns, so the plan shows `Index Only Scan using order_line_pkey`, 400 index searches, no sort and no temporary file — **4.288 ms** p50 / 7.372 ms p95, 16.7× faster than Neo4j's 71.755 ms. That once-per-query promise holds whenever the walk's right end is the returned node and its start is a row scope the statement can read once — including a start an earlier clause bound and `WITH` carried forward; a walk stays inline, evaluated per candidate row, when the returned node is the walk's own left end or when it is written inside a pattern-predicate group. No run of any shape was cancelled: every shape shares the harness's 15-second ceiling.
+`make bench-check` loads only the 2,000-order dataset, verifies those counts and compares the returned keys of all six shapes. The recorded gate is 6 of 6 identical.
 
-### Ingest (one-time)
-The same dataset loaded from an empty store, median of three loads, same host, seed and sizes as the table above. Every engine gets 603,500 rows; Neo4j also creates 601,000 relationships.
+Each read measurement is 25 timed runs after 3 discarded warm-ups. p50 and p95 use linear interpolation between ranks over all 25 runs: no minimum, no dropped outlier, and no run cancelled against the shared 15-second ceiling.
 
-| Engine | Rows | Raw load | Rows/s | Relationships/s | Indexes/constraints |
-|---|---|---|---|---|---|
-| PostgreSQL | 603,500 | 8.886 s | 67,915 | — | 0.245 s |
-| Neo4j | 603,500 | 25.694 s | 23,488 | 23,391 | 0.026 s |
+The Neo4j client posts one transactional HTTP request per run (`POST /db/neo4j/tx/commit`, JSON in and out), so a floor of roughly 3 ms sits under even a one-row answer.
 
-- **Excluded from the timed regions, but measured:** PostgreSQL table DDL (drop and create) 10 ms and `ANALYZE` 136 ms; Neo4j graph wipe 6.92 s. The first of the three loads starts from an empty store.
-- **Neo4j's floor is the HTTP round trip.** Its raw load is 604 batched HTTP `UNWIND` requests of 1,000 rows; that round trip is the loader's floor, not Neo4j's storage cost.
-- **The index figures are not the same work.** Neo4j creates its constraints and indexes on the empty graph before loading; PostgreSQL builds its indexes over the loaded rows, so each number covers a different phase.
-- **Both loaders drive rows from Python.** PostgreSQL's uses `COPY` over a Unix socket; Neo4j's sends JSON over HTTP.
+The PostgreSQL side ran psycopg 3.3.9, pinned in `uv.lock`; the Neo4j client is Python's standard-library `urllib` over HTTP, so no third-party graph driver is involved.
 
-**Ingest is where the two setups differ most.** cypher2sql adds **no** ingest cost to a database you already own: no migration, no duplication, no sync job, because the rows are already in PostgreSQL and the compiler only reads your schema declarations. Neo4j needs the opposite: a full load of the graph from your system of record, then ongoing synchronisation to keep the two copies together. The numbers above cover the one-time benchmark load only; the sync cost is not measured here, and on a live system it is the larger bill.
+### Ingest
 
-### Where each wins
-PostgreSQL now answers all six shapes faster than Neo4j's HTTP round trip: by 1.6–8.4× on the five non-walk shapes, and by 16.7× on the depth-3 walk at 4.288 ms against 71.755 ms. Each win comes from the plan — a bitmap index scan for the selective filter, hashed semi-joins for the hops and the inferred path, and 400 indexed lookups on the edge table's own key for the walk — while every Neo4j number includes a JSON round trip that costs about 3 ms before any traversal starts. Compilation is not part of either comparison — 212–510 µs of pure Python at p50 (582 µs at p95), paid once, whatever the result size.
+The same dataset loaded from an empty store, median of 3 full loads, on the same host, seed and sizes. Every engine gets 603,500 rows; Neo4j also creates 601,000 relationships.
+
+| Engine | Raw load (s, median of 3) | Index build (s) |
+|---|---|---|
+| PostgreSQL | 8.781 | 0.247 |
+| Neo4j | 26.786 | 0.025 |
+
+PostgreSQL loaded 68,731 rows/s. Neo4j loaded 22,531 source rows/s and 22,437 relationships/s (203,500 nodes, 7,597 nodes/s) through 604 batched `UNWIND` requests of 1,000 rows.
+
+Excluded from the timed regions but measured: PostgreSQL table DDL 10 ms and `ANALYZE` 139 ms; Neo4j graph wipe 6.60 s. The index figures are not the same work: Neo4j creates its constraints and indexes on the empty graph before loading, while PostgreSQL builds its indexes over the loaded rows. Both loaders drive rows from Python — `COPY` over a Unix socket for PostgreSQL, JSON over HTTP for Neo4j.
+
+**Ingest is where the setups differ most.** cypher2sql adds no ingest cost to a database you already own: no migration, no duplication, no sync job, because the rows stay in PostgreSQL and the compiler only reads your schema declarations. Neo4j needs a full load from your system of record and ongoing synchronisation to keep two copies together; the sync is not measured here, and on a live system it is the larger bill.
+
+### Indexes on both sides
 
 PostgreSQL indexes, from the run:
+
 - `customer_country_c`: `CREATE INDEX customer_country_c ON public.customer USING btree (country COLLATE "C")`
 - `customer_pkey`: `CREATE UNIQUE INDEX customer_pkey ON public.customer USING btree (id)`
 - `order_customer_id`: `CREATE INDEX order_customer_id ON public."order" USING btree (customer_id)`
@@ -137,6 +190,7 @@ PostgreSQL indexes, from the run:
 - `review_pkey`: `CREATE UNIQUE INDEX review_pkey ON public.review USING btree (customer_id, product_sku)`
 
 Neo4j indexes and constraints, from the same run (the two built-in `LOOKUP` indexes have no label or properties, which the server reports as `None(None)`):
+
 - `constraint customer_id_unique: UNIQUENESS NODE Customer(id)`
 - `constraint order_id_unique: UNIQUENESS NODE Order(id)`
 - `constraint product_sku_unique: UNIQUENESS NODE Product(sku)`
@@ -150,9 +204,47 @@ Neo4j indexes and constraints, from the same run (the two built-in `LOOKUP` inde
 - `index product_sku_unique: RANGE NODE Product(sku) constraint=product_sku_unique`
 - `index review_key_unique: RANGE NODE Review(customer_id, product_sku) constraint=review_key_unique`
 
-The graph holds exactly the declared edges (PLACED, CONTAINS with a `quantity` property, WROTE), so the untyped walk explores the same relationships on both sides and the A-C-B shape needs no declared Customer-Product edge.
+The graph holds exactly the declared edges (PLACED, CONTAINS with a `quantity` property, WROTE), so the untyped walk explores the same relationships on both sides.
+
+### Build the plan fixture
+
+The recorded comparison dataset is generated by `scripts/bench/dataset.py` (seed 20261129, large = 200,000 orders / 603,500 rows) and loaded by `make bench`; this smaller fixture backs only the PostgreSQL-only compile, planning and execution tables above. The fixture is the tutorial's shop at scale. The `tests.*` imports and the module command below need a repo checkout: the sdist ships the library and its docs, not the test suite. The command builds the fixture in a scratch database and drops and recreates its six tables, so point it somewhere disposable:
+
+```bash
+createdb shop_perf
+PGDATABASE=shop_perf uv run python -m tests.perf_fixture
+```
+
+The builder is also importable, which is how the command, this page and the tests share it:
+
+```python
+import psycopg
+from tests.perf_fixture import SIZES, build_fixture
+
+conn = psycopg.connect(autocommit=True)
+build_fixture(conn)
+print(", ".join(f"{table} {count:,}" for table, count in SIZES.items()))
+```
+```text title="output"
+customer 10,000, order 50,000, order_line 100,000, product 10,000, review 20,000, substitute 20,000
+```
+
+`build_fixture` creates the tutorial's tables through `tests/_shop.py` and `tests/ddl.py`, loads deterministic rows with `generate_series`, creates the indexes the shapes need, and runs `ANALYZE`, so the planner works from real statistics rather than guesses.
+
+### Reproduce
+
+```bash
+make bench        # Docker and a network pull; writes the recorded run and the charts
+make bench-check  # the 2,000-order equality gate
+make charts       # redraw docs/assets/charts from the recorded run, no Docker
+```
 
 ## Keeping this page true
-`tests/test_explain.py` builds this fixture through `tests/perf_fixture.py` and asserts the plan properties above on every run; `docs/performance.md` is executed by `make check` as well, so its Python blocks cannot drift. Change the emitted SQL and rerun the command to refresh the numbers — a plan regression fails the test long before the table looks wrong. The Neo4j comparison is refreshed by `make bench` and its equality gate by `make bench-check`; both need Docker and a network pull, so `make check` never runs them.
+
+`tests/test_explain.py` builds this fixture through `tests/perf_fixture.py` and asserts the plan properties above on every run. `docs/performance.md` is executed by `make check` as well, so its Python blocks cannot drift.
+
+Change the emitted SQL and rerun the command to refresh the numbers — a plan regression fails the test long before the table looks wrong. The Neo4j comparison is refreshed by `make bench` and its equality gate by `make bench-check`; both need Docker and a network pull, so `make check` never runs them.
+
+The charts are a pure function of the recorded run in `scripts/bench/bench.json`: `make charts` redraws them without a re-measurement, and `make bench` regenerates both.
 
 Back to the [tutorial](tutorial.md) or the [API reference](api.md).

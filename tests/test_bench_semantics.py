@@ -9,7 +9,9 @@ over the same labels, properties and parameters. The cross-engine equality gate 
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import math
 import re
 from itertools import islice
 from pathlib import Path
@@ -17,12 +19,17 @@ from typing import Final
 
 import pytest
 
-from scripts.bench import dataset
+from scripts.bench import dataset, neo4j
 from scripts.bench.report import (
+    ARTIFACT,
+    REPO,
+    SCHEMA_VERSION,
+    TOLERANCE,
     Environment,
     Equality,
     Report,
     ShapeResult,
+    _verify_artifact,
     render,
     write_json,
 )
@@ -172,8 +179,18 @@ def test_summarize_counts_every_run_and_reports_milliseconds() -> None:
     summary = summarize([0.001, 0.003, 0.002, 0.004])
 
     assert summary.runs == 4
+    assert list(summary.samples_ms) == pytest.approx([1.0, 3.0, 2.0, 4.0]), (
+        "the raw runs survive in run order, never sorted"
+    )
+    assert summary.p50_ms == percentile(summary.samples_ms, 0.50)
+    assert summary.p95_ms == percentile(summary.samples_ms, 0.95)
     assert summary.p50_ms == pytest.approx(2.5)
     assert summary.p95_ms == pytest.approx(3.85)
+
+
+def test_summarize_refuses_an_empty_sample() -> None:
+    with pytest.raises(ValueError, match="empty"):
+        summarize([])
 
 
 def test_a_budget_is_only_a_lower_bound_when_no_run_finished() -> None:
@@ -273,6 +290,11 @@ def test_each_statement_returns_the_key_its_shape_promises() -> None:
 # --------------------------------------------------------------- the report
 
 
+def _timed(count: int, first_ms: float, step_ms: float) -> Summary:
+    """A `Summary` built the way the harness builds one: percentiles over its own samples."""
+    return summarize([(first_ms + step_ms * index) / 1_000 for index in range(count)])
+
+
 def _example_report() -> Report:
     return Report(
         environment=Environment(
@@ -292,16 +314,33 @@ def _example_report() -> Report:
         verification="tables, labels and types match at both sizes",
         shapes=(
             ShapeResult(
+                kind=1,
+                name="single hop",
+                rows=400,
+                rows_source="PostgreSQL",
+                compile_only=_timed(25, 0.150, 0.002),
+                postgres=Budget(
+                    runs=25,
+                    cancelled=3,
+                    ceiling_ms=15_000.0,
+                    finished=_timed(22, 0.390, 0.010),
+                ),
+                neo4j=_timed(25, 1.200, 0.010),
+            ),
+            ShapeResult(
                 kind=4,
                 name="untyped walk",
                 rows=664,
                 rows_source="Neo4j",
-                compile_only=Summary(runs=25, p50_ms=0.150, p95_ms=0.200),
+                compile_only=_timed(25, 0.150, 0.002),
                 postgres=Budget(runs=25, cancelled=25, ceiling_ms=15_000.0),
-                neo4j=Summary(runs=25, p50_ms=1.200, p95_ms=2.000),
+                neo4j=_timed(25, 1.200, 0.010),
             ),
         ),
-        equality=(Equality(kind=4, name="untyped walk", rows=8, equal=True),),
+        equality=(
+            Equality(kind=1, name="single hop", rows=400, equal=True),
+            Equality(kind=4, name="untyped walk", rows=8, equal=True),
+        ),
         postgres_indexes=("customer_country_c: CREATE INDEX …",),
         neo4j_indexes=("constraint customer_id_unique: UNIQUENESS NODE Customer(id)",),
     )
@@ -322,7 +361,166 @@ def test_the_json_artifact_carries_the_budget_and_the_index_inventories(
     path = write_json(_example_report(), tmp_path / "bench.json")
     data = json.loads(path.read_text(encoding="utf-8"))
 
-    assert data["shapes"][0]["postgres"]["cancelled"] == 25
-    assert data["shapes"][0]["postgres"]["ceiling_ms"] == 15_000.0
-    assert data["equality"][0]["equal"] is True
+    assert data["shapes"][1]["postgres"]["cancelled"] == 25
+    assert data["shapes"][1]["postgres"]["ceiling_ms"] == 15_000.0
+    assert data["equality"][1]["equal"] is True
     assert data["neo4j_indexes"] == ["constraint customer_id_unique: UNIQUENESS NODE Customer(id)"]
+
+
+def test_the_json_artifact_is_versioned_and_leads_with_its_schema(tmp_path: Path) -> None:
+    path = write_json(_example_report(), tmp_path / "bench.json")
+    data = json.loads(path.read_text(encoding="utf-8"))
+
+    assert next(iter(data)) == "schema_version", "the version must be readable before anything"
+    assert data["schema_version"] == SCHEMA_VERSION
+    assert set(data) == {
+        "schema_version",
+        "environment",
+        "size",
+        "seed",
+        "runs",
+        "row_counts",
+        "neo4j_batch_requests",
+        "verification",
+        "shapes",
+        "equality",
+        "postgres_indexes",
+        "neo4j_indexes",
+        "ingest",
+    }
+
+
+def test_the_json_artifact_round_trips_every_raw_sample(tmp_path: Path) -> None:
+    report = _example_report()
+    path = write_json(report, tmp_path / "bench.json")
+    data = json.loads(path.read_text(encoding="utf-8"))
+
+    for stored, summary in zip(data["shapes"], report.shapes, strict=True):
+        assert stored["compile_only"]["runs"] == summary.compile_only.runs
+        assert stored["compile_only"]["samples_ms"] == list(summary.compile_only.samples_ms)
+        assert stored["neo4j"]["samples_ms"] == list(summary.neo4j.samples_ms)
+    partially_cancelled = data["shapes"][0]["postgres"]
+    assert partially_cancelled["cancelled"] == 3
+    assert partially_cancelled["finished"]["runs"] == 22
+    assert len(partially_cancelled["finished"]["samples_ms"]) == 22
+    assert partially_cancelled["finished"]["samples_ms"] == list(
+        _timed(22, 0.390, 0.010).samples_ms
+    )
+    assert data["shapes"][1]["postgres"]["finished"] is None, (
+        "a fully cancelled budget has no sample to publish"
+    )
+
+
+def test_writing_the_same_report_twice_is_byte_identical(tmp_path: Path) -> None:
+    first = write_json(_example_report(), tmp_path / "first.json")
+    second = write_json(_example_report(), tmp_path / "second.json")
+
+    assert first.read_bytes() == second.read_bytes()
+
+
+def test_write_json_refuses_a_percentile_its_samples_do_not_reproduce(tmp_path: Path) -> None:
+    report = _example_report()
+    shape = report.shapes[0]
+    doctored_shape = dataclasses.replace(
+        shape, neo4j=dataclasses.replace(shape.neo4j, p50_ms=shape.neo4j.p50_ms / 2.0)
+    )
+    target = tmp_path / "bench.json"
+
+    with pytest.raises(ValueError, match=r"neo4j\.p50_ms is .* but its raw samples give"):
+        write_json(dataclasses.replace(report, shapes=(doctored_shape, *report.shapes[1:])), target)
+    assert not target.exists(), "a refused report must not leave an artifact on disk"
+
+
+def test_write_json_refuses_a_budget_whose_finished_percentile_was_edited(tmp_path: Path) -> None:
+    report = _example_report()
+    budget = report.shapes[0].postgres
+    assert isinstance(budget, Budget)
+    assert budget.finished is not None
+    doctored_budget = dataclasses.replace(
+        budget, finished=dataclasses.replace(budget.finished, p95_ms=budget.finished.p95_ms + 1.0)
+    )
+    doctored_shape = dataclasses.replace(report.shapes[0], postgres=doctored_budget)
+
+    with pytest.raises(ValueError, match=r"postgres\.finished\.p95_ms is "):
+        write_json(
+            dataclasses.replace(report, shapes=(doctored_shape, *report.shapes[1:])),
+            tmp_path / "bench.json",
+        )
+
+
+def test_write_json_refuses_a_sample_count_that_disagrees_with_its_runs(tmp_path: Path) -> None:
+    report = _example_report()
+    shape = report.shapes[0]
+    short = dataclasses.replace(shape.compile_only, samples_ms=shape.compile_only.samples_ms[:-1])
+
+    with pytest.raises(ValueError, match=r"samples_ms holds 24 samples but its runs is 25"):
+        write_json(
+            dataclasses.replace(report, shapes=(dataclasses.replace(shape, compile_only=short),)),
+            tmp_path / "bench.json",
+        )
+
+
+def test_write_json_refuses_a_non_finite_sample(tmp_path: Path) -> None:
+    report = _example_report()
+    shape = report.shapes[1]
+    samples = (*shape.neo4j.samples_ms[:-1], math.inf)
+    doctored_shape = dataclasses.replace(
+        shape, neo4j=dataclasses.replace(shape.neo4j, samples_ms=samples)
+    )
+
+    with pytest.raises(ValueError, match=r"neo4j\.samples_ms must be finite"):
+        write_json(
+            dataclasses.replace(report, shapes=(report.shapes[0], doctored_shape)),
+            tmp_path / "bench.json",
+        )
+
+
+def test_write_json_refuses_a_budget_that_contradicts_its_own_runs(tmp_path: Path) -> None:
+    report = _example_report()
+    contradictory = dataclasses.replace(
+        report.shapes[0],
+        postgres=Budget(runs=25, cancelled=3, ceiling_ms=15_000.0, finished=None),
+    )
+
+    with pytest.raises(ValueError, match=r"finished no run but counts only 3 of its 25 cancelled"):
+        write_json(
+            dataclasses.replace(report, shapes=(contradictory, *report.shapes[1:])),
+            tmp_path / "bench.json",
+        )
+
+
+def test_the_tracked_artifact_recomputes_every_percentile_from_its_samples() -> None:
+    data = json.loads(ARTIFACT.read_text(encoding="utf-8"))
+
+    assert data["schema_version"] == SCHEMA_VERSION
+    _verify_artifact(data)  # the tracked artifact passes the writer's own boundary check
+    for shape in data["shapes"]:
+        for column in ("compile_only", "postgres", "neo4j"):
+            measurement = shape[column]
+            if "cancelled" in measurement:
+                assert "samples_ms" not in measurement, "a budget's samples live under finished"
+                measurement = measurement["finished"]
+                if measurement is None:
+                    continue
+            assert len(measurement["samples_ms"]) == measurement["runs"]
+            assert measurement["p50_ms"] == pytest.approx(
+                percentile(measurement["samples_ms"], 0.50), rel=0, abs=TOLERANCE
+            )
+            assert measurement["p95_ms"] == pytest.approx(
+                percentile(measurement["samples_ms"], 0.95), rel=0, abs=TOLERANCE
+            )
+            assert all(math.isfinite(value) for value in measurement["samples_ms"])
+
+
+def test_the_neo4j_image_is_digest_pinned_and_the_recorded_digest_agrees() -> None:
+    """A tag moves; only a digest makes the measured server build one fact."""
+    digest = neo4j.IMAGE.partition("@sha256:")[2]
+
+    assert "@sha256:" in neo4j.IMAGE
+    assert re.fullmatch(r"[0-9a-f]{64}", digest), f"{digest!r} is not a sha256 digest"
+    with pytest.raises(RuntimeError, match="digest-pinned"):
+        neo4j._pinned("neo4j:5-community")
+    recorded = json.loads(ARTIFACT.read_text(encoding="utf-8"))["environment"]
+    assert recorded["neo4j_image"] == neo4j.IMAGE
+    assert recorded["neo4j_digest"] == f"neo4j@sha256:{digest}"
+    assert digest in (REPO / "docs" / "performance.md").read_text(encoding="utf-8")

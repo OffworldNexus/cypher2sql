@@ -1,12 +1,12 @@
 # cypher2sql
 
+**Benchmark, 2026-11-29, Intel Core i7-8700:** up to 17.1× faster than Neo4j, median 6.1× across six shapes; every Neo4j figure includes its HTTP round trip — [method, charts and caveats](https://github.com/OffworldNexus/cypher2sql/blob/develop/docs/performance.md#methodology).
+
+**One-time load of the same 603,500 rows:** 8.781 s in PostgreSQL against 26.786 s for Neo4j, and no migration for PostgreSQL.
+
 **Ask graph questions of your existing PostgreSQL schema.** Describe your tables and foreign keys
 once as nodes and edges, write a Cypher pattern, and get back one plain SQL query that selects
 the primary keys of the nodes you asked for.
-
-**Benchmark, 2026-11-29 (0.1.0):** on six shop query kinds over identical rows, with the same keys and filter properties indexed on both sides, the compiled SQL on PostgreSQL answered all six faster than Neo4j 5 with its HTTP round trip included — 0.37–32.7 ms p50 against 2.7–71.8 ms, 1.6–8.4× faster on each of the five non-walk shapes (ratios that also measure the driver, since a Neo4j answer starts with a ~3 ms HTTP round trip) and 16.7× on the depth-3 untyped walk (4.288 ms p50 / 7.372 ms p95 against 71.755 ms / 83.517 ms), with 0 of 25 runs cancelled against the 15-second ceiling every shape shares.
-The walk wins because every hop is now driven from the frontier row into the edge table's own key columns — the plan shows one indexed lookup per frontier row, not a read of every edge row — while each Neo4j number still pays its HTTP round trip.
-Measured on an Intel Core i7-8700 at 3.20 GHz with PostgreSQL 18.7 and `neo4j:5-community`; [method, table and indexes](https://github.com/OffworldNexus/cypher2sql/blob/develop/docs/performance.md#against-neo4j). There is no migration — your rows stay in PostgreSQL — while the Neo4j side needed a one-time load of the same 603,500 rows ([ingest numbers](https://github.com/OffworldNexus/cypher2sql/blob/develop/docs/performance.md#ingest-one-time)).
 
 > **Install:** `pip install cypher2sql` (or `uv add cypher2sql`); bring a driver to execute the
 > SQL — `pip install psycopg`. Python ≥ 3.12, PostgreSQL ≥ 15, no runtime dependencies. Every

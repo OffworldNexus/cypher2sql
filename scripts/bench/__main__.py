@@ -49,8 +49,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--json",
         type=Path,
-        default=report.RESULTS / "bench.json",
-        help="where to write the JSON artifact (gitignored)",
+        default=report.ARTIFACT,
+        help="where to write the JSON artifact (default: the tracked scripts/bench/bench.json)",
     )
     args = parser.parse_args(argv)
     if args.runs < 20:

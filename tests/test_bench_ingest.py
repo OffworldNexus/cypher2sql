@@ -8,6 +8,7 @@ reported as if it were a median.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Final
@@ -17,6 +18,8 @@ import pytest
 from scripts.bench import neo4j
 from scripts.bench.ingest import INGEST_RUNS, summarise
 from scripts.bench.report import (
+    ARTIFACT,
+    TOLERANCE,
     Environment,
     Equality,
     Ingest,
@@ -25,7 +28,7 @@ from scripts.bench.report import (
     render,
     write_json,
 )
-from scripts.bench.stats import Summary, median
+from scripts.bench.stats import Summary, median, summarize
 
 POSTGRES: Final = Ingest(
     engine="PostgreSQL",
@@ -35,6 +38,12 @@ POSTGRES: Final = Ingest(
     raw_seconds=2.0,
     index_seconds=4.0,
     excluded={"table DDL (drop + create)": 0.036, "ANALYZE": 0.21},
+    raw_samples_seconds=(3.0, 2.0, 1.5),
+    index_samples_seconds=(6.0, 4.0, 3.0),
+    excluded_samples_seconds={
+        "table DDL (drop + create)": (0.05, 0.036, 0.02),
+        "ANALYZE": (0.3, 0.21, 0.1),
+    },
 )
 
 #: 1,000 rows per request, so the same 603,500 source rows arrive in 604 HTTP round trips.
@@ -46,7 +55,15 @@ NEO4J: Final = Ingest(
     raw_seconds=50.0,
     index_seconds=0.4,
     excluded={"graph wipe": 2.5},
+    raw_samples_seconds=(60.0, 50.0, 40.0),
+    index_samples_seconds=(0.5, 0.4, 0.3),
+    excluded_samples_seconds={"graph wipe": (3.0, 2.5, 2.0)},
 )
+
+
+def _timed(count: int, first_ms: float, step_ms: float) -> Summary:
+    """A `Summary` built the way the harness builds one: percentiles over its own samples."""
+    return summarize([(first_ms + step_ms * index) / 1_000 for index in range(count)])
 
 
 def _report(*ingest: Ingest) -> Report:
@@ -72,9 +89,9 @@ def _report(*ingest: Ingest) -> Report:
                 name="single hop",
                 rows=400,
                 rows_source="PostgreSQL",
-                compile_only=Summary(runs=25, p50_ms=0.150, p95_ms=0.200),
-                postgres=Summary(runs=25, p50_ms=0.390, p95_ms=0.500),
-                neo4j=Summary(runs=25, p50_ms=1.200, p95_ms=2.000),
+                compile_only=_timed(25, 0.150, 0.002),
+                postgres=_timed(25, 0.390, 0.010),
+                neo4j=_timed(25, 1.200, 0.010),
             ),
         ),
         equality=(Equality(kind=1, name="single hop", rows=400, equal=True),),
@@ -103,6 +120,21 @@ def test_the_ingest_is_a_median_of_each_phase_not_a_best_case() -> None:
     assert row.raw_seconds == 2.0
     assert row.index_seconds == 0.2
     assert row.excluded == {"table DDL (drop + create)": 0.02}
+    assert row.raw_samples_seconds == (3.0, 1.0, 2.0), "every load, in run order"
+    assert row.index_samples_seconds == (0.3, 0.1, 0.2)
+    assert row.excluded_samples_seconds == {"table DDL (drop + create)": (0.03, 0.01, 0.02)}
+
+
+def test_every_ingest_median_recomputes_from_its_published_samples() -> None:
+    for row in (POSTGRES, NEO4J):
+        assert len(row.raw_samples_seconds) == INGEST_RUNS
+        assert len(row.index_samples_seconds) == INGEST_RUNS
+        assert row.raw_seconds == median(row.raw_samples_seconds)
+        assert row.index_seconds == median(row.index_samples_seconds)
+        assert set(row.excluded_samples_seconds) == set(row.excluded)
+        for phase, seconds in row.excluded.items():
+            assert len(row.excluded_samples_seconds[phase]) == INGEST_RUNS
+            assert seconds == median(row.excluded_samples_seconds[phase])
 
 
 def test_a_sample_that_is_not_three_runs_is_refused() -> None:
@@ -191,6 +223,10 @@ def test_the_json_artifact_carries_both_ingest_rows(tmp_path: Path) -> None:
     assert data["ingest"][0]["relationships"] is None
     assert data["ingest"][1]["requests"] == 604
     assert data["ingest"][1]["excluded"] == {"graph wipe": 2.5}
+    assert data["ingest"][1]["raw_samples_seconds"] == [60.0, 50.0, 40.0]
+    assert data["ingest"][1]["index_samples_seconds"] == [0.5, 0.4, 0.3]
+    assert data["ingest"][1]["excluded_samples_seconds"] == {"graph wipe": [3.0, 2.5, 2.0]}
+    assert data["ingest"][0]["excluded_samples_seconds"]["ANALYZE"] == [0.3, 0.21, 0.1]
     assert data["environment"]["neo4j_memory"] == "heap 2G, pagecache 1G"
 
 
@@ -204,3 +240,56 @@ def test_the_graph_wipe_is_bounded_batches_not_one_transaction() -> None:
     assert "$limit" in neo4j.WIPE_STATEMENT
     assert neo4j.WIPE_STATEMENT.startswith("MATCH (n) WITH n LIMIT $limit DETACH DELETE n")
     assert 0 < neo4j.WIPE_BATCH <= 10_000
+
+
+def test_write_json_refuses_an_ingest_median_its_samples_do_not_reproduce(tmp_path: Path) -> None:
+    doctored = dataclasses.replace(NEO4J, raw_seconds=40.0)
+
+    with pytest.raises(ValueError, match=r"\('Neo4j'\)\.raw_seconds is 40\.0 "):
+        write_json(_report(POSTGRES, doctored), tmp_path / "bench.json")
+
+
+def test_write_json_refuses_an_ingest_phase_that_is_not_three_loads(tmp_path: Path) -> None:
+    doctored = dataclasses.replace(POSTGRES, index_samples_seconds=(6.0, 4.0))
+
+    with pytest.raises(ValueError, match=r"index build has 2 samples, not 3"):
+        write_json(_report(doctored, NEO4J), tmp_path / "bench.json")
+
+
+def test_write_json_refuses_an_excluded_phase_without_samples(tmp_path: Path) -> None:
+    incomplete = dataclasses.replace(
+        POSTGRES,
+        excluded_samples_seconds={
+            "table DDL (drop + create)": POSTGRES.excluded_samples_seconds[
+                "table DDL (drop + create)"
+            ]
+        },
+    )
+
+    with pytest.raises(ValueError, match=r"excludes .*ANALYZE.* but publishes samples for"):
+        write_json(_report(incomplete, NEO4J), tmp_path / "bench.json")
+
+
+def test_the_tracked_artifact_keeps_three_samples_per_ingest_phase() -> None:
+    data = json.loads(ARTIFACT.read_text(encoding="utf-8"))
+
+    assert [row["engine"] for row in data["ingest"]] == ["PostgreSQL", "Neo4j"]
+    for row in data["ingest"]:
+        assert set(row["excluded"]) == set(row["excluded_samples_seconds"])
+        phases = {
+            "raw load": row["raw_samples_seconds"],
+            "index build": row["index_samples_seconds"],
+            **row["excluded_samples_seconds"],
+        }
+        for phase, samples in phases.items():
+            assert len(samples) == INGEST_RUNS, f"{row['engine']}'s {phase}"
+        assert row["raw_seconds"] == pytest.approx(
+            median(row["raw_samples_seconds"]), rel=0, abs=TOLERANCE
+        )
+        assert row["index_seconds"] == pytest.approx(
+            median(row["index_samples_seconds"]), rel=0, abs=TOLERANCE
+        )
+        for phase, seconds in row["excluded"].items():
+            assert seconds == pytest.approx(
+                median(row["excluded_samples_seconds"][phase]), rel=0, abs=TOLERANCE
+            )

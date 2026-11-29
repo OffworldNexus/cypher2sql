@@ -31,9 +31,26 @@ from scripts.bench import dataset
 from scripts.bench.shapes import Shape
 from scripts.bench.stats import WARMUP_RUNS
 
+
+def _pinned(image: str) -> str:
+    """Refuse an image reference that is not pinned by digest.
+
+    A tag moves: `neo4j:5-community` can resolve to a different build tomorrow, and the numbers
+    in the report would silently become someone else's. The digest makes the measured server one
+    fact; the report prints the resolved one next to it.
+    """
+    if "@sha256:" not in image:
+        raise RuntimeError(
+            f"{image} is not digest-pinned; pin the benchmark image as "
+            "neo4j:5-community@sha256:<digest> so the published numbers name the build they "
+            "measured"
+        )
+    return image
+
+
 #: `neo4j:5-community`, pinned by index digest (linux/amd64 manifest
 #: `sha256:90b3a90c99b2550f3dd778d517c9d9fe5644ef49a457d7670556a7f10df4ac4b`).
-IMAGE: Final = (
+IMAGE: Final = _pinned(
     "neo4j:5-community@sha256:c5fd91e41d44858ea678813fd53f8e60602e771a7656c502385247ffbcb0aec0"
 )
 USER: Final = "neo4j"

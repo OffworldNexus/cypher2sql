@@ -4,8 +4,9 @@ Both engines load the benchmark's own rows at the timed size: PostgreSQL through
 STDIN` into the five shop tables, Neo4j through the harness's batched `UNWIND` HTTP requests. The
 raw load is `COPY`/`UNWIND` alone; index and constraint creation has its own figure; the reset
 before each load and PostgreSQL's `ANALYZE` are timed too and reported as excluded, so a reader
-never has to guess what a figure left out. Every run is a full load from empty, and the medians are
-over all three, never over the fastest one.
+never has to guess what a figure left out. Every run is a full load from empty; the medians are
+over all three, never over the fastest one, and the three raw samples per phase travel into the
+JSON artifact so each median stays recomputable.
 """
 
 from __future__ import annotations
@@ -49,6 +50,9 @@ def summarise(
         raw_seconds=median(raw),
         index_seconds=median(index),
         excluded={phase: median(samples) for phase, samples in excluded.items()},
+        raw_samples_seconds=tuple(raw),
+        index_samples_seconds=tuple(index),
+        excluded_samples_seconds={phase: tuple(samples) for phase, samples in excluded.items()},
     )
 
 
