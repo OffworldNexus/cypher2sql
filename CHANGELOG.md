@@ -33,7 +33,9 @@ Zero runtime dependencies; Python ≥ 3.12; PostgreSQL ≥ 15.
 - **Variable-length paths.** Bounded `[:TYPE*a..b]` — typed or untyped, `*..b`, `*n`, `*0..0` as
   the identity — compile to joins while their hops fit the join budget; open-ended `*` / `*a..`
   and over-budget bounds compile to `WITH RECURSIVE` walks that carry the rows they read and never
-  reuse one on the same path. An untyped bound walks every declared edge the arrow allows.
+  reuse one on the same path — the trail compares row identities by code point, so a
+  case-insensitive or ICU-nondeterministic collation cannot hide a legitimate row. An untyped
+  bound walks every declared edge the arrow allows.
 - **`EXISTS { … }` and pattern predicates.** `WHERE (c)-[:PLACED]->()` and
   `WHERE EXISTS { MATCH … WHERE … }` ask a question without fetching rows: one correlated
   `EXISTS`, never a `DISTINCT` on the outer query, with `NOT` and NULL-over-optional semantics
@@ -69,13 +71,19 @@ Zero runtime dependencies; Python ≥ 3.12; PostgreSQL ≥ 15.
   `cypher2sql-0.1.0.tar.gz`) with no `Requires-Dist`; CI runs `make check`, `make tck`,
   `make check-py314` (Python 3.14 mandatory, no block skipped) and a clean-venv wheel smoke test
   of the tutorial's first query.
+- A `workflow_dispatch`-only PyPI publish workflow (`.github/workflows/publish.yml`) builds the
+  sdist and wheel and uploads them with trusted publishing (OIDC, environment `release`). A human
+  runs it after the release PR merges; agents never publish. `docs/release.md` carries the exact
+  fallback and the post-publish install gate.
 
 ### Known limits (0.1.0)
 
 - One target node type per query: `RETURN` takes one node variable, optionally ordered, paged and
   distinct; properties, relationships, paths and several columns are refused.
-- No writes, no `UNWIND`, `UNION`, `CALL`, `FOREACH`, no aggregation, no list indexing or
-  comprehensions, no `WITH *`, no pattern comprehension, no `CASE`, and no temporal or map values.
+- Every construct this release refuses — all of them valid Cypher — is listed once, with the
+  reason and an alternative for each, in the API reference's
+  [Not supported in 0.1.0](https://github.com/OffworldNexus/cypher2sql/blob/develop/docs/api.md#not-supported-in-010)
+  table. The changelog does not keep a second copy of that list.
 - PostgreSQL only, and no runtime schema introspection: the schema is declared once in Python.
 - Limits do not bound execution; set `statement_timeout` (and a row cap) where untrusted queries
   run.

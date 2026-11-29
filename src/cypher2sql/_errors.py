@@ -222,6 +222,51 @@ def bounded_text(text: str, *, budget: int = _MAX_SUGGESTION_BYTES) -> str:
     return f"{''.join(escaped)}{_ELLIPSIS}"
 
 
+def _joined(items: list[str], *, lead: str, separator: str, last_separator: str | None) -> str:
+    """`items` joined, the last gap written as `last_separator` when one is given."""
+    if last_separator is None or len(items) < 2:
+        return f"{lead}{separator.join(items)}"
+    return f"{lead}{separator.join(items[:-1])}{last_separator}{items[-1]}"
+
+
+def _listing(
+    names: Iterable[str],
+    *,
+    prefix: str,
+    lead: str,
+    separator: str,
+    last_separator: str | None,
+    budget: int,
+) -> tuple[str, bool]:
+    """The bounded listing, and whether every name is shown.
+
+    `last_separator` only ever writes the gap between the last two names of a complete listing;
+    a list that had to drop names always uses `separator`, so the ellipsis never follows a
+    conjunction.
+    """
+    items = [f"{prefix}{name}" for name in names]
+    if not items:
+        return "", True
+    listed = _joined(items, lead=lead, separator=separator, last_separator=last_separator)
+    if len(listed.encode("utf-8", errors="ignore")) <= budget:
+        return listed, True
+    ellipsis = len(_ELLIPSIS.encode("utf-8"))
+    lead_size = len(lead.encode("utf-8", errors="ignore"))
+    if lead_size + ellipsis > budget:
+        return "", False
+    kept: list[str] = []
+    size = lead_size
+    for item in items:
+        added = len(item.encode("utf-8", errors="ignore")) + (
+            len(separator.encode("utf-8", errors="ignore")) if kept else 0
+        )
+        if size + added + ellipsis > budget:
+            break
+        kept.append(item)
+        size += added
+    return f"{lead}{separator.join(kept)}{_ELLIPSIS}", False
+
+
 def bounded_names(
     names: Iterable[str],
     *,
@@ -236,27 +281,14 @@ def bounded_names(
     joins them. Names are kept whole; a list that does not fit ends with an ellipsis instead of
     being cut mid-name.
     """
-    items = [f"{prefix}{name}" for name in names]
-    if not items:
-        return ""
-    listed = f"{lead}{separator.join(items)}"
-    if len(listed.encode("utf-8", errors="ignore")) <= budget:
-        return listed
-    ellipsis = len(_ELLIPSIS.encode("utf-8"))
-    lead_size = len(lead.encode("utf-8", errors="ignore"))
-    if lead_size + ellipsis > budget:
-        return ""
-    kept: list[str] = []
-    size = lead_size
-    for item in items:
-        added = len(item.encode("utf-8", errors="ignore")) + (
-            len(separator.encode("utf-8", errors="ignore")) if kept else 0
-        )
-        if size + added + ellipsis > budget:
-            break
-        kept.append(item)
-        size += added
-    return f"{lead}{separator.join(kept)}{_ELLIPSIS}"
+    return _listing(
+        names,
+        prefix=prefix,
+        lead=lead,
+        separator=separator,
+        last_separator=None,
+        budget=budget,
+    )[0]
 
 
 def did_you_mean(token: str, candidates: Iterable[str], *, prefix: str = "") -> str | None:
@@ -281,8 +313,27 @@ def did_you_mean(token: str, candidates: Iterable[str], *, prefix: str = "") -> 
         return None
     closest = min(distance for distance, _ in scored)
     names = sorted(name for distance, name in scored if distance == closest)
-    shown = [f"{prefix}{name}" for name in names]
-    listed = shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + " or " + shown[-1]
+    # Bound the whole list here, not only each name: a candidate set can be schema-sized, and
+    # the 63-byte guarantee must hold in this function wherever a caller uses it. The ` or `
+    # separator is chosen before the join is measured — swapping it in afterwards would add two
+    # bytes and could push a 63-byte list over its budget.
+    listed, complete = _listing(
+        names,
+        prefix=prefix,
+        lead="",
+        separator=", ",
+        last_separator=" or ",
+        budget=_MAX_SUGGESTION_BYTES,
+    )
+    if not complete:
+        listed = _listing(
+            names,
+            prefix=prefix,
+            lead="",
+            separator=", ",
+            last_separator=None,
+            budget=_MAX_SUGGESTION_BYTES,
+        )[0]
     return f"did you mean {listed}?"
 
 

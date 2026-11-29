@@ -159,10 +159,14 @@ class CaseNull:
 
 @dataclass(frozen=True, slots=True)
 class TupleNe:
-    """`(left keys) <> (right keys)`: two occurrences of one edge must not reuse a row."""
+    """`(left keys) <> (right keys)`: two occurrences of one edge must not reuse a row.
 
-    left: tuple[ColRef, ...]
-    right: tuple[ColRef, ...]
+    A text key column arrives as a `Collate` operand, like every other text comparison, so a
+    nondeterministic column collation cannot make two different keys compare equal.
+    """
+
+    left: tuple[SqlExpr, ...]
+    right: tuple[SqlExpr, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,14 +249,18 @@ class Recursive:
 
     The state row is one edge row (`key` identifies it for the trail, `source_columns` and
     `target_columns` carry its two ends), `at_target` says which end the walk arrived at (only an
-    undirected walk needs it), and `trail` is every row the path already read. Depth is the only
-    stopping rule, so cyclic data terminates; the trail check is semantics, not cycle detection.
+    undirected walk needs it), and `trail` is every row the path already read. `key_text` says
+    which of `key`'s columns compare as text — a declared edge property, or an undeclared foreign
+    key whose referenced node key is text — so a trail comparison pins them to code points.
+    Depth is the only stopping rule, so cyclic data terminates; the trail check is semantics, not
+    cycle detection.
     """
 
     cte: str
     edge_alias: str
     table: str
     key: tuple[str, ...]
+    key_text: tuple[bool, ...]
     source_columns: tuple[str, ...]
     target_columns: tuple[str, ...]
     left: tuple[ColRef, ...]

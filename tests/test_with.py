@@ -21,6 +21,7 @@ from cypher2sql import (
     SQLQuery,
     UnsupportedCypherError,
 )
+from cypher2sql._unsupported import hint_for
 
 REPO = Path(__file__).resolve().parent.parent
 SNAPSHOTS = REPO / "tests" / "snapshots"
@@ -280,7 +281,7 @@ def test_with_a_property_projection_is_refused_with_a_hint() -> None:
         SHOP.to_sql("MATCH (a:Customer) WITH a.name AS n RETURN n")
 
     assert caught.value.reason == "projecting a property in WITH is not supported yet"
-    assert caught.value.hint == "keep the variable itself and compare its property in WHERE"
+    assert caught.value.hint == hint_for("with-projection")
 
 
 def test_with_star_is_refused() -> None:

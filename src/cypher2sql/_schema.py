@@ -13,8 +13,9 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, get_args, runtime_checkab
 from uuid import UUID
 
 from ._errors import SchemaError, bounded_text
-from ._lexer import _TemplateLike, lex
+from ._lexer import lex
 from ._limits import Limits, _copy_limits
+from ._template import TemplateLike
 
 if TYPE_CHECKING:
     if sys.version_info >= (3, 14):
@@ -344,7 +345,7 @@ class Schema:
         object.__setattr__(self, "limits", copied_limits)
 
     def to_sql(
-        self, cypher: str | _TemplateLike, params: Mapping[str, object] | None = None
+        self, cypher: str | TemplateLike, params: Mapping[str, object] | None = None
     ) -> SQLQuery:
         """Compile one Cypher query into a parameterized `SELECT` over this schema.
 
@@ -352,7 +353,7 @@ class Schema:
         byte-identical SQL. A query it cannot compile raises a `QueryError` subclass.
         """
         if not isinstance(cypher, str):
-            if not isinstance(cypher, _TemplateLike):
+            if not isinstance(cypher, TemplateLike):
                 raise TypeError(
                     f"cypher must be a str or a t-string template, not {type(cypher).__name__}"
                 )

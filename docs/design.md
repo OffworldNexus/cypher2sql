@@ -4,12 +4,13 @@ Internals for contributors; the user contract is `docs/tutorial.md` + `docs/api.
 
 ## Pipeline
 ```text
-to_sql(str | Template) → parse → AST with spans → bind (+ Schema) → IR → plan → relational plan → emit → SQLQuery
+to_sql(str | TemplateLike) → parse → AST with spans → bind (+ Schema) → IR → plan → relational plan → emit → SQLQuery
 ```
 
-`to_sql` accepts `str | Template`. A Template is consumed structurally via a private `@runtime_checkable`
-Protocol over `.strings`/`.interpolations` (never a static `string.templatelib` import; floor 3.12): each
-interpolation becomes one AST `Param` in source order. Interpolations are a structural token list (strings plus
+`to_sql` accepts `str | TemplateLike`, where `TemplateLike` is the public `@runtime_checkable` protocol in
+`_template.py` over read-only `.strings`/`.interpolations` (never a static `string.templatelib` import; floor
+3.12): each interpolation becomes one AST `Param` in source order. A real `Template` satisfies it structurally.
+Interpolations are a structural token list (strings plus
 `Param` indices), never a sentinel in the text and never joined values; errors render `{expr}`, never the value.
 Before the AST, the front-end checks `len(.strings) == len(.interpolations) + 1` (else `TypeError`) and
 `len(text) + interpolation count <= max_query_length` (else `LimitExceededError`); values follow the `$param` rules.
@@ -18,17 +19,19 @@ Before the AST, the front-end checks `len(.strings) == len(.interpolations) + 1`
 |---|---|---|
 | `__init__.py` | re-exports + `__all__` | logic |
 | `_schema.py`, `_limits.py` | `Node`, `Edge`, `Column`, `Schema`, protocols, `Limits`, validation, `to_sql` orchestration | SQL text |
-| `_errors.py` | exceptions, caret formatting, "did you mean" (edit distance ≤ 3, ties by name; suggested names within 63 bytes), escaped query line | — |
+| `_errors.py` | exceptions, caret formatting, "did you mean" (edit distance ≤ 3, ties by name; every name hint bounded by `bounded_names` within 63 bytes), escaped query line | — |
+| `_template.py` | the public `TemplateLike` protocol (structural `.strings`/`.interpolations`, no `templatelib` import) | tokens/SQL |
+| `_unsupported.py` | the canonical refused-construct table, its hints and the generated API table | parsing |
 | `_lexer.py`, `_parser/` (`_base`, `_grammar`, `_clauses`), `_ast.py` | text → AST, syntax errors, `max_query_length`, `max_nesting` | schema lookups |
-| `_bind/` (`_base`, `_values`, `_edges`, `_patterns`, `_build`, `_predicates`, `_binder`), `_ir.py` | name resolution, type inference, param typing, semantic errors, `max_pattern_size`, `max_edge_branches` | SQL text |
+| `_bind/` (`_base`, `_values`, `_edges`, `_patterns`, `_build`, `_predicates`, `_binder`, `_names`), `_ir.py` | name resolution, type inference, param typing, semantic errors, `max_pattern_size`, `max_edge_branches` | SQL text |
 | `_infer.py` | inferred untyped paths: label BFS distance, shortest-path DAG count and walk, `max_path_length`/`max_inferred_paths` diagnostics | SQL text |
 | `_compare.py` | value-vs-value numeric comparison, fitting and folds | SQL text |
-| `_plan/` (`_nodes`, `_helpers`, `_groups`, `_rows`, `_planner`) | IR → relational plan: aliases, `EXISTS` groups, join order, predicate placement, `WITH RECURSIVE` walks | SQL text |
+| `_plan/` (`_nodes`, `_scopes`, `_uniqueness`, `_working`, `_groups`, `_rows`, `_planner`) | IR → relational plan: aliases, `EXISTS` groups, join order, predicate placement, `WITH RECURSIVE` walks | SQL text |
 | `_emit.py` | plan → text + params; the **only** identifier quoting and `%s` producer | decisions |
 
 Stages are pure functions over frozen, slotted dataclasses dispatched with `match`; `a AND b AND c` parses to n-ary nodes and every recursive descent is counted, so tree depth is ≤ `max_nesting`.
 
-One stage, one module family. `parse`, `bind` and `plan` are packages whose `__init__` re-exports the stage's entry point (`parse` / `bind` / `plan`, plus the plan's node types), while each member owns one part of that stage: in `_parser`, `__init__` is the entry point (`parse`, which closes the operator-nesting budget), `_base` the parser state and token access (with the recursive-descent nesting guard), `_grammar` the patterns, expressions and `EXISTS` bodies, `_clauses` the clauses in order; in `_bind`, `_base` holds the binder state and schema lookups, `_values` property values, `_edges` path arithmetic, `_patterns` edge and label resolution, `_build` path → IR, `_predicates` conditions and `EXISTS` bodies, `_binder` clause order; in `_plan`, `_nodes` the plan dataclasses, `_helpers` queries over bound IR, `_groups` `EXISTS` groups, `_rows` aliases, uniqueness and projections, `_planner` the outer `SELECT`. Outside a family only its `__init__` is imported (`_schema` calls `parse`/`bind`/`plan`, `_emit` reads plan nodes), so moving a member never crosses a stage boundary.
+One stage, one module family. `parse`, `bind` and `plan` are packages whose `__init__` re-exports the stage's entry point (`parse` / `bind` / `plan`, plus the plan's node types), while each member owns one part of that stage: in `_parser`, `__init__` is the entry point (`parse`, which closes the operator-nesting budget), `_base` the parser state and token access (with the recursive-descent nesting guard), `_grammar` the patterns, expressions and `EXISTS` bodies, `_clauses` the clauses in order; in `_bind`, `_base` holds the binder state and schema lookups, `_values` property values, `_edges` path arithmetic, `_patterns` edge and label resolution, `_build` path → IR, `_predicates` conditions and `EXISTS` bodies, `_binder` clause order, `_names` the bounded name hints; in `_plan`, `_nodes` the plan dataclasses, `_scopes` the row-scope and reference queries over bound IR, `_uniqueness` the row-identity rules, `_working` the planner's shared element/unit types, `_groups` `EXISTS` groups, `_rows` aliases, uniqueness and projections, `_planner` the outer `SELECT`. Outside a family only its `__init__` is imported (`_schema` calls `parse`/`bind`/`plan`, `_emit` reads plan nodes), so moving a member never crosses a stage boundary.
 
 - **AST** (`_ast.py`), each node has `span: Span` (0-based `[start, end)`): `Query(clauses)`; `Match(paths, where, optional)`,
   `With(items, where, distinct)` (`WithItem(name, alias)` is one whole variable, optionally renamed),
@@ -130,7 +133,10 @@ The second tier is one `WITH RECURSIVE` walk per occurrence: an open-ended `*`/`
 join. A typed walk's CTE has one state row per edge row: its two end keys, which end the walk
 arrived at, and an array of the rows the path already read. Each step leaves the arrived node in an
 orientation its label allows; the trail comparison (a `ROW(key) = ANY (trail)` check) is
-relationship uniqueness, not cycle detection. An untyped walk has one state per node it stands on:
+relationship uniqueness, not cycle detection — it compares row identities, so every key column
+whose declared type is text is pinned to code points (`(<col> COLLATE "C")`) in the base seed, in
+the step and in the `NOT (… = ANY (trail))` test, exactly as a string comparison is pinned. A
+key column with no declared text type keeps its own collation. An untyped walk has one state per node it stands on:
 the current node's label and key encoded as one `text` value (so keys of different node types can
 never collide), the hop count, and a trail of `tag:key` entries — the tag names the declared edge,
 and both orientations of one edge share it, because they read the same row. Its non-recursive term
@@ -538,7 +544,7 @@ can never be mistaken for the expected error and promoted early.
 
 1. **Schema:** protocols + reference classes + one validated `Schema`; uniform edge model; tuple keys; typed
    properties. Rejected: one class per table with class attributes (metaclass tricks).
-2. **Entry point:** `to_sql(cypher: str | Template, params)`, target = the `RETURN` variable; not `target=`.
+2. **Entry point:** `to_sql(cypher: str | TemplateLike, params)`, target = the `RETURN` variable; not `target=`.
    Template acceptance is additive; `SQLQuery.to_template()` (Python ≥ 3.14) rebuilds the emitted text as a
    `Template` with one `Interpolation` per bound parameter, and `SQLQuery.sql` stays `str`: schema-derived text,
    not a literal, so the pyright `LiteralString` cast at the `execute` call is the documented trust boundary. Reachability and emission tiers are inferred from the schema, never a query hint.

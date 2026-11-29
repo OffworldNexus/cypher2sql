@@ -27,7 +27,9 @@ from cypher2sql._ir import (
     Carrier,
     ConstValue,
     Orientation,
+    text_key,
 )
+from cypher2sql._schema import EdgeType, NodeType
 
 from ._nodes import (
     _MAX_IDENT,
@@ -68,6 +70,11 @@ from ._working import (
     _Unit,
     _WalkPlan,
 )
+
+
+def _keyed(reference: SqlExpr, text: bool) -> SqlExpr:
+    """A key column as a code-point comparison: collated when its declared type is text."""
+    return Collate(reference) if text else reference
 
 
 class _PlanRows:
@@ -314,20 +321,28 @@ class _PlanRows:
         """Pairs of declared occurrences that stand for the same edge: none may share a row."""
         return self._clause_pairs(self._bound.rels)
 
-    def _keys(self, rel: BRel) -> tuple[ColRef, ...]:
-        """The columns identifying the row one occurrence binds."""
+    def _keys(self, rel: BRel) -> tuple[SqlExpr, ...]:
+        """The columns identifying the row one occurrence binds.
+
+        A text column is a `Collate` operand, so row uniqueness compares code points even when
+        the column's collation is nondeterministic (where two distinct keys could otherwise
+        compare equal and make a legal query drop rows).
+        """
         edge = rel.edge_type
         if rel.carrier is Carrier.OWN:
             element: _Element = ("rel", rel.id)
+            return tuple(self._key_ref(element, edge, column) for column in edge.key)
+        node_type = edge.target if rel.carrier is Carrier.TARGET else edge.source
+        if rel.id in self._detached:
+            element = ("rel", rel.id)
         else:
-            node_type = edge.target if rel.carrier is Carrier.TARGET else edge.source
-            if rel.id in self._detached:
-                element = ("rel", rel.id)
-            else:
-                # One orientation, or both ends are one node: the row alias cannot vary.
-                element = self._row_element(rel, _orientations(rel)[0])
-            return tuple(self._ref(element, column) for column in node_type.key)
-        return tuple(self._ref(element, column) for column in edge.key)
+            # One orientation, or both ends are one node: the row alias cannot vary.
+            element = self._row_element(rel, _orientations(rel)[0])
+        return tuple(self._key_ref(element, node_type, column) for column in node_type.key)
+
+    def _key_ref(self, element: _Element, owner: NodeType | EdgeType, column: str) -> SqlExpr:
+        """One key column, collated when its declared type is text."""
+        return _keyed(self._ref(element, column), text_key(owner, column))
 
     def _node_keys(self, node_id: int) -> tuple[ColRef, ...]:
         """The key columns of the pattern node at this position, as this scope reads them."""
@@ -347,9 +362,7 @@ class _PlanRows:
             return ()
         columns: list[OrderColumn] = []
         for key in order.keys:
-            operand: SqlExpr = self._ref(("node", self._target), key.column)
-            if key.text:
-                operand = Collate(operand)
+            operand = _keyed(self._ref(("node", self._target), key.column), key.text)
             columns.append(OrderColumn(operand, order.descending))
         return tuple(columns)
 
@@ -406,15 +419,21 @@ class _PlanRows:
         return tuple(links)
 
     def same_row(self, left: int, right: int) -> SqlExpr | None:
-        """`left` and `right` are the same node row; `None` when that is already true."""
+        """`left` and `right` are the same node row; `None` when that is already true.
+
+        A text key column is collated on both sides, so a nondeterministic column collation
+        cannot make two different keys look equal and turn a legal zero-hop pattern into an
+        unsatisfiable one.
+        """
         if left == right:
             return None
+        node_type = self._nodes[left].node_type
         pairs = tuple(
             Eq(
-                self._ref(("node", left), column),
-                self._ref(("node", right), column),
+                self._key_ref(("node", left), node_type, column),
+                self._key_ref(("node", right), node_type, column),
             )
-            for column in self._nodes[left].node_type.key
+            for column in node_type.key
         )
         return pairs[0] if len(pairs) == 1 else And(pairs)
 
@@ -621,7 +640,9 @@ class _PlanRows:
         hop reads no second row: the walk is one join over one edge row, so it is a plain
         `EXISTS` with no `WITH RECURSIVE` and no step whose join could compare keys of different
         ends. Each orientation links the end it leaves to the left node and the end it lands on to
-        the right one, and the row is still excluded when the path already read it.
+        the right one, and the row is still excluded when the path already read it: both sides of
+        that comparison are text keys pinned to code points, so a nondeterministic column
+        collation cannot make two different rows look like one.
         """
         alias = walk.edge_alias
         alternatives: list[tuple[SqlExpr, ...]] = []
@@ -638,14 +659,26 @@ class _PlanRows:
                 for column, key in zip(landing, walk.right, strict=True)
             )
             alternatives.append(tuple(links))
-        row = tuple(ColRef(alias, column) for column in walk.key)
+        row = tuple(
+            _keyed(ColRef(alias, column), text)
+            for column, text in zip(walk.key, walk.key_text, strict=True)
+        )
         where: tuple[Conjunct, ...] = (
             *(
                 alternatives[0]
                 if len(alternatives) == 1
                 else (Or(tuple(And(links) for links in alternatives)),)
             ),
-            *(TupleNe(row, earlier) for earlier in walk.seed),
+            *(
+                TupleNe(
+                    row,
+                    tuple(
+                        _keyed(column, text)
+                        for column, text in zip(earlier, walk.key_text, strict=True)
+                    ),
+                )
+                for earlier in walk.seed
+            ),
         )
         return Exists(Group(walk.table, alias, (), where))
 

@@ -75,6 +75,34 @@ def property_type(pg: PgType) -> PropertyType:
     return _PROPERTY_TYPES[pg]
 
 
+def text_key(owner: NodeType | EdgeType, column: str) -> bool:
+    """Whether a key column is declared as a text property, so it compares by code point.
+
+    A key column the declaration does not list as a property has no declared type; its own
+    column collation then decides, so no `COLLATE "C"` is pinned for it. `edge_key_text` adds the
+    one thing a declaration does say about undeclared foreign keys: the key they point at.
+    """
+    return any(
+        entry.name == column and pg_type(entry.type) is PgType.TEXT
+        for entry in owner.properties.values()
+    )
+
+
+def edge_key_text(edge: EdgeType) -> tuple[bool, ...]:
+    """Whether each column naming one edge row compares as text, so a trail pins code points.
+
+    A key column the edge declares as a property decides its own type. An undeclared foreign-key
+    column holds the referenced node's key value at the same position, so it is text exactly when
+    that node declares its key column as text: an FK-carried text key is pinned like a declared
+    one, and a collation cannot make two different edge rows look like one.
+    """
+    carried: dict[str, bool] = {}
+    for columns, node in ((edge.source_columns, edge.source), (edge.target_columns, edge.target)):
+        for column, key in zip(columns, node.key, strict=True):
+            carried.setdefault(column, text_key(node, key))
+    return tuple(text_key(edge, column) or carried.get(column, False) for column in edge.key)
+
+
 class Op(StrEnum):
     """The comparison operators, mirroring the query's `Comparison`."""
 

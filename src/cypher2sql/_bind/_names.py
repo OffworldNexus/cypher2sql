@@ -14,23 +14,7 @@ from cypher2sql._errors import (
     bounded_text,
     did_you_mean,
 )
-from cypher2sql._ir import PgType, pg_type
-from cypher2sql._schema import (
-    Column,
-    NodeType,
-)
-
-
-def _text_key(node_type: NodeType, column: str) -> bool:
-    """Whether a key column is declared as a text property, so it orders by code point.
-
-    A key column the declaration does not list as a property has no declared type; its own
-    column collation then decides the order, so no `COLLATE "C"` is emitted for it.
-    """
-    return any(
-        entry.name == column and pg_type(entry.type) is PgType.TEXT
-        for entry in node_type.properties.values()
-    )
+from cypher2sql._schema import Column
 
 
 def _declared_properties_hint(properties: Mapping[str, Column]) -> str | None:

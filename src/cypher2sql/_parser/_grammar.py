@@ -53,6 +53,7 @@ from cypher2sql._lexer import (
     TokenKind,
     describe,
 )
+from cypher2sql._unsupported import hint_for
 
 from ._base import (
     _ARITHMETIC,
@@ -334,6 +335,13 @@ class _Grammar(_ParserBase):
     def _list_literal(self) -> ListLit:
         """`[item, ...]`, possibly empty; each item is an expression this compiler can bind."""
         opening = self._expect(TokenKind.LBRACKET)
+        if self._list_is_comprehension():
+            raise UnsupportedCypherError(
+                "a list or pattern comprehension is not supported yet",
+                query=self._query,
+                span=opening.span,
+                hint=hint_for("comprehension"),
+            )
         items: list[Expr] = []
         with self._nested(opening.span):
             if self._peek().kind is not TokenKind.RBRACKET:
@@ -343,6 +351,34 @@ class _Grammar(_ParserBase):
                     items.append(self._expression())
             closing = self._expect(TokenKind.RBRACKET)
         return ListLit(tuple(items), (opening.span[0], closing.span[1]))
+
+    def _list_is_comprehension(self) -> bool:
+        """Whether the `[` just consumed opens `[head IN tail | projection]` or `[pattern | p]`.
+
+        A pipe or a `WHERE` at the bracket's own depth is the comprehension marker; either can
+        only belong to the list form, because the list items this compiler parses are expressions
+        and never contain an unparenthesised pipe. This is a token scan, not a second parser,
+        used only to name the construct before its head would fail as an ordinary expression.
+        """
+        depth = 0
+        index = self._index
+        while index < len(self._tokens):
+            token = self._tokens[index]
+            if token.kind in (TokenKind.LPAREN, TokenKind.LBRACKET, TokenKind.LBRACE):
+                depth += 1
+            elif token.kind in (TokenKind.RPAREN, TokenKind.RBRACKET, TokenKind.RBRACE):
+                if token.kind is TokenKind.RBRACKET and depth == 0:
+                    return False
+                depth -= 1
+            elif depth == 0 and (
+                token.kind is TokenKind.PIPE
+                or (token.kind is TokenKind.KEYWORD and token.text.upper() == "WHERE")
+            ):
+                return True
+            elif token.kind is TokenKind.EOF:
+                return False
+            index += 1
+        return False
 
     def _string_predicate(self, left: Expr) -> StringPredicate:
         """`STARTS WITH`, `ENDS WITH` and `CONTAINS`, each taking one operand."""
@@ -379,6 +415,13 @@ class _Grammar(_ParserBase):
                 return Param(cast(str, token.value), token.span)
             case TokenKind.LBRACKET:
                 return self._list_literal()
+            case TokenKind.LBRACE:
+                raise UnsupportedCypherError(
+                    "a map literal is not supported yet",
+                    query=self._query,
+                    span=token.span,
+                    hint=hint_for("map-literal"),
+                )
             case TokenKind.MINUS:
                 return self._negative_number()
             case TokenKind.LPAREN:
@@ -393,6 +436,8 @@ class _Grammar(_ParserBase):
                 if token.kind is TokenKind.KEYWORD and token.text.upper() in _LITERAL_KEYWORDS:
                     self._advance()
                     return Lit(self._literal_keyword(token), token.span)
+                if token.kind is TokenKind.KEYWORD and token.text.upper() == "CASE":
+                    raise self._case_error(token)
                 if (
                     token.kind is TokenKind.KEYWORD
                     and token.text.upper() == "EXISTS"
@@ -445,8 +490,7 @@ class _Grammar(_ParserBase):
                 "a function call is not supported yet",
                 query=self._query,
                 span=(token.span[0], self._peek().span[1]),
-                hint="filter with comparisons, AND/OR/NOT, IS [NOT] NULL and pattern predicates; "
-                "function calls and aggregates are not supported",
+                hint=hint_for("function-call"),
             )
         if self._peek().kind is not TokenKind.DOT:
             return Var(owner, token.span)
@@ -548,7 +592,8 @@ class _Grammar(_ParserBase):
             return self._exists_match(token.span[0])
         if token.kind is TokenKind.KEYWORD and token.text.upper() in _UNSUPPORTED_CLAUSES:
             raise UnsupportedCypherError(
-                f"{_UNSUPPORTED_CLAUSES[token.text.upper()]} inside EXISTS is not supported yet",
+                f"{_UNSUPPORTED_CLAUSES[token.text.upper()].construct} inside EXISTS is not "
+                "supported yet",
                 query=self._query,
                 span=token.span,
                 hint="an EXISTS body may contain MATCH and WHERE only",
@@ -565,6 +610,7 @@ class _Grammar(_ParserBase):
         )
 
     def _exists_match(self, start: int) -> ExistsMatch:
+        self._reject_named_path()
         if self._peek().kind is not TokenKind.LPAREN:
             raise self._syntax(
                 f"expected a pattern, found {describe(self._peek())}", self._peek().span

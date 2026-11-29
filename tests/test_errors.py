@@ -25,8 +25,13 @@ from cypher2sql import (
     SchemaError,
     UnsupportedCypherError,
 )
-from cypher2sql._errors import _MAX_SCHEMA_MESSAGE_BYTES, _pointer
-from cypher2sql._lexer import _InterpolationLike
+from cypher2sql._errors import (
+    _MAX_SCHEMA_MESSAGE_BYTES,
+    _MAX_SUGGESTION_BYTES,
+    _pointer,
+    did_you_mean,
+)
+from cypher2sql._template import Interpolation
 
 CUSTOMER = Node("Customer", table="customer", key="id", properties={"name": str, "country": str})
 ORDER = Node("Order", table="order", key="id")
@@ -316,7 +321,7 @@ class _TextTemplate:
     """A template-shaped object with no interpolations, so a `$name` stays in its text."""
 
     strings: tuple[str, ...]
-    interpolations: tuple[_InterpolationLike, ...]
+    interpolations: tuple[Interpolation, ...]
 
     def __init__(self, *strings: str) -> None:
         self.strings = strings
@@ -544,6 +549,64 @@ def test_a_declared_name_list_stays_inside_the_hint_budget() -> None:
     assert error.hint is not None
     assert len(error.hint.encode("utf-8")) <= 63
     assert error.hint.endswith("\u2026")
+
+
+# ---------------------------------------------------------------- the suggestion list's budget
+
+# The two separators a suggestion list can use differ by two bytes, so a list one name-size away
+# from the budget is where the ` or ` form used to escape it.
+_LONG_A = "a" * 28 + "b"
+_LONG_B = "a" * 29 + "b"
+
+
+def listed_name_bytes(hint: str) -> int:
+    """The UTF-8 size of the name list inside a `did you mean ...?` hint, separators included."""
+    prefix = "did you mean "
+    assert hint.startswith(prefix)
+    assert hint.endswith("?")
+    return len(hint[len(prefix) : -1].encode("utf-8"))
+
+
+def test_the_or_join_is_used_at_exactly_the_byte_budget() -> None:
+    # 30 + len(" or ") + 29 == 63: the longest list that may still read as a sentence.
+    hint = did_you_mean("a" * 29, [_LONG_A, _LONG_B])
+
+    assert hint == f"did you mean {_LONG_B} or {_LONG_A}?"
+    assert listed_name_bytes(hint) == _MAX_SUGGESTION_BYTES
+
+
+def test_two_bytes_over_the_budget_falls_back_to_the_comma_join() -> None:
+    # 30 + len(" or ") + 30 == 64, while the comma join is exactly 62: the design's probe.
+    names = ["a" * 30, _LONG_B]
+    hint = did_you_mean("a" * 29, names)
+
+    assert hint == f"did you mean {names[0]}, {names[1]}?"
+    assert listed_name_bytes(hint) == 62
+
+
+def test_a_near_equal_declared_pair_at_the_boundary_reads_as_a_sentence() -> None:
+    node = Node("Boundary", table="boundary", key="id", properties={_LONG_A: str, _LONG_B: str})
+
+    error = error_of(
+        f"MATCH (n:Boundary {{{'a' * 29}: 'x'}}) RETURN n", schema=Schema(nodes=[node])
+    )
+
+    assert type(error) is CypherSemanticError
+    assert error.hint == f"did you mean {_LONG_B} or {_LONG_A}?"
+    assert listed_name_bytes(error.hint) == _MAX_SUGGESTION_BYTES
+
+
+def test_a_near_equal_declared_pair_past_the_boundary_keeps_the_comma_join() -> None:
+    long_c = "a" * 30
+    node = Node("Boundary", table="boundary", key="id", properties={long_c: str, _LONG_B: str})
+
+    error = error_of(
+        f"MATCH (n:Boundary {{{'a' * 29}: 'x'}}) RETURN n", schema=Schema(nodes=[node])
+    )
+
+    assert type(error) is CypherSemanticError
+    assert error.hint == f"did you mean {long_c}, {_LONG_B}?"
+    assert listed_name_bytes(error.hint) == 62
 
 
 # ---------------------------------------------------------------- bounded schema messages

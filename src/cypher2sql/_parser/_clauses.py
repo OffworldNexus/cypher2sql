@@ -31,6 +31,7 @@ from cypher2sql._lexer import (
     TokenKind,
     describe,
 )
+from cypher2sql._unsupported import hint_for
 
 from ._base import (
     _AGGREGATE_FUNCTIONS,
@@ -42,7 +43,6 @@ from ._base import (
     _ORDERING_CLAUSES,
     _PAGE_HINT,
     _RETURN_COMPREHENSION_HINT,
-    _RETURN_VALUE_HINT,
     _UNSUPPORTED_CLAUSES,
     _WITH_EXISTS_HINT,
     _WITH_ITEM_HINT,
@@ -76,7 +76,7 @@ class _Parser(_Grammar):
         trailing = self._peek()
         if trailing.kind is not TokenKind.EOF:
             if trailing.kind is TokenKind.KEYWORD and trailing.text.upper() in _UNSUPPORTED_CLAUSES:
-                raise self._unsupported(trailing, _UNSUPPORTED_CLAUSES[trailing.text.upper()])
+                raise self._unsupported_clause(trailing)
             raise self._syntax(f"expected end of query, found {describe(trailing)}", trailing.span)
         return Query(tuple(clauses), (0, len(self._query)))
 
@@ -84,12 +84,12 @@ class _Parser(_Grammar):
         token = self._peek()
         if token.kind is TokenKind.KEYWORD and token.text.upper() in _ORDERING_CLAUSES:
             raise self._syntax(
-                f"{_UNSUPPORTED_CLAUSES[token.text.upper()]} must follow RETURN",
+                f"{_UNSUPPORTED_CLAUSES[token.text.upper()].construct} must follow RETURN",
                 token.span,
                 hint="put ORDER BY, SKIP and LIMIT at the end of the query, after RETURN",
             )
         if token.kind is TokenKind.KEYWORD and token.text.upper() in _UNSUPPORTED_CLAUSES:
-            raise self._unsupported(token, _UNSUPPORTED_CLAUSES[token.text.upper()])
+            raise self._unsupported_clause(token)
         raise self._syntax(f"expected a clause, found {describe(token)}", token.span)
 
     def _match(self) -> Match:
@@ -104,6 +104,7 @@ class _Parser(_Grammar):
                     self._peek().span,
                 )
         self._advance()
+        self._reject_named_path()
         paths = tuple(self._paths())
         where = self._where() if self._at_keyword("WHERE") else None
         end = where.span[1] if where is not None else paths[-1].span[1]
@@ -111,6 +112,7 @@ class _Parser(_Grammar):
 
     def _create(self) -> Create:
         start = self._advance()
+        self._reject_named_path()
         paths = tuple(self._paths())
         return Create(paths, (start.span[0], paths[-1].span[1]))
 
@@ -151,6 +153,8 @@ class _Parser(_Grammar):
                 span=(token.span[0], self._peek(1).span[1]),
                 hint=_WITH_EXISTS_HINT,
             )
+        if self._at_keyword("CASE"):
+            raise self._case_error(token)
         var = self._name("a variable")
         if self._peek().kind is TokenKind.LPAREN:
             feature = (
@@ -171,7 +175,7 @@ class _Parser(_Grammar):
                 "projecting a property in WITH is not supported yet",
                 query=self._query,
                 span=(var.span[0], key.span[1]),
-                hint="keep the variable itself and compare its property in WHERE",
+                hint=_WITH_ITEM_HINT,
             )
         alias = None
         if self._at_keyword("AS"):
@@ -186,7 +190,7 @@ class _Parser(_Grammar):
         for word in ("ORDER", "SKIP", "LIMIT"):
             if self._at_keyword(word):
                 raise UnsupportedCypherError(
-                    f"{_UNSUPPORTED_CLAUSES[word]} in WITH is not supported yet",
+                    f"{_UNSUPPORTED_CLAUSES[word].construct} in WITH is not supported yet",
                     query=self._query,
                     span=token.span,
                     hint=_WITH_ORDER_HINT,
@@ -206,7 +210,7 @@ class _Parser(_Grammar):
             self._advance()
             distinct = True
         if self._peek().kind is TokenKind.STAR:
-            raise self._unsupported(self._peek(), "RETURN *")
+            raise self._unsupported(self._peek(), "RETURN *", hint=hint_for("projection"))
         if self._peek().kind is TokenKind.LBRACKET:
             opening = self._peek()
             raise UnsupportedCypherError(
@@ -215,17 +219,17 @@ class _Parser(_Grammar):
                 span=opening.span,
                 hint=_RETURN_COMPREHENSION_HINT,
             )
+        if self._at_keyword("CASE"):
+            raise self._case_error(self._peek())
         var = self._name("a variable")
         trailing = self._peek()
         if trailing.kind is TokenKind.LPAREN:
-            feature = (
-                "aggregation" if var.text.upper() in _AGGREGATE_FUNCTIONS else "a function call"
-            )
+            aggregate = var.text.upper() in _AGGREGATE_FUNCTIONS
             raise UnsupportedCypherError(
-                f"{feature} is not supported yet",
+                f"{'aggregation' if aggregate else 'a function call'} is not supported yet",
                 query=self._query,
                 span=(var.span[0], trailing.span[1]),
-                hint=_RETURN_VALUE_HINT,
+                hint=hint_for("aggregation" if aggregate else "function-call"),
             )
         if trailing.kind is TokenKind.LBRACKET:
             # `p[0]` and `p[0..2]`: a key set has no elements, so indexing is refused here
@@ -234,7 +238,7 @@ class _Parser(_Grammar):
                 "list indexing is not supported yet",
                 query=self._query,
                 span=(var.span[0], trailing.span[1]),
-                hint=_RETURN_VALUE_HINT,
+                hint=hint_for("list-index"),
             )
         if trailing.kind is TokenKind.DOT:
             self._advance()
@@ -243,10 +247,12 @@ class _Parser(_Grammar):
                 "returning a property is not supported yet",
                 query=self._query,
                 span=(var.span[0], property_name.span[1]),
-                hint="return the node variable; its key columns are selected for you",
+                hint=hint_for("projection"),
             )
         if trailing.kind is TokenKind.COMMA:
-            raise self._unsupported(trailing, "returning several values")
+            raise self._unsupported(
+                trailing, "returning several values", hint=hint_for("projection")
+            )
         order = self._order() if self._at_keyword("ORDER") else None
         skip = self._page("SKIP") if self._at_keyword("SKIP") else None
         limit = self._page("LIMIT") if self._at_keyword("LIMIT") else None

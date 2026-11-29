@@ -1,6 +1,6 @@
 # Tutorial: graph questions over your PostgreSQL schema
-In ten minutes you will describe a shop database as nodes and edges, ask it Cypher questions, and get back one plain SQL query selecting primary keys. You need Python ≥ 3.12, PostgreSQL ≥ 15, `pip install cypher2sql psycopg` and a scratch database (`createdb shop_tutorial`).
-**Status: pre-0.1.0** — the API may still change; every example below runs in `make check` today.
+In ten minutes you will describe a shop database as nodes and edges, ask it Cypher questions, and get back one plain SQL query selecting primary keys. You need Python ≥ 3.12, PostgreSQL ≥ 15 and a scratch database (`createdb shop_tutorial`). 0.1.0 is not on PyPI yet: install from a checkout with `uv pip install .` and `uv pip install psycopg` (`pip install cypher2sql psycopg` takes over on release day).
+**Status: 0.1.0 (pre-1.0)** — the API may still change; every example below runs in `make check`, except the four t-string blocks across these docs, which run in `make check-py314` (on 3.13 they are skipped with a visible count, never silently).
 ## 1. The database you already have
 Customers, orders, products (via a join table) and reviews; load it with `psql -d shop_tutorial`:
 ```sql
@@ -303,15 +303,15 @@ WHERE EXISTS (
   WHERE n1."sku" COLLATE "C" = %s::text
     AND EXISTS (
       WITH RECURSIVE reach1 (depth, src1, dst1, trail) AS (
-        SELECT 1, e1."product_sku", e1."alternative_sku", ARRAY[ROW(e1."product_sku", e1."alternative_sku")]
+        SELECT 1, e1."product_sku", e1."alternative_sku", ARRAY[ROW((e1."product_sku" COLLATE "C"), (e1."alternative_sku" COLLATE "C"))]
         FROM "substitute" AS e1
         WHERE e1."product_sku" = n1."sku"
         UNION ALL
-        SELECT reach1.depth + 1, e1."product_sku", e1."alternative_sku", reach1.trail || ROW(e1."product_sku", e1."alternative_sku")
+        SELECT reach1.depth + 1, e1."product_sku", e1."alternative_sku", reach1.trail || ROW((e1."product_sku" COLLATE "C"), (e1."alternative_sku" COLLATE "C"))
         FROM reach1
         JOIN "substitute" AS e1 ON e1."product_sku" = reach1.dst1
         WHERE reach1.depth < 8
-          AND NOT (ROW(e1."product_sku", e1."alternative_sku") = ANY (reach1.trail))
+          AND NOT (ROW((e1."product_sku" COLLATE "C"), (e1."alternative_sku" COLLATE "C")) = ANY (reach1.trail))
       )
       SELECT 1
       FROM reach1

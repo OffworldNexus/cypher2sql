@@ -11,9 +11,11 @@ force-pushed, tagged or merged by an agent.
    `pyproject.toml` and fails if the changelog disagrees.
 2. **Changelog.** `CHANGELOG.md` has a dated `## <version> — YYYY-MM-DD` entry covering what
    actually shipped, plus known limits. No `unreleased` heading is left.
-3. **Docs.** `README.md` shows the stable `pip install cypher2sql` line, and every code block of
-   the tutorial, the API reference and the README runs: `make check`. Docs that describe an
-   unbuilt API use the harness's `pending: #N` marker, and no such marker may survive a release.
+3. **Docs.** `README.md` shows the stable `pip install cypher2sql` line, and every `sql`/`python`
+   fence of the tutorial, the API reference and the README runs: `make check` (the four t-string
+   blocks run under `make check-py314`; below 3.14 `make check` reports them as skipped). Docs that
+   describe an unbuilt API use the harness's `pending: #N` marker, and no such marker may survive a
+   release.
 4. **TCK.** `make tck` is green and its first line records the live split. The in-scope count is
    a ratchet: copy `in-scope passing: N / N` into the PR body and never lower
    `tests/tck/scope.toml`'s `in_scope_floor` for a release. Record `planned: P` in the PR body
@@ -62,7 +64,38 @@ install, tutorial smoke).
 4. After the merge, the next `release/<version>` branch is cut from the updated `develop`, and the
    next milestone's issues are the only release target.
 
-Publishing to PyPI is a human step outside CI: upload `dist/*` built by the release commit and
-check the project page shows no dependencies, the `Apache-2.0` license and the
-`Typing :: Typed` classifier. The project page renders metadata, not wheel contents; that the
-wheel itself ships `py.typed` is proved by `tests/test_packaging.py` inspecting the built wheel.
+## Publishing
+
+The `pip install cypher2sql` line in the README (and the tutorial's `pip install cypher2sql
+psycopg`) becomes true only after the first publish below: before that it names the release
+target, not an installable distribution. A human publishes, never an agent, and only after the
+release PR has merged into `develop`.
+
+`.github/workflows/publish.yml` is **`workflow_dispatch`-only** — no push, tag or schedule runs it.
+It builds the sdist and wheel and uploads both with **PyPI trusted publishing** (OIDC; the job has
+`id-token: write` and `environment: release`, so no token secret exists). Before the first run,
+configure a trusted publisher on PyPI for this repository, workflow `publish.yml` and environment
+`release`; that setting goes through the ask-human issue.
+
+1. Open **Actions → publish → Run workflow** on `develop`, after the release PR merge.
+2. Wait for both artifacts to upload, then run the post-publish gate against the index, not the
+   checkout:
+
+```bash
+uv venv /tmp/c2s-pypi
+uv pip install --python /tmp/c2s-pypi/bin/python cypher2sql
+/tmp/c2s-pypi/bin/python -c 'from cypher2sql import Edge, Node, Schema; c = Node("Customer", table="customer", key="id", properties={"country": str}); o = Node("Order", table="order", key="id"); s = Schema(nodes=[c, o], edges=[Edge("PLACED", c, o, source_columns="customer_id")]); print(s.to_sql("MATCH (c:Customer {country: $country})-[:PLACED]->(:Order) RETURN c", {"country": "FR"}).sql)'
+```
+
+The printed SQL must start `SELECT n1."id"`; a `No matching distribution found` from pip means the
+release is not visible on the index pip used. Also check the project page shows no dependencies,
+the `Apache-2.0` license and the `Typing :: Typed` classifier. The project page renders metadata,
+not wheel contents; that the wheel itself ships `py.typed` is proved by `tests/test_packaging.py`
+inspecting the built wheel.
+
+If the workflow is unavailable, the same artifacts built by the release commit can be uploaded by
+hand with the exact fallback:
+
+```bash
+uv publish dist/*
+```

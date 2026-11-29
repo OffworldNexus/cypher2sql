@@ -46,10 +46,11 @@ from cypher2sql._ir import (
     BWalk,
     ConstValue,
     PgType,
+    text_key,
 )
+from cypher2sql._unsupported import hint_for
 
 from ._base import _DECLARE_IN_MATCH, _DROPPED_BY_WITH, _WITH_ITEMS_SEE_BEFORE
-from ._names import _text_key
 from ._predicates import _Predicates
 
 
@@ -71,7 +72,10 @@ class _Binder(_Predicates):
             match clause:
                 case Create():
                     raise UnsupportedCypherError(
-                        "CREATE is not supported yet", query=self._text, span=clause.span
+                        "CREATE is not supported yet",
+                        query=self._text,
+                        span=clause.span,
+                        hint=hint_for("write"),
                     )
                 case With():
                     # A `WITH` is a variable-scope boundary, not a pattern clause: its `WHERE`
@@ -164,6 +168,14 @@ class _Binder(_Predicates):
                 "a query must end with RETURN", query=self._text, span=query.span
             )
         target = self._variables.get(target_return.var.text)
+        if target is None and target_return.var.text in self._rel_vars:
+            # A relationship has no key set of its own; the result is one node type's keys.
+            raise UnsupportedCypherError(
+                "returning a relationship is not supported yet",
+                query=self._text,
+                span=target_return.var.span,
+                hint=hint_for("projection"),
+            )
         if target is None:
             raise self._unknown_variable(target_return.var.text, target_return.var.span)
         if any(node.id == target.id for scope in scopes if scope.optional for node in scope.nodes):
@@ -244,10 +256,10 @@ class _Binder(_Predicates):
                 "cannot order by a variable other than the returned one",
                 query=self._text,
                 span=item.var.span,
-                hint="the result is a key set: ORDER BY the variable RETURN names, e.g. ORDER BY o",
+                hint=hint_for("order-by"),
             )
         node_type = target.node_type
-        keys = tuple(BOrderKey(column, _text_key(node_type, column)) for column in node_type.key)
+        keys = tuple(BOrderKey(column, text_key(node_type, column)) for column in node_type.key)
         return BOrder(keys, item.direction is SortDirection.DESC)
 
     def _page(self, page: Page, values: list[object]) -> BValue:

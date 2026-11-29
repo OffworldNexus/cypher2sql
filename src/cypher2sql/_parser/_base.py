@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import cast
 
 from cypher2sql._ast import (
@@ -32,6 +33,7 @@ from cypher2sql._lexer import (
     describe,
 )
 from cypher2sql._limits import Limits
+from cypher2sql._unsupported import hint_for
 
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
@@ -49,21 +51,33 @@ _EXISTS_RETURN_LAST_HINT = (
     "move RETURN to the end of the EXISTS body, or drop it: it changes no answer"
 )
 
-_UNSUPPORTED_CLAUSES: dict[str, str] = {
-    "CALL": "CALL",
-    "DELETE": "DELETE",
-    "DETACH": "DETACH DELETE",
-    "FOREACH": "FOREACH",
-    "LIMIT": "LIMIT",
-    "MERGE": "MERGE",
-    "ORDER": "ORDER BY",
-    "REMOVE": "REMOVE",
-    "SET": "SET",
-    "SKIP": "SKIP",
-    "UNION": "UNION",
-    "UNWIND": "UNWIND",
-    "USING": "USING",
-    "YIELD": "YIELD",
+
+@dataclass(frozen=True, slots=True)
+class _RefusedClause:
+    """One refused clause keyword: the construct the refusal names, and its table row."""
+
+    construct: str
+    key: str | None
+
+
+#: Every clause keyword the parser refuses, how the refusal names it and the `_unsupported` table
+#: row its documented hint comes from; a clause with no row (`USING`, `YIELD`, a misplaced
+#: `LIMIT`) is refused without a hint.
+_UNSUPPORTED_CLAUSES: dict[str, _RefusedClause] = {
+    "CALL": _RefusedClause("CALL", "call"),
+    "DELETE": _RefusedClause("DELETE", "write"),
+    "DETACH": _RefusedClause("DETACH DELETE", "write"),
+    "FOREACH": _RefusedClause("FOREACH", "foreach"),
+    "LIMIT": _RefusedClause("LIMIT", None),
+    "MERGE": _RefusedClause("MERGE", "write"),
+    "ORDER": _RefusedClause("ORDER BY", None),
+    "REMOVE": _RefusedClause("REMOVE", "write"),
+    "SET": _RefusedClause("SET", "write"),
+    "SKIP": _RefusedClause("SKIP", None),
+    "UNION": _RefusedClause("UNION", "union"),
+    "UNWIND": _RefusedClause("UNWIND", "unwind"),
+    "USING": _RefusedClause("USING", None),
+    "YIELD": _RefusedClause("YIELD", None),
 }
 
 _LITERAL_KEYWORDS = frozenset({"TRUE", "FALSE", "NULL"})
@@ -81,14 +95,10 @@ _AGGREGATE_FUNCTIONS = frozenset(
         "SUM",
     }
 )
-_WITH_ITEM_HINT = "WITH keeps whole variables: list them, optionally renaming one with AS"
-_WITH_ORDER_HINT = "filter with WHERE instead; a key set has no order or page in this compiler"
-_ORDER_HINT = "the result is a key set: order by the variable RETURN names, e.g. ORDER BY o"
-_RETURN_VALUE_HINT = "return the variable; its key columns are selected for you"
-_RETURN_COMPREHENSION_HINT = (
-    "ask the question with a pattern predicate or EXISTS { MATCH ... } in WHERE; "
-    "then return the variable"
-)
+_WITH_ITEM_HINT = hint_for("with-projection")
+_WITH_ORDER_HINT = hint_for("with-order")
+_ORDER_HINT = hint_for("order-by")
+_RETURN_COMPREHENSION_HINT = hint_for("comprehension")
 _PAGE_HINT = "write an integer literal or a $parameter, e.g. SKIP 10 or LIMIT $limit"
 _CLAUSE_ORDER_HINT = "write RETURN v ORDER BY v SKIP n LIMIT n, in that order"
 _ORDERING_CLAUSES = frozenset({"ORDER", "SKIP", "LIMIT"})
@@ -139,9 +149,38 @@ class _ParserBase:
     def _syntax(self, reason: str, span: Span, *, hint: str | None = None) -> CypherSyntaxError:
         return CypherSyntaxError(reason, query=self._query, span=span, hint=hint)
 
-    def _unsupported(self, token: Token, feature: str) -> UnsupportedCypherError:
+    def _unsupported(
+        self, token: Token, feature: str, *, hint: str | None = None
+    ) -> UnsupportedCypherError:
         return UnsupportedCypherError(
-            f"{feature} is not supported yet", query=self._query, span=token.span
+            f"{feature} is not supported yet", query=self._query, span=token.span, hint=hint
+        )
+
+    def _unsupported_clause(self, token: Token) -> UnsupportedCypherError:
+        """A refused clause keyword, carrying its documented construct's hint when it has one."""
+        refusal = _UNSUPPORTED_CLAUSES[token.text.upper()]
+        hint = hint_for(refusal.key) if refusal.key is not None else None
+        return self._unsupported(token, refusal.construct, hint=hint)
+
+    def _reject_named_path(self) -> None:
+        """`MATCH p = …` and `CREATE p = …` bind a path name, which 0.1.0 does not compile."""
+        first = self._peek()
+        assignment = self._peek(1)
+        if first.kind in (TokenKind.IDENT, TokenKind.KEYWORD) and assignment.kind is TokenKind.EQ:
+            raise UnsupportedCypherError(
+                "a named path is not supported yet",
+                query=self._query,
+                span=(first.span[0], assignment.span[1]),
+                hint=hint_for("named-path"),
+            )
+
+    def _case_error(self, token: Token) -> UnsupportedCypherError:
+        """`CASE` builds a value, which a key-set compiler does not project."""
+        return UnsupportedCypherError(
+            "CASE is not supported yet",
+            query=self._query,
+            span=token.span,
+            hint=hint_for("case"),
         )
 
     def _expect(self, kind: TokenKind) -> Token:

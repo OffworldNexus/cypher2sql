@@ -26,9 +26,11 @@ tck:
 
 # The docs contain `python requires: py3.14` blocks (t-strings); run them on 3.14, where the
 # harness executes them instead of skipping them. The template tests run here too: their stdlib
-# `Template` cases are 3.14-only, and this run must never skip them. The last line re-counts the
-# skipped blocks with the docs harness's own counter on this interpreter, so the CI job can
-# assert exactly `skipped 0 blocks requiring python 3.14` after the run proved they executed.
+# `Template` cases are 3.14-only, and this run must never skip them. The single below-3.14-only
+# test, `test_to_template_requires_python_3_14`, is the one expected skip here. The last line
+# re-counts the skipped blocks with the docs harness's own counter on this interpreter, so the CI
+# job can assert exactly `skipped 0 blocks requiring python 3.14` after the run proved they
+# executed.
 check-py314:
 	UV_PROJECT_ENVIRONMENT=$(PY314_ENV) $(UV) --python 3.14 pytest tests/test_docs.py tests/test_templates.py
 	UV_PROJECT_ENVIRONMENT=$(PY314_ENV) $(UV) --python 3.14 python -c 'from tests.test_docs import BLOCKS, is_skipped, skip_message; print(skip_message(sum(1 for block in BLOCKS if is_skipped(block))))'

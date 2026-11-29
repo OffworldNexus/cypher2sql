@@ -39,6 +39,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from tests._markdown import FENCE, Fence, HarnessError, fences
+
 if TYPE_CHECKING:
     from tests.conftest import DocumentDatabase
 
@@ -50,21 +52,8 @@ DOCUMENTS: tuple[Path, ...] = (
     Path("README.md"),
 )
 PYTHON_3_14: tuple[int, int] = (3, 14)
-FENCE = re.compile(r"^[ \t]*```(?P<info>.*)$")
 PENDING = re.compile(r"^[ \t]*<!--[ \t]*pending:[ \t]*#(?P<number>\d+)[ \t]*-->[ \t]*$")
 REQUIREMENT = re.compile(r"^py(?P<major>\d+)\.(?P<minor>\d+)$")
-
-
-class HarnessError(Exception):
-    """The markdown broke the harness contract (as opposed to a block that fails)."""
-
-
-@dataclass(frozen=True, slots=True)
-class _Fence:
-    start: int
-    end: int
-    info: str
-    body: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,34 +101,9 @@ def _parse_info(info: str, where: str) -> tuple[str, bool]:
     return language, True
 
 
-def _fences(lines: Sequence[str], path: Path) -> list[_Fence]:
-    fences: list[_Fence] = []
-    index = 0
-    while index < len(lines):
-        opening = FENCE.match(lines[index])
-        if opening is None:
-            index += 1
-            continue
-        closing = index + 1
-        while closing < len(lines) and lines[closing].strip() != "```":
-            closing += 1
-        if closing == len(lines):
-            raise HarnessError(f"{path}:{index + 1}: unclosed ``` fence")
-        fences.append(
-            _Fence(
-                start=index,
-                end=closing,
-                info=opening.group("info").strip(),
-                body="\n".join(lines[index + 1 : closing]),
-            )
-        )
-        index = closing + 1
-    return fences
-
-
-def _pending_markers(lines: Sequence[str], fences: Sequence[_Fence], path: Path) -> dict[int, int]:
+def _pending_markers(lines: Sequence[str], blocks: Sequence[Fence], path: Path) -> dict[int, int]:
     """Map the line index of each python fence to the issue of the pending marker above it."""
-    inside = {index for fence in fences for index in range(fence.start, fence.end + 1)}
+    inside = {index for fence in blocks for index in range(fence.start, fence.end + 1)}
     markers: dict[int, int] = {}
     for index, line in enumerate(lines):
         if index in inside:
@@ -154,7 +118,7 @@ def _pending_markers(lines: Sequence[str], fences: Sequence[_Fence], path: Path)
             raise HarnessError(
                 f"{where}: a pending marker must sit directly above a ```python fence"
             )
-        fence = next((item for item in fences if item.start == index + 1), None)
+        fence = next((item for item in blocks if item.start == index + 1), None)
         info = fence.info if fence is not None else opening.group("info").strip()
         language, _ = _parse_info(info, f"{path}:{index + 2}")
         if language != "python":
@@ -169,11 +133,11 @@ def _pending_markers(lines: Sequence[str], fences: Sequence[_Fence], path: Path)
 def parse_blocks(text: str, path: Path) -> tuple[Block, ...]:
     """Every executable fence of one markdown document, in order, with its output fence."""
     lines = text.splitlines()
-    fences = _fences(lines, path)
-    markers = _pending_markers(lines, fences, path)
+    found = fences(lines, path)
+    markers = _pending_markers(lines, found, path)
     blocks: list[Block] = []
     previous: int | None = None
-    for fence in fences:
+    for fence in found:
         where = f"{path}:{fence.start + 1}"
         language, requires_py314 = _parse_info(fence.info, where)
         if language.endswith("output"):

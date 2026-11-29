@@ -37,6 +37,7 @@ from cypher2sql._errors import CypherSyntaxError, UnsupportedCypherError
 from cypher2sql._lexer import TokenKind, tokenize
 from cypher2sql._limits import Limits
 from cypher2sql._parser import parse
+from cypher2sql._unsupported import hint_for
 
 
 def parse_query(text: str, limits: Limits | None = None) -> Query:
@@ -367,7 +368,7 @@ def test_returning_a_property_spans_the_access_and_hints_the_variable() -> None:
 
     assert caught.value.reason == "returning a property is not supported yet"
     assert caught.value.span == (text.index("c.name"), len(text))
-    assert caught.value.hint == "return the node variable; its key columns are selected for you"
+    assert caught.value.hint == hint_for("projection")
 
 
 def test_returning_several_values_is_unsupported() -> None:
@@ -388,7 +389,7 @@ def test_returning_several_values_is_unsupported() -> None:
             "MATCH (p:Product) RETURN size(p.sku)",
             "a function call is not supported yet",
             "size(",
-            "return the variable; its key columns are selected for you",
+            hint_for("function-call"),
         ),
         (
             "MATCH (p:Product) RETURN p[0]",

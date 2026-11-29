@@ -128,6 +128,30 @@ def create_collation(
     db.execute(f"CREATE COLLATION {quote(name)} ({', '.join(parts)})")
 
 
+def create_case_insensitive_collation(
+    db: psycopg.Connection[tuple[object, ...]], name: str
+) -> None:
+    """A nondeterministic ICU collation under which `'FR'` and `'fr'` compare equal.
+
+    A server that cannot provide it, or one where the collation does not fold case, fails loudly:
+    a case-insensitive test whose column is not case-insensitive would prove nothing.
+    """
+    try:
+        create_collation(db, name, provider="icu", locale="und-u-ks-level1", deterministic=False)
+    except psycopg.Error as error:
+        raise RuntimeError(
+            "this PostgreSQL cannot create the nondeterministic ICU collation "
+            f"und-u-ks-level1 ({str(error).splitlines()[0]}); the case-insensitive matrix must "
+            "not be skipped"
+        ) from error
+    row = db.execute(f"SELECT 'FR'::text = 'fr'::text COLLATE {quote(name)}").fetchone()
+    if row != (True,):
+        raise RuntimeError(
+            f"collation {name} does not compare 'FR' with 'fr' equal, so the row-diff would be "
+            "vacuous"
+        )
+
+
 def _literal(text: str) -> str:
     """A SQL string literal for test-owned text, with `'` doubled."""
     return "'" + text.replace("'", "''") + "'"

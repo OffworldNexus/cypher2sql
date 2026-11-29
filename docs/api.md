@@ -1,6 +1,6 @@
 # API reference
 Everything public is importable from `cypher2sql`; anything else is private and may change.
-**Status: pre-0.1.0** — the API may still change; every example below runs in `make check` today.
+**Status: 0.1.0 (pre-1.0)** — the API may still change; every example below runs in `make check`, except the four t-string blocks across these docs, which run in `make check-py314` (on 3.13 they are skipped with a visible count, never silently).
 
 | Name | Kind | Purpose |
 |---|---|---|
@@ -8,6 +8,7 @@ Everything public is importable from `cypher2sql`; anything else is private and 
 | `Node`, `Edge`, `Column` | classes | Ready-made declarations of node types, edge types, renamed columns |
 | `PropertyType` | type alias | The eight Python types a property may have (see [`Node`](#node-and-column)) |
 | `NodeType`, `EdgeType` | protocols | What `Schema` accepts, if you prefer your own classes |
+| `TemplateLike` | protocol | The structural shape of a t-string (`.strings`, `.interpolations`), accepted on every Python version |
 | `Limits` | class | Resource limits for untrusted queries |
 | `SQLQuery` | frozen dataclass | The result: SQL text, parameters, key column names |
 | `Cypher2SQLError` and subclasses | exceptions | See [Errors](#errors) |
@@ -26,9 +27,9 @@ shop = Schema(
 ## `Schema`
 ```text
 Schema(*, nodes: Iterable[NodeType], edges: Iterable[EdgeType] = (), limits: Limits = Limits())
-Schema.to_sql(cypher: str | Template, params: Mapping[str, object] | None = None) -> SQLQuery
+Schema.to_sql(cypher: str | TemplateLike, params: Mapping[str, object] | None = None) -> SQLQuery
 ```
-`Schema(...)` validates every declaration, raising `SchemaError` on the first problem; it copies every declaration at construction, then is immutable and thread-safe.
+`TemplateLike` is the public structural protocol with read-only `.strings` and `.interpolations` (a stdlib `string.templatelib.Template`, available on Python ≥ 3.14, satisfies it, but so does any object with those two attributes). `Schema(...)` validates every declaration, raising `SchemaError` on the first problem; it copies every declaration at construction, then is immutable and thread-safe.
 `to_sql` is pure (no database access; same input, byte-identical SQL) and raises a `QueryError` subclass when it cannot compile; the query ends in
 `RETURN [DISTINCT] v [ORDER BY v [ASC|DESC]] [SKIP operand] [LIMIT operand]` — the keys of every matching row of `v`'s
 table, each once. The result is **unordered** unless the query orders it.
@@ -182,8 +183,8 @@ PostgreSQL still uses the columns' real types. To compare the two properties wit
 both with that type — a DDL change, not a declaration edit.
 
 ## t-string queries
-On Python ≥ 3.14 a query may be a t-string: stdlib `string.templatelib.Template`, or any object with `.strings`/`.interpolations`
-(structural, no import). A Template carries every value: each interpolation is bound as a parameter, text comes from `.strings`
+On Python ≥ 3.14 a query may be a t-string: stdlib `string.templatelib.Template`, or any object satisfying the public
+`TemplateLike` protocol (`.strings`/`.interpolations`; structural, no import). A Template carries every value: each interpolation is bound as a parameter, text comes from `.strings`
 (never re-parsed from values), and the query takes no `params` (that is only for `str`); `q.params` follows the emitted SQL's
 textual order, not the interpolations' order. A `$name` left in template text is a `ParameterError` whose hint says use `{name}`.
 The structural object is accepted on every version; only the `t"..."` syntax needs 3.14. An interpolation is any object with
@@ -487,12 +488,22 @@ hint, never a bare syntax error; the alternative is usually one query away.
 
 | You write | Why it cannot compile | Do this instead |
 |---|---|---|
-| `RETURN count(*)`, `RETURN sum(o.total)` | the result is a key set, not a number | return the node variable and count its keys around the SQL (`len(rows)`, `SELECT count(*) FROM (...)`) |
-| `UNWIND $rows AS row` | `UNWIND` emits rows, not one node type's keys | filter a property with `IN` — a list literal or one list `$param` — or compile one query per value |
-| `RETURN p[0]`, `RETURN size(p.sku)` | a key set has no elements or length | return the variable; read the pieces you need alongside its keys |
-| a list literal or a list/pattern comprehension in `RETURN` | it builds a value, and the result is keys | ask a pattern question with a pattern predicate or `EXISTS { MATCH ... }` in `WHERE`, then return the variable |
-| `WITH *` | `WITH` keeps exactly the variables you list | name them: `WITH a, b` |
-| `CREATE`, `MERGE`, `SET`, `DELETE`; `RETURN *`, `RETURN n.name`, `RETURN n, m` | the compiler reads one node type's keys: it never writes and makes no projection | `RETURN` the node variable alone; run writes with your own SQL |
+| `RETURN *`, `RETURN n.name`, `RETURN n, m`, a relationship or a path | the result is one node type's key set, not a projection | return the node variable alone; its key columns are selected for you |
+| `RETURN count(*)`, `RETURN sum(o.total)` | the result is a key set, not a number | return the node variable and count its keys around the SQL (`len(rows)`, or `SELECT count(*) FROM (...)`) |
+| `size(p.sku)`, `date()`, `datetime()`, `duration()` | a function call builds a value, and temporal values are not part of the query language here | filter with comparisons, `AND`/`OR`/`NOT`, `IS [NOT] NULL` and pattern predicates; compare a stored temporal column with a value |
+| `RETURN p[0]`, `RETURN p[0..2]` | a key set has no elements or length | return the variable; read the pieces you need alongside its keys |
+| `[x IN xs \| x]`, `[(a)-->(b) \| b]` | it builds a value, and the result is keys | ask the question with a pattern predicate or `EXISTS { MATCH ... }` in `WHERE`, then return the variable |
+| a property, aggregate or function in `WITH`; `WITH *` | `WITH` keeps exactly the whole variables you list | name them: `WITH a, b`, and filter with `WHERE` |
+| `ORDER BY`, `SKIP` or `LIMIT` inside `WITH` | the result is an unordered key set until `RETURN` orders and pages it | filter with `WHERE`; order and page after `RETURN` |
+| `ORDER BY o.name`, `ORDER BY o + 1`, `ORDER BY o, p` | the result is a key set, not a projection | order by the returned variable alone, e.g. `ORDER BY o` |
+| `MATCH p = (…)->()`, `RETURN p` | a path is not a key set; path values are not supported in 0.1.0 | return the node variable; ask path questions with a pattern predicate or `EXISTS { MATCH ... }` |
+| `CASE WHEN … THEN … ELSE … END` | the result is a key set, so there is no value to compute | filter with comparisons and `AND`/`OR`/`NOT`, or compute the `CASE` around the SQL |
+| `{a: 1}` as a value | a map is not one of the declared property types, and the result is keys | compare one property at a time (`n.a = 1`), or query a JSON column in your own SQL |
+| `UNWIND $rows AS row` | `UNWIND` emits rows, not one node type's keys | filter a property with `IN` (a list literal or one list `$param`), or compile one query per value |
+| `UNION`, `UNION ALL` | two result sets are not one key set | compile one query per pattern and union their keys in your own SQL |
+| `CALL { ... }`, `CALL db.labels()` | procedures and subqueries change the row stream | compile the question as one pattern; run procedures with your own SQL |
+| `FOREACH (x IN xs \| SET ...)` | writes are not compiled | run the write loop with your own SQL |
+| `CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE` | the compiler reads one node type's keys: it never writes | run writes with your own SQL |
 
 ## Errors
 ```text
@@ -527,7 +538,7 @@ pytest id), the hint shape (`none`, or a regular expression), and an example tha
 | `CypherSemanticError` | `unknown-variable` | `^declare it in MATCH$` | `shop.to_sql("MATCH (c:Customer) RETURN x")` |
 | `CypherSemanticError` | `ambiguous-node-type` | `^add a label$` | `shop.to_sql("MATCH (c) RETURN c")` |
 | `CypherSemanticError` | `unknown-relationship` | `^relationship types: :PLACED$` | `edged.to_sql("MATCH (c:Customer)-[:LIKES]->(o:Order) RETURN c")` |
-| `UnsupportedCypherError` | `unsupported-write` | none | `shop.to_sql("CREATE (c:Customer {name: 'Ada'})")` |
+| `UnsupportedCypherError` | `unsupported-write` | `^run writes with your own SQL$` | `shop.to_sql("CREATE (c:Customer {name: 'Ada'})")` |
 | `UnsupportedCypherError` | `unsupported-order` | `^the result is a key set: order by` | `shop.to_sql("MATCH (c:Customer) RETURN c ORDER BY c.name")` |
 | `UnsupportedCypherError` | `mixed-property-types` | `^PostgreSQL compares the pair through double precision` | `mixed.to_sql("MATCH (p:Product) WHERE p.price = p.weight RETURN p")` |
 | `ParameterError` | `missing-parameter` | `^pass it in params: to_sql` | `shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c")` |

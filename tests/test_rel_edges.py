@@ -14,8 +14,12 @@ import pytest
 from cypher2sql import (
     CypherSemanticError,
     Edge,
+    Limits,
+    Node,
     Schema,
+    SQLQuery,
 )
+from tests import ddl
 from tests._rel_shop import (
     BASKET,
     FRIENDSHIP,
@@ -379,3 +383,168 @@ def test_parameters_follow_the_text_across_two_exists_groups(
     assert query.sql.count("%s") == len(query.params)
     # Ada is French, bought a MUG and wrote a 'gift' review; Grace is not French.
     assert keys(shop, query) == [(1,)]
+
+
+# ---------------------------------------------------------------- trail keys, never collation
+
+
+DEPARTURE = Node("Departure", table="departure", key="id", properties={"id": int})
+ARRIVAL = Node("Arrival", table="arrival", key="id")
+# A join table whose relationship key is a text column, so the walk's trail compares text.
+LEG = Edge(
+    "LEG",
+    DEPARTURE,
+    ARRIVAL,
+    source_columns="src",
+    target_columns="dst",
+    table="leg",
+    key="code",
+    properties={"code": str},
+)
+LEGS = Schema(nodes=[DEPARTURE, ARRIVAL], edges=[LEG], limits=Limits(open_path_length=2))
+
+# The edge key collation the test needs; created per test in the fresh database.
+CASE_INSENSITIVE = "rel_ci"
+
+
+def test_a_text_trail_key_excludes_only_the_row_the_path_read(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """A one-hop walk must not reuse a row, and must not mistake a different row for it.
+
+    An arrival is a walkable-only landing (no leg leaves it), so `LEG*` is a single `EXISTS` over
+    one row. Two rows have text keys a case-insensitive collation compares equal while their code
+    points differ: the path reads `'fr'`, the walk takes `'FR'`, and `1` must come back. Only the
+    code-point pin on both sides of the trail comparison makes that true.
+    """
+    ddl.create_case_insensitive_collation(db, CASE_INSENSITIVE)
+    ddl.create_table(db, "departure", {"id": "int"}, primary_key="id")
+    ddl.create_table(db, "arrival", {"id": "int"}, primary_key="id")
+    ddl.create_table(
+        db,
+        "leg",
+        {"src": "int", "dst": "int", "code": "text"},
+        collation={"code": CASE_INSENSITIVE},
+    )
+    ddl.insert_rows(db, "departure", [(1,), (2,)])
+    ddl.insert_rows(db, "arrival", [(10,)])
+    ddl.insert_rows(db, "leg", [(1, 10, "FR"), (2, 10, "fr")])
+
+    query = LEGS.to_sql(
+        "MATCH (a:Departure)-[:LEG*]->(b:Arrival)<-[:LEG]-(c:Departure {id: 2}) RETURN a"
+    )
+
+    assert '(e1."code" COLLATE "C") <> (r1."code" COLLATE "C")' in query.sql
+    assert keys(db, query) == [(1,)]
+
+    # Without the pin the collation makes the two rows look like one, and the walk is refused.
+    unpinned = query.sql.replace(' COLLATE "C"', "")
+    assert unpinned != query.sql
+    assert keys(db, SQLQuery(unpinned, query.params, query.columns)) == []
+
+
+HUB = Node("Hub", table="hub", key="id", properties={"id": int})
+SPOKE = Node("Spoke", table="spoke", key="code", properties={"code": str})
+# `hub.spoke_code` is the foreign key and the edge row's key; the edge declares no properties, so
+# only `Spoke.code` — the key column it points at — says the column's values are text.
+LINK = Edge("LINK", HUB, SPOKE, target_columns="spoke_code", key="spoke_code")
+LINKS = Schema(nodes=[HUB, SPOKE], edges=[LINK], limits=Limits(open_path_length=2))
+
+
+def test_an_fk_carried_text_key_is_pinned_from_the_node_key_it_points_at(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """An undeclared foreign-key key column is text exactly when its referenced key column is.
+
+    The walk reads hub row 1 through `spoke_code = 'FR'`; the trail already read hub row 2
+    through `'fr'`. A nondeterministic collation compares those equal, so only the code-point pin
+    the planner derives from `Spoke.code` keeps the legal row and rejects the reused one.
+    """
+    ddl.create_case_insensitive_collation(db, CASE_INSENSITIVE)
+    ddl.create_table(
+        db,
+        "spoke",
+        {"code": "text"},
+        primary_key="code",
+        collation={"code": CASE_INSENSITIVE},
+    )
+    ddl.create_table(
+        db,
+        "hub",
+        {"id": "int", "spoke_code": "text"},
+        primary_key="id",
+        collation={"spoke_code": CASE_INSENSITIVE},
+        constraints=[ddl.foreign_key("spoke_code", "spoke", "code")],
+    )
+    ddl.insert_rows(db, "spoke", [("FR",)])
+    ddl.insert_rows(db, "hub", [(1, "FR"), (2, "fr")])
+
+    query = LINKS.to_sql("MATCH (h:Hub)-[:LINK*]->(s:Spoke)<-[:LINK]-(g:Hub {id: 2}) RETURN h")
+
+    assert '(e1."spoke_code" COLLATE "C") <> (n3."spoke_code" COLLATE "C")' in query.sql
+    assert keys(db, query) == [(1,)]
+
+    # Without the pin the collation makes the two rows look like one, and the walk is refused.
+    unpinned = query.sql.replace(' COLLATE "C"', "")
+    assert unpinned != query.sql
+    assert keys(db, SQLQuery(unpinned, query.params, query.columns)) == []
+
+
+HOP_STOP = Node("HopStop", table="hop_stop", key="code", properties={"code": str})
+# A self-looping join table whose key is a text column: the multi-hop trail identity is text.
+HOP = Edge(
+    "HOP",
+    HOP_STOP,
+    HOP_STOP,
+    source_columns="src",
+    target_columns="dst",
+    table="hop",
+    key="link",
+    properties={"link": str},
+)
+HOPS = Schema(nodes=[HOP_STOP], edges=[HOP], limits=Limits(open_path_length=3))
+
+
+def test_a_multi_hop_walk_pins_every_text_trail_key(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """A `WITH RECURSIVE` walk's trail compares row identities, so every text key is pinned.
+
+    Two hops share the text key `link` on a case-insensitive ICU column and differ only by case,
+    so they are two different rows: `'x'` leaves the start row, `'X'` continues from its arrival.
+    The second hop must be taken — a walk from `a` reaches both `b` and `c` — and only pinning the
+    trail identity in the base seed, the recursive step and the `NOT (… = ANY (trail))` test keeps
+    it. Without the pins the second row looks like the first and `c` is lost.
+    """
+    ddl.create_case_insensitive_collation(db, CASE_INSENSITIVE)
+    ddl.create_table(db, "hop_stop", {"code": "text"}, primary_key="code")
+    ddl.create_table(
+        db,
+        "hop",
+        {"src": "text", "dst": "text", "link": "text"},
+        collation={"link": CASE_INSENSITIVE},
+    )
+    # The identity is unique by code point, the comparison the walk itself makes; a plain index
+    # on the column would reject the two raw-distinct values the case-insensitive search wants.
+    db.execute('CREATE UNIQUE INDEX "hop_link_code_point" ON "hop" ("link" COLLATE "C")')
+    ddl.insert_rows(db, "hop_stop", [("a",), ("b",), ("c",)])
+    ddl.insert_rows(db, "hop", [("a", "b", "x"), ("b", "c", "X")])
+
+    query = HOPS.to_sql("MATCH (s:HopStop)-[:HOP*]->(t:HopStop) WHERE s.code = 'a' RETURN t")
+
+    assert 'ARRAY[ROW((e1."link" COLLATE "C"))]' in query.sql
+    assert 'reach1.trail || ROW((e1."link" COLLATE "C"))' in query.sql
+    assert 'NOT (ROW((e1."link" COLLATE "C")) = ANY (reach1.trail))' in query.sql
+    assert keys(db, query) == [("b",), ("c",)]
+
+    # Without the pin the collation makes the second row look like the first, and `c` is lost.
+    unpinned = query.sql.replace(' COLLATE "C"', "")
+    assert unpinned != query.sql
+    assert keys(db, SQLQuery(unpinned, query.params, query.columns)) == [("b",)]
+
+    # A declared occurrence the path already read seeds the same pinned identity.
+    seeded = HOPS.to_sql(
+        "MATCH (s:HopStop)-[r:HOP]->(m:HopStop)-[:HOP*]->(t:HopStop) WHERE s.code = 'a' RETURN t"
+    )
+    assert 'ROW((e1."link" COLLATE "C")), ROW((r1."link" COLLATE "C"))' in seeded.sql
+    assert keys(db, seeded) == [("c",)]

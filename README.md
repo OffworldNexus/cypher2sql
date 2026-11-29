@@ -5,7 +5,9 @@ once as nodes and edges, write a Cypher pattern, and get back one plain SQL quer
 the primary keys of the nodes you asked for.
 
 > **Install:** `pip install cypher2sql` — Python ≥ 3.12, PostgreSQL ≥ 15, no runtime
-> dependencies. Every example below runs in CI against a real PostgreSQL.
+> dependencies. 0.1.0 is not on PyPI yet: install from a checkout with `uv pip install .`
+> (`pip install` takes over on release day). Every example below runs in CI against a real
+> PostgreSQL.
 
 ```python
 from cypher2sql import Edge, Node, Schema

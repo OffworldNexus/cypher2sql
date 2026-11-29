@@ -224,13 +224,17 @@ class _Emitter:
         if plain is None:
             state.append("at_target")
         state.append("trail")
-        key_row = _row(self._edge_column(edge, column) for column in recursive.key)
-        before = [_row(self.column(column) for column in row) for row in recursive.seed]
-        seed = ", ".join([key_row, *before])
+        key_row = self._trail_row(
+            [self._edge_column(edge, column) for column in recursive.key], recursive.key_text
+        )
+        before = [
+            self._trail_row([self.column(column) for column in row], recursive.key_text)
+            for row in recursive.seed
+        ]
         lines = ["EXISTS (", f"{pad}WITH RECURSIVE {cte} ({', '.join(state)}) AS ("]
         lines.extend(
             f"{inner}{line}"
-            for line in self._recursive_base(recursive, seed, before, plain is None)
+            for line in self._recursive_base(recursive, key_row, before, plain is None)
         )
         lines.append(f"{inner}UNION ALL")
         lines.extend(
@@ -248,7 +252,7 @@ class _Emitter:
         return "\n".join(lines)
 
     def _recursive_base(
-        self, recursive: Recursive, seed: str, before: list[str], with_state: bool
+        self, recursive: Recursive, key_row: str, before: list[str], with_state: bool
     ) -> list[str]:
         """The non-recursive term: the left node's key joins one edge row per orientation."""
         edge = recursive.edge_alias
@@ -275,8 +279,7 @@ class _Emitter:
         values = ["1", *columns]
         if with_state:
             values.append(_arrival(recursive.base, forwards))
-        values.append(f"ARRAY[{seed}]")
-        key_row = _row(self._edge_column(edge, column) for column in recursive.key)
+        values.append(f"ARRAY[{', '.join([key_row, *before])}]")
         lines = [
             f"SELECT {', '.join(values)}",
             f"FROM {quote_ident(recursive.table)} AS {edge}",
@@ -342,6 +345,21 @@ class _Emitter:
             f"WHERE {cte}.depth < {recursive.depth_max}",
             f"  AND NOT ({key_row} = ANY ({cte}.trail))",
         ]
+
+    def _trail_row(self, columns: Iterable[str], text: tuple[bool, ...]) -> str:
+        """One trail identity as `ROW(…)`, every declared-text key column pinned to code points.
+
+        The trail decides which edge rows a walk may still read, so two different rows must never
+        compare equal: a case-insensitive or nondeterministic collation could otherwise hide a
+        legitimate row from a multi-hop walk. Each key column whose declared type is text is
+        emitted `(<col> COLLATE "C")` — in the base seed, in the recursive step and in the
+        `NOT (… = ANY (trail))` comparison alike. A column with no declared text type keeps its
+        own collation and is written bare.
+        """
+        return _row(
+            f'({column} COLLATE "C")' if pinned else column
+            for column, pinned in zip(columns, text, strict=True)
+        )
 
     def _recursive_end(
         self,
@@ -617,8 +635,8 @@ class _Emitter:
                 return text
             case TupleNe(left=left, right=right):
                 return (
-                    f"({', '.join(self.column(column) for column in left)}) <> "
-                    f"({', '.join(self.column(column) for column in right)})"
+                    f"({', '.join(self.expression(column, indent) for column in left)}) <> "
+                    f"({', '.join(self.expression(column, indent) for column in right)})"
                 )
             case And(items=items):
                 joined = " AND ".join(self.conjunct(item, indent) for item in items)

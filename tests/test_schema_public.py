@@ -27,6 +27,7 @@ PUBLIC_NAMES = frozenset(
         "SQLQuery",
         "Schema",
         "SchemaError",
+        "TemplateLike",
         "UnsupportedCypherError",
     }
 )

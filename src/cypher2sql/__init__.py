@@ -12,6 +12,7 @@ from ._errors import (
 )
 from ._limits import Limits
 from ._schema import Column, Edge, EdgeType, Node, NodeType, PropertyType, Schema, SQLQuery
+from ._template import TemplateLike
 
 __all__ = [
     "Column",
@@ -30,5 +31,6 @@ __all__ = [
     "SQLQuery",
     "Schema",
     "SchemaError",
+    "TemplateLike",
     "UnsupportedCypherError",
 ]

@@ -14,14 +14,14 @@ accepted, so this module loads unchanged on Python 3.12/3.13.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Protocol, runtime_checkable
 
 from ._errors import CypherSyntaxError, LimitExceededError, Span, bounded_text
 from ._limits import Limits
+from ._template import Interpolation, TemplateLike
 
 _KEYWORDS = frozenset(
     {
@@ -83,46 +83,6 @@ _SIMPLE_ESCAPES = {
     "r": "\r",
     "t": "\t",
 }
-
-
-@runtime_checkable
-class _InterpolationLike(Protocol):
-    """One interpolation of a PEP 750 template (`string.templatelib.Interpolation`)."""
-
-    @property
-    def value(self) -> object:
-        """The evaluated value; it only ever becomes a bound parameter."""
-        ...
-
-    @property
-    def expression(self) -> str:
-        """The source text inside the braces, used to name the value in errors."""
-        ...
-
-    @property
-    def conversion(self) -> str | None:
-        """`!s`/`!r`/`!a`, which a value token never accepts."""
-        ...
-
-    @property
-    def format_spec(self) -> object:
-        """`:>5`, which a value token never accepts."""
-        ...
-
-
-@runtime_checkable
-class _TemplateLike(Protocol):
-    """A PEP 750 template, accepted structurally so no version has to import `templatelib`."""
-
-    @property
-    def strings(self) -> Sequence[str]:
-        """The literal text: one more entry than there are interpolations."""
-        ...
-
-    @property
-    def interpolations(self) -> Sequence[_InterpolationLike]:
-        """The values, in source order."""
-        ...
 
 
 class TokenKind(StrEnum):
@@ -236,7 +196,7 @@ def tokenize(text: str, limits: Limits) -> tuple[Token, ...]:
 
 
 def lex(
-    source: str | _TemplateLike,
+    source: str | TemplateLike,
     limits: Limits,
     params: Mapping[str, object] | None = None,
 ) -> QuerySource:
@@ -266,31 +226,32 @@ def _count(count: int, noun: str) -> str:
 
 
 def _template_parts(
-    source: _TemplateLike,
-) -> tuple[tuple[str, ...], tuple[_InterpolationLike, ...]]:
+    source: TemplateLike,
+) -> tuple[tuple[str, ...], tuple[Interpolation, ...]]:
     """The template's literal text and interpolations, after the structural shape check."""
     strings = tuple(source.strings)
-    interpolations = tuple(source.interpolations)
-    if len(strings) != len(interpolations) + 1:
+    raw = tuple(source.interpolations)
+    if len(strings) != len(raw) + 1:
         raise TypeError(
             "a template needs one more string than interpolations: "
-            f"{_count(len(strings), 'string')} for "
-            f"{_count(len(interpolations), 'interpolation')}"
+            f"{_count(len(strings), 'string')} for {_count(len(raw), 'interpolation')}"
         )
     for index, segment in enumerate(strings):
         if not isinstance(segment, str):
             raise TypeError(f"template string {index} must be a str, not {type(segment).__name__}")
-    for index, interpolation in enumerate(interpolations):
-        if not isinstance(interpolation, _InterpolationLike):
+    interpolations: list[Interpolation] = []
+    for index, interpolation in enumerate(raw):
+        if not isinstance(interpolation, Interpolation):
             raise TypeError(
                 f"template interpolation {index} must have value, expression, conversion and "
                 "format_spec"
             )
-    return strings, interpolations
+        interpolations.append(interpolation)
+    return strings, tuple(interpolations)
 
 
 def _template_source(
-    strings: tuple[str, ...], interpolations: tuple[_InterpolationLike, ...], limits: Limits
+    strings: tuple[str, ...], interpolations: tuple[Interpolation, ...], limits: Limits
 ) -> QuerySource:
     """Scan a template's text segments around its value tokens, in rendered-text positions."""
     text, spans = _render(strings, interpolations)
@@ -323,7 +284,7 @@ def _template_source(
 
 
 def _render(
-    strings: tuple[str, ...], interpolations: tuple[_InterpolationLike, ...]
+    strings: tuple[str, ...], interpolations: tuple[Interpolation, ...]
 ) -> tuple[str, tuple[Span, ...]]:
     """The text errors point into, and where each interpolation sits in it, as written."""
     parts: list[str] = []
@@ -340,7 +301,7 @@ def _render(
     return "".join(parts), tuple(spans)
 
 
-def _written(interpolation: _InterpolationLike) -> str:
+def _written(interpolation: Interpolation) -> str:
     """The interpolation exactly as the developer wrote it: `{expr}`, `{expr!r}`, `{expr:>5}`."""
     written = "{" + interpolation.expression
     if interpolation.conversion:
@@ -357,7 +318,7 @@ def _format_spec(spec: object) -> str:
 
 def _check_length(
     strings: tuple[str, ...],
-    interpolations: tuple[_InterpolationLike, ...],
+    interpolations: tuple[Interpolation, ...],
     text: str,
     limits: Limits,
 ) -> None:
@@ -374,7 +335,7 @@ def _check_length(
 
 
 def _counted_offset(
-    strings: tuple[str, ...], interpolations: tuple[_InterpolationLike, ...], limit: int
+    strings: tuple[str, ...], interpolations: tuple[Interpolation, ...], limit: int
 ) -> int:
     """Where in the rendered text the counted length first passes `limit`."""
     counted = 0
@@ -392,7 +353,7 @@ def _counted_offset(
     return offset
 
 
-def _check_interpolation(interpolation: _InterpolationLike, span: Span, text: str) -> None:
+def _check_interpolation(interpolation: Interpolation, span: Span, text: str) -> None:
     """An interpolation only ever joins the values: `{x!r}` and `{x:>5}` are rejected here."""
     written = text[span[0] : span[1]]
     expression_end = span[0] + 1 + len(interpolation.expression)

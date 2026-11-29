@@ -121,40 +121,16 @@ def _create_non_c_collation(connection: psycopg.Connection[tuple[object, ...]]) 
     )
 
 
-def _create_case_insensitive_collation(
-    connection: psycopg.Connection[tuple[object, ...]],
-) -> None:
-    """The nondeterministic ICU collation, or a loud failure naming why it is unavailable."""
-    try:
-        ddl.create_collation(
-            connection,
-            CASE_INSENSITIVE_COLLATION,
-            provider="icu",
-            locale="und-u-ks-level1",
-            deterministic=False,
-        )
-    except psycopg.Error as error:
-        pytest.fail(
-            "this PostgreSQL cannot create the nondeterministic ICU collation "
-            f"und-u-ks-level1 ({str(error).splitlines()[0]}); the collation matrix must not "
-            "be skipped"
-        )
-    quoted = ddl.quote(CASE_INSENSITIVE_COLLATION)
-    row = connection.execute(f"SELECT 'FR'::text = 'fr'::text COLLATE {quoted}").fetchone()
-    if row != (True,):
-        pytest.fail(
-            f"collation {CASE_INSENSITIVE_COLLATION} does not compare 'FR' with 'fr' equal, "
-            "so the row-diff would be vacuous"
-        )
-
-
 @pytest.fixture
 def places(
     db: psycopg.Connection[tuple[object, ...]],
 ) -> psycopg.Connection[tuple[object, ...]]:
     """The same nine rows under a C, a non-C and a nondeterministic case-insensitive column."""
     _create_non_c_collation(db)
-    _create_case_insensitive_collation(db)
+    try:
+        ddl.create_case_insensitive_collation(db, CASE_INSENSITIVE_COLLATION)
+    except RuntimeError as error:
+        pytest.fail(str(error))
     for node, collation in (
         (CODE_POINT, "C"),
         (NON_C, NON_C_COLLATION),

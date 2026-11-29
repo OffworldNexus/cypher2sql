@@ -20,6 +20,7 @@ import datetime
 import io
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -30,15 +31,19 @@ from typing import Any, cast
 from cypher2sql import SQLQuery
 
 REPO = Path(__file__).resolve().parent.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from tests._markdown import fences  # noqa: E402  # repo checkout, also for the direct-run smoke
+
 PYPROJECT = REPO / "pyproject.toml"
 CHANGELOG = REPO / "CHANGELOG.md"
 README = REPO / "README.md"
 TUTORIAL = REPO / "docs" / "tutorial.md"
-FENCE = re.compile(r"^[ \t]*```(?P<info>.*)$")
+PUBLISH_WORKFLOW = REPO / ".github" / "workflows" / "publish.yml"
 STEP = re.compile(r"^## (?P<number>\d+)\.")
 DATED_ENTRY = re.compile(r"^## (?P<version>\S+) — (?P<date>\d{4}-\d{2}-\d{2})$", re.MULTILINE)
 LINK = re.compile(r"\]\((?P<target>[^)]+)\)")
-RELEASE = "0.1.0"
 DOC_BASE = "https://github.com/OffworldNexus/cypher2sql/blob/develop/"
 DEV_TREES = ("tests", "tools", "vendor")
 
@@ -66,23 +71,6 @@ METADATA_PATH = f"{DIST_INFO}/METADATA"
 WHEEL_METADATA_PATH = f"{DIST_INFO}/WHEEL"
 
 
-def _fences(lines: list[str]) -> list[tuple[int, str, str]]:
-    """`(first line index, info string, body)` for every fenced block of a document."""
-    fences: list[tuple[int, str, str]] = []
-    index = 0
-    while index < len(lines):
-        opening = FENCE.match(lines[index])
-        if opening is None:
-            index += 1
-            continue
-        closing = index + 1
-        while closing < len(lines) and lines[closing].strip() != "```":
-            closing += 1
-        fences.append((index, opening.group("info").strip(), "\n".join(lines[index + 1 : closing])))
-        index = closing + 1
-    return fences
-
-
 def _step_fences(number: int) -> list[tuple[str, str]]:
     """`(info, body)` for every fence of numbered tutorial section `number`, in order."""
     lines = TUTORIAL.read_text(encoding="utf-8").splitlines()
@@ -92,13 +80,13 @@ def _step_fences(number: int) -> list[tuple[str, str]]:
         if (match := STEP.match(line)) is not None
     ]
     selected: list[tuple[str, str]] = []
-    for start, info, body in _fences(lines):
+    for fence in fences(lines, TUTORIAL):
         owner = None
         for index, heading_number in headings:
-            if index < start:
+            if index < fence.start:
                 owner = heading_number
         if owner == number:
-            selected.append((info, body))
+            selected.append((fence.info, fence.body))
     return selected
 
 
@@ -212,7 +200,33 @@ def test_changelog_entry_is_dated_and_covers_what_shipped() -> None:
 def test_readme_states_the_stable_install_line() -> None:
     readme = README.read_text(encoding="utf-8")
     assert "pip install cypher2sql" in readme
-    assert f"in development towards {RELEASE}" not in readme
+    assert "in development towards" not in readme
+
+
+def test_publish_workflow_is_dispatch_only_and_pins_every_action() -> None:
+    text = PUBLISH_WORKFLOW.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    start = lines.index("on:")
+    trigger: list[str] = []
+    for line in lines[start + 1 :]:
+        if line and not line.startswith((" ", "\t")):
+            break
+        trigger.append(line)
+    block = "\n".join(trigger)
+    assert "workflow_dispatch:" in block, f"{PUBLISH_WORKFLOW}: no workflow_dispatch trigger"
+    for automatic in ("push:", "pull_request:", "schedule:", "tags:", "branches:"):
+        assert automatic not in block, f"{PUBLISH_WORKFLOW}: {automatic} is an automatic trigger"
+    assert "environment: release" in text
+    assert "id-token: write" in text
+    uses = re.compile(
+        r"^\s*(?:-\s*)?uses:\s*(?P<action>[^@\s]+)@(?P<sha>[0-9a-f]{40})\s+#\s+v\d", re.M
+    )
+    matches = list(uses.finditer(text))
+    assert matches, f"{PUBLISH_WORKFLOW}: no pinned action"
+    action_lines = sum(1 for line in lines if "uses:" in line)
+    assert len(matches) == action_lines, (
+        f"{PUBLISH_WORKFLOW}: every action must be a full commit SHA with a version comment"
+    )
 
 
 def test_readme_links_are_absolute_for_pypi() -> None:

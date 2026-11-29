@@ -37,6 +37,7 @@ from cypher2sql._ir import (
     ConstValue,
     Orientation,
     PgType,
+    edge_key_text,
 )
 
 from ._groups import _GroupBuilder
@@ -149,6 +150,7 @@ class _Planner(_PlanRows):
                 edge_alias=f"e{index + 1}",
                 table=edge.table,
                 key=edge.key,
+                key_text=edge_key_text(edge),
                 source_columns=edge.source_columns,
                 target_columns=edge.target_columns,
                 left=self._node_keys(recursive.left),

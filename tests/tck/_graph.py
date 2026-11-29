@@ -26,7 +26,13 @@ from types import MappingProxyType
 
 from cypher2sql import Limits
 from cypher2sql._ast import Create, Direction, ListLit, Lit, NodePat, Path, PropEntry, Query, RelPat
-from cypher2sql._errors import Cypher2SQLError, CypherSyntaxError, bounded_text
+from cypher2sql._errors import (
+    Cypher2SQLError,
+    CypherSyntaxError,
+    QueryError,
+    UnsupportedCypherError,
+    bounded_text,
+)
 from cypher2sql._lexer import tokenize
 from cypher2sql._parser import parse
 
@@ -57,9 +63,11 @@ class GraphError(ValueError):
 def parse_cypher(text: str, *, category: Category = Category.SETUP_UNSUPPORTED) -> Query:
     """Parse Cypher with the library's own lexer and parser.
 
-    A value-position syntax error whose span is a map literal means a property value with no
-    declared type, which is ``schemaless-only``; any other failure keeps the caller's category
-    (``setup-unsupported`` for setup, whose only plain-CREATE requirement this is).
+    A map literal in a value position means a property value with no declared type, which is
+    ``schemaless-only``; any other failure keeps the caller's category (``setup-unsupported``
+    for setup, whose only plain-CREATE requirement this is). The compiler names a map literal
+    with ``UnsupportedCypherError``, whose span is the ``{``, so the same span check classifies
+    both the syntax error and the refusal.
     """
     try:
         return parse(tokenize(text, _LIMITS), text, _LIMITS)
@@ -67,8 +75,20 @@ def parse_cypher(text: str, *, category: Category = Category.SETUP_UNSUPPORTED) 
         raise GraphError(
             f"cannot parse: {error}", _syntax_category(text, error, category)
         ) from error
+    except UnsupportedCypherError as error:
+        raise GraphError(
+            f"cannot parse: {error}", _value_category(text, error, category)
+        ) from error
     except Cypher2SQLError as error:
         raise GraphError(f"cannot parse: {error}", category) from error
+
+
+def _value_category(text: str, error: QueryError, fallback: Category) -> Category:
+    """``schemaless-only`` when the span starts at a value container, else ``fallback``."""
+    start = error.span[0]
+    if text[start : start + 1] in _VALUE_CONTAINERS:
+        return Category.SCHEMALESS_ONLY
+    return fallback
 
 
 def _syntax_category(text: str, error: CypherSyntaxError, fallback: Category) -> Category:
@@ -76,10 +96,7 @@ def _syntax_category(text: str, error: CypherSyntaxError, fallback: Category) ->
     # clause-position error, not a value with no declared type.
     if not error.reason.startswith("expected a value, found"):
         return fallback
-    start = error.span[0]
-    if text[start : start + 1] in _VALUE_CONTAINERS:
-        return Category.SCHEMALESS_ONLY
-    return fallback
+    return _value_category(text, error, fallback)
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,14 +211,6 @@ class _Builder:
         return Graph(nodes=tuple(self._nodes), relationships=tuple(self._relationships))
 
 
-def build_graph(statements: Sequence[str]) -> Graph:
-    """Interpret every setup statement of one scenario into one graph."""
-    builder = _Builder()
-    for statement in statements:
-        builder.add(statement)
-    return builder.build()
-
-
 #: The most bytes one line of a setup diagnostic may use, so a caller-sized statement or reason
 #: cannot decide the failure line's length.
 SETUP_LINE_BUDGET = 200
@@ -232,8 +241,8 @@ class SetupStatementError(GraphError):
 def build_setup(statements: Sequence[str]) -> Graph:
     """Interpret each setup statement in order, naming the one that fails.
 
-    ``build_graph`` answers the same question for a whole list; this keeps the statement index
-    so a failure can point at the ``having executed:`` step that caused it.
+    Every scenario and unit test enters here, so a failure can point at the ``having executed:``
+    step that caused it.
     """
     builder = _Builder()
     for index, text in enumerate(statements, start=1):

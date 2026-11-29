@@ -2,7 +2,7 @@
 Compiling is pure Python over your declarations; running the result is one parameterized `SELECT`. This page records both for four representative query shapes on a real shop database — the recursive walk measured once with the target unpinned and once with it pinned — and states the plan properties the emitted SQL relies on. Numbers move with hardware and cache warmth — the commands below and the invariants in `tests/test_explain.py` are the contract, the table is one honest sample.
 
 ## Build the fixture
-The fixture is the tutorial's shop at scale. One command builds it in a scratch database and prints the table on this page — it drops and recreates its six tables, so point it somewhere disposable:
+The fixture is the tutorial's shop at scale. The `tests.*` imports and the module command below need a repo checkout: the sdist ships the library and its docs, not the test suite. One command builds it in a scratch database and prints the table on this page — it drops and recreates its six tables, so point it somewhere disposable:
 ```bash
 createdb shop_perf
 PGDATABASE=shop_perf uv run python -m tests.perf_fixture

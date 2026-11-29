@@ -22,7 +22,7 @@ from ._cases import (
 from ._compare import CompareError, NodeIdentity, compare_identities, expected_identities
 from ._derive import UNLABELED, DerivationError, derive
 from ._gherkin import Scenario, parse_feature
-from ._graph import GraphError, build_graph
+from ._graph import GraphError, build_setup
 from ._scope import FEATURES_PATH, Category, discover
 from .conftest import TckReport
 
@@ -30,7 +30,7 @@ from .conftest import TckReport
 
 
 def test_derive_types_columns_from_values_and_shares_unlabeled_nodes() -> None:
-    graph = build_graph(["CREATE (:A {name: 'x'}), (:B {n: 1}), ({flag: true})"])
+    graph = build_setup(["CREATE (:A {name: 'x'}), (:B {n: 1}), ({flag: true})"])
 
     plan = derive(graph, "MATCH (n) RETURN n")
 
@@ -43,7 +43,7 @@ def test_derive_types_columns_from_values_and_shares_unlabeled_nodes() -> None:
 
 
 def test_derive_makes_one_join_table_per_type_and_label_pair() -> None:
-    graph = build_graph(["CREATE (a:A)-[:R {w: 1}]->(b:B), (b)-[:R]->(c:C)"])
+    graph = build_setup(["CREATE (a:A)-[:R {w: 1}]->(b:B), (b)-[:R]->(c:C)"])
 
     plan = derive(graph, "MATCH (a:A) RETURN a")
 
@@ -57,7 +57,7 @@ def test_derive_makes_one_join_table_per_type_and_label_pair() -> None:
 
 
 def test_derive_creates_empty_tables_for_names_only_the_query_uses() -> None:
-    plan = derive(build_graph([]), "MATCH (a:Only)-[:KNOWS]->(b:TheQuery) RETURN b")
+    plan = derive(build_setup([]), "MATCH (a:Only)-[:KNOWS]->(b:TheQuery) RETURN b")
 
     assert [spec.label for spec in plan.node_specs] == ["Only", "TheQuery"]
     assert all(not spec.nodes for spec in plan.node_specs)
@@ -68,14 +68,14 @@ def test_derive_creates_empty_tables_for_names_only_the_query_uses() -> None:
 
 
 def test_derive_reports_a_multi_label_node() -> None:
-    graph = build_graph(["CREATE (:A:B {x: 1}), (:A {x: 2})"])
+    graph = build_setup(["CREATE (:A:B {x: 1}), (:A {x: 2})"])
 
     with pytest.raises(DerivationError, match="multi-label nodes"):
         derive(graph, "MATCH (n) RETURN n")
 
 
 def test_derive_reports_mixed_property_types() -> None:
-    graph = build_graph(["CREATE (:A {x: 1}), (:A {x: 'one'})"])
+    graph = build_setup(["CREATE (:A {x: 1}), (:A {x: 'one'})"])
 
     with pytest.raises(DerivationError, match="mixed property types"):
         derive(graph, "MATCH (n:A) RETURN n")
@@ -83,14 +83,14 @@ def test_derive_reports_mixed_property_types() -> None:
 
 def test_derive_reports_a_typed_pattern_it_cannot_place() -> None:
     with pytest.raises(DerivationError, match="ambiguous unlabeled") as raised:
-        derive(build_graph([]), "MATCH (a)-[:KNOWS]->(b) RETURN a")
+        derive(build_setup([]), "MATCH (a)-[:KNOWS]->(b) RETURN a")
 
     assert raised.value.category is Category.SCHEMALESS_ONLY
 
 
 def test_derive_keeps_a_placed_typed_pattern_with_an_unlabeled_endpoint() -> None:
     # The type is declared, so the binder resolves it; nothing is dropped that matters.
-    graph = build_graph(["CREATE (:A)-[:KNOWS]->(:B)"])
+    graph = build_setup(["CREATE (:A)-[:KNOWS]->(:B)"])
 
     plan = derive(graph, "MATCH ()-[:KNOWS]->(b:B) RETURN b")
 
@@ -101,15 +101,15 @@ def test_derive_keeps_a_placed_typed_pattern_with_an_unlabeled_endpoint() -> Non
 
 def test_graph_errors_carry_the_category_they_imply() -> None:
     with pytest.raises(GraphError) as list_property:
-        build_graph(["CREATE ({numbers: [1, 2, 3]})"])
+        build_setup(["CREATE ({numbers: [1, 2, 3]})"])
     with pytest.raises(GraphError) as map_property:
-        build_graph(["CREATE ({numbers: {a: 1}})"])
+        build_setup(["CREATE ({numbers: {a: 1}})"])
     with pytest.raises(GraphError) as unsupported_setup:
-        build_graph(["CREATE (a) WITH a UNWIND [1] AS i CREATE (b)"])
+        build_setup(["CREATE (a) WITH a UNWIND [1] AS i CREATE (b)"])
     with pytest.raises(GraphError) as computed_value:
-        build_graph(["CREATE (a {id: 0}), (b {num: a.id})"])
+        build_setup(["CREATE (a {id: 0}), (b {num: a.id})"])
     with pytest.raises(GraphError) as subquery:
-        build_graph(["CREATE (a) MATCH (a) WHERE EXISTS { MATCH (a)-->() }"])
+        build_setup(["CREATE (a) MATCH (a) WHERE EXISTS { MATCH (a)-->() }"])
 
     assert list_property.value.category is Category.SCHEMALESS_ONLY
     assert map_property.value.category is Category.SCHEMALESS_ONLY
@@ -119,14 +119,14 @@ def test_graph_errors_carry_the_category_they_imply() -> None:
 
 
 def test_derive_reports_an_invented_multi_hop_path() -> None:
-    graph = build_graph(["CREATE (a:A)-[:T]->(m:M), (m)-[:T]->(b:B)"])
+    graph = build_setup(["CREATE (a:A)-[:T]->(m:M), (m)-[:T]->(b:B)"])
 
     with pytest.raises(DerivationError, match="inferred multi-hop path"):
         derive(graph, "MATCH (a:A)-->(b:B) RETURN a")
 
 
 def test_derive_keeps_the_key_column_and_renames_a_property_named_id() -> None:
-    graph = build_graph(["CREATE (:A {id: 7})"])
+    graph = build_setup(["CREATE (:A {id: 7})"])
 
     plan = derive(graph, "MATCH (n:A {id: 7}) RETURN n")
     (spec,) = plan.node_specs
@@ -141,7 +141,7 @@ def test_derive_keeps_the_key_column_and_renames_a_property_named_id() -> None:
 
 
 def test_derive_never_shadows_the_join_columns() -> None:
-    graph = build_graph(["CREATE (a:A)-[:R {src: 1, dst: 2}]->(b:B)"])
+    graph = build_setup(["CREATE (a:A)-[:R {src: 1, dst: 2}]->(b:B)"])
 
     plan = derive(graph, "MATCH (a:A) RETURN a")
     (edge,) = plan.edge_specs
@@ -153,7 +153,7 @@ def test_derive_never_shadows_the_join_columns() -> None:
 
 
 def test_derive_reuses_named_nodes_across_setup_statements() -> None:
-    graph = build_graph(["CREATE (a:A)", "CREATE (a)-[:T]->(b:B)"])
+    graph = build_setup(["CREATE (a:A)", "CREATE (a)-[:T]->(b:B)"])
 
     assert [node.labels for node in graph.nodes] == [("A",), ("B",)]
     (relationship,) = graph.relationships
@@ -161,7 +161,7 @@ def test_derive_reuses_named_nodes_across_setup_statements() -> None:
 
 
 def test_derive_drops_null_properties_like_cypher_does() -> None:
-    graph = build_graph(["CREATE (:A {x: null})"])
+    graph = build_setup(["CREATE (:A {x: null})"])
 
     (node,) = graph.nodes
     (spec,) = derive(graph, "MATCH (n:A) RETURN n").node_specs
@@ -171,7 +171,7 @@ def test_derive_drops_null_properties_like_cypher_does() -> None:
 
 
 def test_derive_reads_a_reversed_setup_direction() -> None:
-    graph = build_graph(["CREATE (a:A)<-[:T]-(b:B)"])
+    graph = build_setup(["CREATE (a:A)<-[:T]-(b:B)"])
 
     (relationship,) = graph.relationships
     assert (relationship.source, relationship.target) == (2, 1)
@@ -180,7 +180,7 @@ def test_derive_reads_a_reversed_setup_direction() -> None:
 def test_derive_keeps_hostile_values_in_parameters_and_quotes_names() -> None:
     payload = "x'); DROP TABLE nodes; --"
     escaped = payload.replace("'", "\\'")
-    graph = build_graph([f"CREATE (:A {{note: '{escaped}'}})"])
+    graph = build_setup([f"CREATE (:A {{note: '{escaped}'}})"])
 
     plan = derive(graph, "MATCH (n:A) RETURN n")
     (spec,) = plan.node_specs
@@ -190,19 +190,19 @@ def test_derive_keeps_hostile_values_in_parameters_and_quotes_names() -> None:
     assert payload not in insert.sql
     assert payload in insert.params
 
-    hostile = build_graph(['CREATE (:`a"b` {x: 1})'])
+    hostile = build_setup(['CREATE (:`a"b` {x: 1})'])
     (hostile_spec,) = derive(hostile, "MATCH (n) RETURN n").node_specs
     assert '"a""b"' in hostile_spec.create.sql
 
 
 def test_derive_still_reads_the_graph_when_the_query_does_not_parse() -> None:
-    plan = derive(build_graph(["CREATE (:A {name: 'x'})"]), "MATCH (n:A) RETURN n.name")
+    plan = derive(build_setup(["CREATE (:A {name: 'x'})"]), "MATCH (n:A) RETURN n.name")
 
     assert [spec.label for spec in plan.node_specs] == ["A"]
 
 
 def test_derive_gives_an_empty_graph_a_shape_for_a_label_less_match() -> None:
-    plan = derive(build_graph([]), "MATCH (n) RETURN n")
+    plan = derive(build_setup([]), "MATCH (n) RETURN n")
 
     assert [spec.label for spec in plan.node_specs] == [UNLABELED]
     assert plan.statements
@@ -229,7 +229,7 @@ def _identity(name: str | None = None) -> NodeIdentity:
 
 
 def test_compare_checks_a_unique_node_exactly() -> None:
-    graph = build_graph(["CREATE (:A {name: 'x'}), (:A {name: 'y'})"])
+    graph = build_setup(["CREATE (:A {name: 'x'}), (:A {name: 'y'})"])
     first = graph.nodes[0]
 
     assert compare_identities([_identity("x")], [first.id], graph.by_id).ok
@@ -238,7 +238,7 @@ def test_compare_checks_a_unique_node_exactly() -> None:
 
 
 def test_compare_drops_an_expected_null_row() -> None:
-    graph = build_graph(["CREATE (:A {name: 'x'})"])
+    graph = build_setup(["CREATE (:A {name: 'x'})"])
 
     expected = expected_identities(["(:A {name: 'x'})", "null"])
 
@@ -247,7 +247,7 @@ def test_compare_drops_an_expected_null_row() -> None:
 
 
 def test_compare_fails_a_returned_null_key() -> None:
-    graph = build_graph(["CREATE (:A {name: 'x'})"])
+    graph = build_setup(["CREATE (:A {name: 'x'})"])
 
     comparison = compare_identities([_identity("x")], [None, graph.nodes[0].id], graph.by_id)
 
@@ -257,7 +257,7 @@ def test_compare_fails_a_returned_null_key() -> None:
 
 @pytest.mark.parametrize(("stored", "expected"), [(1, 1), (True, True), (1.0, 1.0), ("x", "x")])
 def test_compare_matches_a_value_of_the_same_cypher_type(stored: object, expected: object) -> None:
-    graph = build_graph([f"CREATE (:A {{n: {_cypher_literal(stored)}}})"])
+    graph = build_setup([f"CREATE (:A {{n: {_cypher_literal(stored)}}})"])
     identities = expected_identities([f"(:A {{n: {_cypher_literal(expected)}}})"])
 
     assert compare_identities(identities, [graph.nodes[0].id], graph.by_id).ok
@@ -265,14 +265,14 @@ def test_compare_matches_a_value_of_the_same_cypher_type(stored: object, expecte
 
 @pytest.mark.parametrize("stored", [True, 1.0])
 def test_compare_keeps_integer_apart_from_bool_and_float(stored: object) -> None:
-    graph = build_graph([f"CREATE (:A {{n: {_cypher_literal(stored)}}})"])
+    graph = build_setup([f"CREATE (:A {{n: {_cypher_literal(stored)}}})"])
     identities = expected_identities(["(:A {n: 1})"])
 
     assert not compare_identities(identities, [graph.nodes[0].id], graph.by_id).ok
 
 
 def test_compare_rejects_an_empty_expectation_with_actual_rows() -> None:
-    graph = build_graph(["CREATE (:A {name: 'x'})"])
+    graph = build_setup(["CREATE (:A {name: 'x'})"])
 
     comparison = compare_identities((), [graph.nodes[0].id], graph.by_id)
 
@@ -281,7 +281,7 @@ def test_compare_rejects_an_empty_expectation_with_actual_rows() -> None:
 
 
 def test_compare_bounds_look_alike_nodes() -> None:
-    graph = build_graph(["CREATE (), (), ()"])
+    graph = build_setup(["CREATE (), (), ()"])
     keys = [node.id for node in graph.nodes]
 
     assert compare_identities([NodeIdentity((), ())], keys[:1], graph.by_id).ok
@@ -290,7 +290,7 @@ def test_compare_bounds_look_alike_nodes() -> None:
 
 
 def test_compare_fails_an_unexpected_description() -> None:
-    graph = build_graph(["CREATE (:A {name: 'x'})"])
+    graph = build_setup(["CREATE (:A {name: 'x'})"])
 
     comparison = compare_identities([_identity("y")], [graph.nodes[0].id], graph.by_id)
 
