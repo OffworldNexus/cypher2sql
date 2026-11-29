@@ -4,8 +4,8 @@
 once as nodes and edges, write a Cypher pattern, and get back one plain SQL query that selects
 the primary keys of the nodes you asked for.
 
-> **Status: in development towards 0.1.0.** Every example below runs in CI today; follow
-> progress in [issues](https://github.com/OffworldNexus/cypher2sql/issues).
+> **Install:** `pip install cypher2sql` — Python ≥ 3.12, PostgreSQL ≥ 15, no runtime
+> dependencies. Every example below runs in CI against a real PostgreSQL.
 
 ```python
 from cypher2sql import Edge, Node, Schema
@@ -27,7 +27,7 @@ print(q.params)
 ```text output
 SELECT n1."id"
 FROM "customer" AS n1
-WHERE n1."country" = %s::text
+WHERE n1."country" COLLATE "C" = %s::text
   AND EXISTS (
     SELECT 1
     FROM "order" AS n2
@@ -38,25 +38,31 @@ WHERE n1."country" = %s::text
 
 Run it with any driver: `conn.execute(q.sql, q.params)` (psycopg), or feed it to your ORM. A single-column
 key fits `WHERE id IN (...)`, a `psycopg.sql` wrapper still needs your own literal `%` as `%%`, and composite keys
-join a CTE. Compiling never touches the database; on Python ≥ 3.14 a [t-string](docs/api.md#t-string-queries) carries its
+join a CTE. Compiling never touches the database; on Python ≥ 3.14 a
+[t-string](https://github.com/OffworldNexus/cypher2sql/blob/develop/docs/api.md#t-string-queries) carries its
 values as `{expr}` and takes no `params` dict.
 
 - Your database stays relational: no graph extension, no data migration, no runtime dependencies.
 - Property values are always bound parameters; a label/type selector only chooses among identifiers from your
   declared schema.
 
-Start with the [tutorial](docs/tutorial.md); every name is in the [API reference](docs/api.md).
+Start with the
+[tutorial](https://github.com/OffworldNexus/cypher2sql/blob/develop/docs/tutorial.md); every name
+is in the
+[API reference](https://github.com/OffworldNexus/cypher2sql/blob/develop/docs/api.md).
 
 ## Correctness
 
 Correctness is checked on a real PostgreSQL against the official
 [openCypher TCK](https://github.com/opencypher/openCypher/tree/main/tck), vendored in
 `vendor/opencypher-tck/`: 220 features, 3,897 scenario instances (1,615 declarations; outlines expand to 3,897).
-`tests/tck/scope.toml` classifies every instance and [the design](docs/design.md#tck) records why.
+`tests/tck/scope.toml` classifies every instance and
+[the design](https://github.com/OffworldNexus/cypher2sql/blob/develop/docs/design.md#tck) records why.
 `make tck` prints the live split: its first line is
 `in-scope passing: N / N, out-of-scope: M (by category)`, then `planned: P (must not pass)` and one
 count line per category, including `in`; N, M and P are the live counts.
-[The vision](docs/VISION.md#correctness-bar-the-opencypher-tck) states that split.
+[The vision](https://github.com/OffworldNexus/cypher2sql/blob/develop/docs/VISION.md#correctness-bar-the-opencypher-tck)
+states that split.
 
 ## License
 
