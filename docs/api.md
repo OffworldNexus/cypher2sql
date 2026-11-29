@@ -423,8 +423,8 @@ earlier clause bound and `WITH` carried forward: the start row is one `anchor<i>
 state, step and endpoint are one `reach<i> AS MATERIALIZED` `WITH RECURSIVE` entry, and the target's `WHERE`
 matches its keys against that endpoint set. The number of candidate target rows then never multiplies the
 walk's work. A walk stays inline, inside the `EXISTS` that tests it and evaluated per candidate row, when the
-returned node is the walk's own left end (`MATCH (p:P)-[*]->(q:Q) RETURN p`), and when it is written inside a
-pattern-predicate group (`MATCH (c:C), (p:P) WHERE (c)-[*1..2]->(p) RETURN c`).
+returned node is the walk's own left end (`MATCH (c:Customer)-[*1..2]->(o:Order) RETURN c`), and when it is
+written inside a pattern-predicate group (`MATCH (c:Customer), (o:Order) WHERE (c)-[*1..2]->(o) RETURN c`).
 
 Two occurrences in one path never bind the same relationship row: a join-tier expansion's hops are compared
 with the path's declared relationships inside its `EXISTS`, and a recursive walk starts its trail with the row

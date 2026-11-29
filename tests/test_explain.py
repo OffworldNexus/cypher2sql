@@ -324,11 +324,12 @@ def test_the_recursive_walk_is_one_cte(
 def test_the_recursive_walk_neither_sorts_nor_spills(
     measured: Sequence[Measurement],
 ) -> None:
-    """`docs/performance.md`: the walk reaches its edge rows through their keys, not a sort.
+    """`docs/performance.md`: the typed walk reaches its edge rows through their keys, not a sort.
 
-    The step that built a derived table over every edge row sorted a constructed key and could
-    spill it per recursion level. Both markers are read from the server's own plan, so a
-    regression that reintroduces the derived step fails here even when the SQL looks right.
+    This is the recursive `[:SUBSTITUTE*1..3]` shape: its step joins the edge table's own key
+    columns, so the server's plan holds no `Sort` and no temporary blocks. The untyped frontier
+    step — the shape a derived table over every edge row would sort and spill — is covered by
+    `test_an_untyped_walk_step_reaches_the_edge_table_through_its_keys`, which asserts the same.
     """
     measurement = _by_name(measured, SHAPES[3].name)
     assert not _sorts(measurement.plan), "a sorted step is the derived-table shape returning"
