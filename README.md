@@ -1,16 +1,16 @@
 # cypher2sql
 
-**Benchmark, 2026-11-29, Intel Core i7-8700:** up to 17.1× faster than Neo4j, median 6.1× across six shapes; every Neo4j figure includes its HTTP round trip — [method, charts and caveats](https://github.com/OffworldNexus/cypher2sql/blob/develop/docs/performance.md#methodology).
+[![CI](https://github.com/OffworldNexus/cypher2sql/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/OffworldNexus/cypher2sql/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/cypher2sql.svg)](https://pypi.org/project/cypher2sql/)
+[![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14-blue.svg)](https://github.com/OffworldNexus/cypher2sql/blob/develop/pyproject.toml)
+[![Docs](https://img.shields.io/badge/docs-offworldnexus.github.io%2Fcypher2sql-blue.svg)](https://offworldnexus.github.io/cypher2sql/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/OffworldNexus/cypher2sql/blob/develop/LICENSE)
 
-**One-time load of the same 603,500 rows:** 8.781 s in PostgreSQL against 26.786 s for Neo4j, and no migration for PostgreSQL.
+**Answer graph questions on the PostgreSQL schema you already have — up to 17.1× faster than Neo4j (median 6.1×), no migration.**
 
-**Ask graph questions of your existing PostgreSQL schema.** Describe your tables and foreign keys
-once as nodes and edges, write a Cypher pattern, and get back one plain SQL query that selects
-the primary keys of the nodes you asked for.
+Install with `pip install cypher2sql`, describe your tables and foreign keys once, write Cypher, get one parameterized SQL query that returns the primary keys you asked for.
 
-> **Install:** `pip install cypher2sql` (or `uv add cypher2sql`); bring a driver to execute the
-> SQL — `pip install psycopg`. Python ≥ 3.12, PostgreSQL ≥ 15, no runtime dependencies. Every
-> example below runs in CI against a real PostgreSQL.
+[Documentation](https://offworldnexus.github.io/cypher2sql/) · [Tutorial](https://offworldnexus.github.io/cypher2sql/tutorial/) · [API reference](https://offworldnexus.github.io/cypher2sql/api/) · [Performance](https://offworldnexus.github.io/cypher2sql/performance/) · [openCypher parity](https://offworldnexus.github.io/cypher2sql/api/#feature-parity-with-neo4j)
 
 ```python
 from cypher2sql import Edge, Node, Schema
