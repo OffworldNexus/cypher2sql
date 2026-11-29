@@ -11,4 +11,6 @@ site/
 .worktrees/
 # Local harness runtime state (autopilot flag, journal, budget report)
 .harness/state/
+# Benchmark artifacts (`make bench`); the scripts and the document are tracked, the sample is not.
+scripts/bench/results/
 .opencode/plugins/*/node_modules/

@@ -4,6 +4,10 @@
 once as nodes and edges, write a Cypher pattern, and get back one plain SQL query that selects
 the primary keys of the nodes you asked for.
 
+**Benchmark, 2026-11-29:** on six shop query kinds over identical rows, with the same keys and filter properties indexed on both sides, the compiled SQL on PostgreSQL answered five of them in 0.4–37.7 ms (p50 per shape) where Neo4j 5 needed 3.1–63.0 ms with its HTTP round trip included (roughly 3 ms of every Neo4j figure).
+The sixth, a depth-3 walk with no target filter, did not finish inside a 15-second ceiling on PostgreSQL; its 664-row answer comes from Neo4j's run of the same statement, in 58.3 ms.
+Measured on an Intel Core i7-8700 with PostgreSQL 18.7 and `neo4j:5-community`; [method, table and indexes](https://github.com/OffworldNexus/cypher2sql/blob/develop/docs/performance.md#against-neo4j).
+
 > **Install:** `pip install cypher2sql` (or `uv add cypher2sql`); bring a driver to execute the
 > SQL — `pip install psycopg`. Python ≥ 3.12, PostgreSQL ≥ 15, no runtime dependencies. Every
 > example below runs in CI against a real PostgreSQL.

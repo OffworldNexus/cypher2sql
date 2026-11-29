@@ -1,5 +1,5 @@
 # Release steps (version bump, CHANGELOG, gates, wheel smoke) live in docs/release.md.
-.PHONY: check fmt lint types test tck check-py314 docs docs-check
+.PHONY: check fmt lint types test tck check-py314 docs docs-check bench bench-check
 
 UV := uv run --frozen
 # 3.14 lives under `.cache/` (gitignored), next to the PostgreSQL cluster, not at the repo root.
@@ -8,12 +8,12 @@ PY314_ENV := .cache/venv-py314
 check: lint types test
 
 fmt:
-	$(UV) ruff format src tests tools
-	$(UV) ruff check --fix src tests tools
+	$(UV) ruff format src tests scripts tools
+	$(UV) ruff check --fix src tests scripts tools
 
 lint:
-	$(UV) ruff format --check src tests tools
-	$(UV) ruff check src tests tools
+	$(UV) ruff format --check src tests scripts tools
+	$(UV) ruff check src tests scripts tools
 
 types:
 	$(UV) mypy
@@ -32,6 +32,17 @@ docs:
 
 docs-check:
 	$(UV) pytest tests/test_docs_site.py
+
+# Both bench targets need Docker: they start a `neo4j:5-community` container pinned by index
+# digest, which means a network pull the first time. `make bench` loads the same shop into
+# PostgreSQL (a private throwaway cluster unless PGBENCH_DSN names one) and Neo4j at 2,000 and
+# 200,000 orders, times six shapes on both and prints the table `docs/performance.md` publishes.
+bench:
+	$(UV) python -m scripts.bench
+
+# The equality gate alone: the small dataset, both engines, every shape's keys compared.
+bench-check:
+	$(UV) python -m scripts.bench --check
 
 # The docs contain `python {requires="py3.14"}` blocks (t-strings); run them on 3.14, where the
 # harness executes them instead of skipping them. The template tests run here too: their stdlib
