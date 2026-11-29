@@ -41,23 +41,24 @@ REVIEW = Node(
 )
 
 
+PLACED = Edge("PLACED", CUSTOMER, ORDER, source_columns="customer_id")
+CONTAINS = Edge(
+    "CONTAINS",
+    ORDER,
+    PRODUCT,
+    source_columns="order_id",
+    target_columns="product_sku",
+    table="order_line",
+    properties={"quantity": int},
+)
+# `stars` is a column of the review's own row, which carries this foreign key; here it
+# lets a `WHERE` read a relationship property from an end's row rather than a join table.
+WROTE = Edge("WROTE", CUSTOMER, REVIEW, source_columns="customer_id", properties={"stars": int})
+
+
 def shop_edges() -> list[Edge]:
-    """The tutorial's declared edges, fresh so each schema can own them."""
-    return [
-        Edge("PLACED", CUSTOMER, ORDER, source_columns="customer_id"),
-        Edge(
-            "CONTAINS",
-            ORDER,
-            PRODUCT,
-            source_columns="order_id",
-            target_columns="product_sku",
-            table="order_line",
-            properties={"quantity": int},
-        ),
-        # `stars` is a column of the review's own row, which carries this foreign key; here it
-        # lets a `WHERE` read a relationship property from an end's row rather than a join table.
-        Edge("WROTE", CUSTOMER, REVIEW, source_columns="customer_id", properties={"stars": int}),
-    ]
+    """The tutorial's declared edges; `Schema` copies its own from them."""
+    return [PLACED, CONTAINS, WROTE]
 
 
 SHOP = Schema(nodes=[CUSTOMER, PRODUCT, ORDER, REVIEW], edges=shop_edges())
@@ -115,8 +116,12 @@ RENAMED_NODE = Node(
 RENAMED = Schema(nodes=[RENAMED_NODE])
 
 
-def load_shop(db: psycopg.Connection[tuple[object, ...]]) -> None:
-    """The tutorial's shop tables and rows, built through `tests.ddl`."""
+def create_shop_tables(db: psycopg.Connection[tuple[object, ...]]) -> None:
+    """The tutorial's shop tables, empty, built through `tests.ddl`.
+
+    `load_shop` inserts its handful of rows here; the performance fixture of `tests/perf_fixture`
+    loads bulk rows into the same tables, so both describe one shop.
+    """
     ddl.create_node_table(db, CUSTOMER, {"id": "int", "name": "text NOT NULL", "country": "text"})
     ddl.create_node_table(db, PRODUCT, {"sku": "text", "price_cents": "int NOT NULL"})
     ddl.create_node_table(
@@ -144,6 +149,11 @@ def load_shop(db: psycopg.Connection[tuple[object, ...]]) -> None:
             ddl.foreign_key("product_sku", PRODUCT.table, PRODUCT.key),
         ],
     )
+
+
+def load_shop(db: psycopg.Connection[tuple[object, ...]]) -> None:
+    """The tutorial's shop tables and rows, built through `tests.ddl`."""
+    create_shop_tables(db)
     ddl.insert_rows(
         db,
         CUSTOMER.table,

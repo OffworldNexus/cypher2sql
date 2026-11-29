@@ -316,6 +316,8 @@ Frozen, keyword-only: `Schema(..., limits=Limits(max_pattern_size=8))`; see `Lim
 | `max_edge_branches` | `32` | the declared-edge branches one untyped `[*a..b]` walk may union, where a branch is one declared edge traversed one way, emitted as one `SELECT`: its first hops leaving the left node plus the hops each following step may take, pruned to the hops that can still reach the target within the remaining depth. An edge that can leave both the left label and an intermediate label contributes to both, and forward and backward of one undirected edge are two. More raise `LimitExceededError` naming this limit and the count; name a relationship type or raise it. A walk needing fewer emits fewer |
 | `open_path_length` | `None` | the depth an open-ended `*`/`*a..` resolves to before anything else is planned, typed or untyped; it has no default — unset, an open-ended path raises `LimitExceededError` naming this field, because a path that never stops is not a query — and it must be a positive integer no larger than `max_path_length` (else `SchemaError`). An open-ended `*a..` whose lower end exceeds the resolved depth raises `LimitExceededError` too, naming the depth, rather than returning no rows. Truncation at this depth is silent — a rewrite would change results — and a chain longer than N is cut there: keys beyond N hops are not returned |
 
+Measured compile, planning and execution numbers for representative shapes, the plans they produce, and the index a non-`C` collation needs are in [Performance](performance.md).
+
 ## Supported Cypher
 `MATCH` with comma-separated paths; nodes with zero or one label and a property map; relationships
 `-[r:TYPE {..}]->`, `<-`, undirected, untyped; a relationship may be a variable-length expansion

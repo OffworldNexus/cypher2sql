@@ -351,7 +351,7 @@ declared and an optional pattern merely *used* is fine.
 
 ## Executable docs
 
-`tests/test_docs.py` runs `docs/tutorial.md`, `docs/api.md` and `README.md`, one fresh database and one shared
+`tests/test_docs.py` runs `docs/tutorial.md`, `docs/api.md`, `docs/performance.md` and `README.md`, one fresh database and one shared
 Python namespace per document, one pytest item per block in order.
 - ` ```sql ` blocks run on the document's database via the harness's own autocommit connection;
   ` ```python ` blocks `exec` in the namespace, and `PG*` variables make the tutorial's connect real.

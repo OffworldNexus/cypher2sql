@@ -1,8 +1,9 @@
 """Executable documentation: run every `sql`/`python` fence in the docs on real PostgreSQL.
 
-Documents: `docs/tutorial.md`, `docs/api.md`, `README.md`. Each document gets one fresh database
-(the `document_database` fixture) and one shared Python namespace; every executable fence is one
-pytest item, in document order, with the id `<path>:<line>` of the opening fence.
+Documents: `docs/tutorial.md`, `docs/api.md`, `docs/performance.md`, `README.md`. Each document
+gets one fresh database (the `document_database` fixture) and one shared Python namespace; every
+executable fence is one pytest item, in document order, with the id `<path>:<line>` of the
+opening fence.
 
 The contract (see "Executable docs" in `docs/design.md`):
 
@@ -42,7 +43,12 @@ if TYPE_CHECKING:
     from tests.conftest import DocumentDatabase
 
 REPO = Path(__file__).resolve().parent.parent
-DOCUMENTS: tuple[Path, ...] = (Path("docs/tutorial.md"), Path("docs/api.md"), Path("README.md"))
+DOCUMENTS: tuple[Path, ...] = (
+    Path("docs/tutorial.md"),
+    Path("docs/api.md"),
+    Path("docs/performance.md"),
+    Path("README.md"),
+)
 PYTHON_3_14: tuple[int, int] = (3, 14)
 FENCE = re.compile(r"^[ \t]*```(?P<info>.*)$")
 PENDING = re.compile(r"^[ \t]*<!--[ \t]*pending:[ \t]*#(?P<number>\d+)[ \t]*-->[ \t]*$")

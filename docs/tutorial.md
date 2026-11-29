@@ -614,3 +614,5 @@ ORDER BY n1."sku" COLLATE "C"
 [('BOOK',), ('LAMP',), ('MUG',)]
 ```
 A key column you did not declare as a property — `Review.product_sku` above — keeps its own column collation. `DISTINCT` dedupes the keys first, then the order and the page apply to that list; a collated text key is projected as the same expression it is ordered by, so PostgreSQL accepts `SELECT DISTINCT` with `ORDER BY` and `LIMIT`. Ordering is by the returned variable alone: a property (`ORDER BY p.sku`), another variable or an expression raises `UnsupportedCypherError` with a hint, because the result is a key set, not a projection.
+
+For compile, planning and execution numbers on a 10,000-customer shop, the plans they produce, and the index a non-`C` collation needs, see [Performance](performance.md).

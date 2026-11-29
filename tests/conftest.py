@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -87,10 +88,16 @@ def pg_cluster() -> Iterator[PostgresCluster]:
         cluster.stop()
 
 
-@pytest.fixture
-def db(pg_cluster: PostgresCluster) -> Iterator[psycopg.Connection[tuple[object, ...]]]:
-    """A connection to a brand-new, empty database (autocommit)."""
-    name = "t_" + uuid.uuid4().hex[:12]
+@contextmanager
+def fresh_database(
+    pg_cluster: PostgresCluster, *, prefix: str = "t_"
+) -> Iterator[psycopg.Connection[tuple[object, ...]]]:
+    """A connection to a brand-new, empty database (autocommit), dropped on exit.
+
+    Databases whose setup is expensive share one through this helper's caller (module scope);
+    the per-test `db` fixture is its one-database-per-test use.
+    """
+    name = prefix + uuid.uuid4().hex[:12]
     with psycopg.connect(pg_cluster.conninfo("postgres"), autocommit=True) as admin:
         admin.execute(f'CREATE DATABASE "{name}"')
     try:
@@ -99,6 +106,13 @@ def db(pg_cluster: PostgresCluster) -> Iterator[psycopg.Connection[tuple[object,
     finally:
         with psycopg.connect(pg_cluster.conninfo("postgres"), autocommit=True) as admin:
             admin.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
+
+
+@pytest.fixture
+def db(pg_cluster: PostgresCluster) -> Iterator[psycopg.Connection[tuple[object, ...]]]:
+    """A connection to a brand-new, empty database (autocommit)."""
+    with fresh_database(pg_cluster) as conn:
+        yield conn
 
 
 @dataclass(frozen=True, slots=True)
