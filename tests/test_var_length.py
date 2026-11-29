@@ -1073,3 +1073,128 @@ def test_a_recursive_depth_never_reaches_the_sql_text(
     assert "depth BETWEEN 1 AND 3" in query.sql
     assert query.params == (1,)
     assert keys(chain, query) == [(2,), (3,), (4,)]
+
+
+# ---------------------------------------------------------------- a walk with no step to make
+
+
+# The join table's two ends have different primary-key types (`int` and `text`), so a recursive
+# step that joined the wrong end of the row would be an SQL type error, not a wrong answer.
+LINE_ORDER = Node("Order", table="orders", key="id", properties={"id": int})
+LINE_PRODUCT = Node("Product", table="products", key="sku", properties={"sku": str})
+LINES_SCHEMA = Schema(
+    nodes=[LINE_ORDER, LINE_PRODUCT],
+    edges=[
+        Edge(
+            "CONTAINS",
+            LINE_ORDER,
+            LINE_PRODUCT,
+            source_columns="order_id",
+            target_columns="product_sku",
+            table="order_line",
+            key=("order_id", "product_sku"),
+        )
+    ],
+    limits=Limits(open_path_length=4),
+)
+
+
+@pytest.fixture
+def lines(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
+    """Orders 1-3 have lines and order 4 has none; `mug` is the only product on two orders."""
+    db.execute(
+        """
+        CREATE TABLE orders (id int PRIMARY KEY);
+        CREATE TABLE products (sku text PRIMARY KEY);
+        CREATE TABLE order_line (
+            order_id int REFERENCES orders,
+            product_sku text REFERENCES products,
+            PRIMARY KEY (order_id, product_sku)
+        );
+        INSERT INTO orders VALUES (1), (2), (3), (4);
+        INSERT INTO products VALUES ('lamp'), ('mug'), ('book');
+        INSERT INTO order_line VALUES (1, 'lamp'), (1, 'mug'), (2, 'mug'), (3, 'book');
+        """
+    )
+    return db
+
+
+def test_a_walk_with_no_second_hop_reads_one_join(
+    lines: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = LINES_SCHEMA.to_sql("MATCH (o:Order)-[:CONTAINS*]->(p:Product) RETURN o")
+
+    # `:CONTAINS` leaves `:Order` for `:Product`, and nothing leaves `:Product`, so one hop is
+    # the only walkable depth: the walk is its base join, never a recursive term with a step that
+    # would compare an order id with a product sku.
+    assert "WITH RECURSIVE" not in query.sql
+    assert "depth BETWEEN" not in query.sql
+    assert "reach1" not in query.sql
+    assert keys(lines, query) == [(1,), (2,), (3,)]
+
+
+def test_the_single_hop_walk_matches_its_join_tier_twin(
+    lines: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    walk = LINES_SCHEMA.to_sql("MATCH (o:Order)-[:CONTAINS*]->(p:Product) RETURN o")
+    join = LINES_SCHEMA.to_sql("MATCH (o:Order)-[:CONTAINS*1..2]->(p:Product) RETURN o")
+
+    # `*1..2` fits the join budget, and that tier already drops a length that cannot connect.
+    assert "WITH RECURSIVE" not in join.sql
+    assert keys(lines, join) == [(1,), (2,), (3,)]
+    assert keys(lines, walk) == keys(lines, join)
+
+
+def test_the_single_hop_walk_holds_outside_and_inside_a_nested_exists(
+    lines: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    predicate = LINES_SCHEMA.to_sql("MATCH (o:Order) WHERE (o)-[:CONTAINS*]->(:Product) RETURN o")
+    outside = LINES_SCHEMA.to_sql(
+        "MATCH (o:Order) WHERE EXISTS { MATCH (o)-[:CONTAINS*]->(p:Product) } RETURN o"
+    )
+    inside = LINES_SCHEMA.to_sql(
+        "MATCH (o:Order) WHERE EXISTS { MATCH (p:Product) "
+        "WHERE EXISTS { MATCH (o)-[:CONTAINS*]->(p) } } RETURN o"
+    )
+
+    assert all("WITH RECURSIVE" not in query.sql for query in (predicate, outside, inside))
+    assert predicate.sql.count("EXISTS (") == 2
+    assert inside.sql.count("EXISTS (") == 3
+    assert keys(lines, predicate) == [(1,), (2,), (3,)]
+    assert keys(lines, outside) == [(1,), (2,), (3,)]
+    assert keys(lines, inside) == [(1,), (2,), (3,)]
+
+
+def test_zero_hops_are_never_offered_across_two_node_types(
+    lines: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = LINES_SCHEMA.to_sql("MATCH (o:Order)-[:CONTAINS*0..]->(p:Product) RETURN o")
+
+    # An order and a product are never one row, so `*0..` adds no identity alternative: the
+    # query is the one-hop walk, and order 4 (no lines) is still excluded.
+    assert 'n1."id" = n2."id"' not in query.sql
+    assert "WITH RECURSIVE" not in query.sql
+    assert keys(lines, query) == [(1,), (2,), (3,)]
+
+
+def test_a_walk_with_a_second_hop_still_recurses(
+    lines: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = LINES_SCHEMA.to_sql("MATCH (o:Order {id: 1})-[:CONTAINS*]-(p:Product) RETURN p")
+
+    # Undirected, a second hop leaves the product again, so the recursive term stays; each step
+    # joins the row end it arrived at, so both comparisons keep their own key type.
+    assert "WITH RECURSIVE" in query.sql
+    assert 'e1."order_id" = reach1.src1' in query.sql
+    assert 'e1."product_sku" = reach1.dst1' in query.sql
+    assert keys(lines, query) == [("lamp",), ("mug",)]
+
+
+def test_a_single_hop_walk_is_a_stable_snapshot(
+    lines: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    query = LINES_SCHEMA.to_sql("MATCH (o:Order)-[:CONTAINS*]->(p:Product) RETURN o")
+
+    assert query.sql == snapshot("var_length_single_hop.sql")
+    assert query.params == ()
+    assert keys(lines, query) == [(1,), (2,), (3,)]

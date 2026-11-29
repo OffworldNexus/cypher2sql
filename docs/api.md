@@ -211,7 +211,7 @@ Frozen, keyword-only: `Schema(..., limits=Limits(max_pattern_size=8))`; see `Lim
 |---|---|---|
 | `max_query_length` | `10_000` | characters of Cypher text (for a Template: joined text plus interpolation slots, checked before parsing) |
 | `max_nesting` | `32` | depth of nested parentheses, `NOT`s, operators and subqueries (a flat `a AND b AND c` is one level) |
-| `max_pattern_size` | `32` | node + relationship patterns in the whole query (≈ joins), summed: the declared pattern plus every hop of every non-zero length a join-tier `[*a..b]` stands for (`Σ(2k-1)`, so `*1..3` is `1+3+5`; zero hops add nothing), and every alternative of an inferred untyped path. A bound whose own hops are over it is compiled with `WITH RECURSIVE` instead and is not charged, and a non-zero untyped bound is one walk and is never charged either; the total is what raises `LimitExceededError`, whose span is the bound that pushes it over |
+| `max_pattern_size` | `32` | node + relationship patterns in the whole query (≈ joins), summed: the declared pattern plus every hop of every non-zero length a join-tier `[*a..b]` stands for (`Σ(2k-1)`, so `*1..3` is `1+3+5`; zero hops add nothing), and every alternative of an inferred untyped path. A pattern predicate or an `EXISTS { ... }` body is charged where it is bound, once per body, and each body of a nested subquery is charged in turn. A bound whose own hops are over it is compiled with `WITH RECURSIVE` instead and is not charged, and a non-zero untyped bound is one walk and is never charged either; the total is what raises `LimitExceededError`, whose span is the bound that pushes it over |
 | `max_path_length` | `8` | the longest upper bound `[*a..b]` may name, typed or untyped, and the longest inferred untyped path between two labels (either arrow). A bound past it raises `LimitExceededError`, join tier or recursive walk |
 | `max_inferred_paths` | `32` | shortest relationship paths inferred for one untyped relationship (either arrow; a typed relationship never infers); more raise `LimitExceededError` naming this limit and the count — a `10**N` bound once CPython's int-to-string cap is reached (declare an `Edge` instead) |
 | `max_edge_branches` | `32` | the declared-edge branches one untyped `[*a..b]` walk may union, where a branch is one declared edge traversed one way, emitted as one `SELECT`: its first hops leaving the left node plus the hops each following step may take, pruned to the hops that can still reach the target within the remaining depth. An edge that can leave both the left label and an intermediate label contributes to both, and forward and backward of one undirected edge are two. More raise `LimitExceededError` naming this limit and the count; name a relationship type or raise it. A walk needing fewer emits fewer |
@@ -254,11 +254,38 @@ bound itself was refused, not satisfied by no path.
 literals; `$params` (a value, or a declared label or type as a selector); t-string interpolations;
 `RETURN [DISTINCT] v`.
 
+A pattern predicate — `(n)-[:T]->()`, `(n)<-[:T]-(m)`, `(n)-[:T*1..2]->()` — is a condition, not a value:
+it may appear wherever a condition may, never as a comparison operand or an `IS NULL` operand (that
+raises a `CypherSemanticError` naming the construct; test the variable an `OPTIONAL MATCH` may leave
+missing instead). It names only variables already bound; a name it does not know is a
+`CypherSemanticError` with a hint to use `EXISTS { MATCH ... }` to introduce one. An unlabeled `()`
+is legal only where exactly one declared node type fits — the far end of a named relationship, or the
+only type left once the named ends are bound — so name the label anywhere else, or the pattern raises
+`CypherSemanticError: cannot tell which node type`. It compiles to one correlated `EXISTS`, and `NOT`
+over it to `NOT EXISTS`, which is true
+for a node with no match; no row of the pattern is fetched, so the predicate can neither multiply rows nor
+leak a row the pattern does not match. Direction, type and label are all part of the question, and an
+untyped `--` infers its endpoints exactly as in `MATCH` (the A–C–B rule, `max_inferred_paths` and
+`max_path_length` apply unchanged). Over a variable an `OPTIONAL MATCH` may have left unbound it is NULL,
+not FALSE, and `NOT` keeps NULL as NULL.
+
+`EXISTS { ... }` asks the same question with a pattern body: one or more `MATCH` clauses (a bare pattern
+is shorthand for `MATCH`), each with an optional `WHERE`, and an optional trailing `RETURN <literal>`
+that changes no answer and must be the body's last clause. It may declare
+variables of its own, and a name it reuses correlates with the outer query; every `MATCH` of the body is a
+relationship-uniqueness scope of its own. A body may nest another `EXISTS` in a `WHERE`: each level
+correlates to the levels above, and aliases and CTE names are position-based, so the same query compiles
+to the same SQL on every run. `EXISTS` is two-valued: FALSE, never NULL, when no row matches.
+`OPTIONAL MATCH`, `WITH`, an aggregate/function call and returning a variable inside the body raise
+`UnsupportedCypherError` with a hint; an unrelated pattern predicate and a body whose names do not
+resolve raise `CypherSemanticError`.
+
 Several `MATCH` clauses chain: a later clause reuses the variables an earlier one declared, and each `MATCH`
 filters the rows the previous ones produced. `OPTIONAL MATCH` keeps every row of the required part when its
 pattern matches nothing, leaving the variables it introduced NULL; a `WHERE` written inside it filters that
 optional expansion only, never the required rows, and a predicate outside it reads an optional variable
-through three-valued logic (`b IS NULL`, `b.total > 5`).
+through three-valued logic (`b IS NULL`, `b.total > 5`). An `EXISTS { ... }` in that `WHERE` follows the
+same rule: it filters the expansion, and nothing outside the scope rejects a row with it.
 
 A later `MATCH` naming an optional variable — a bare `(b)`, `(b:Label)`, or a relationship such as
 `(b)-[:CONTAINS]->(p)` — requires that variable to be present, because NULL is not a node; a bare
@@ -297,7 +324,7 @@ single-relationship `--`, emitted as OR-of-`EXISTS`; no path at all is a `Cypher
 foreign keys that would relate them (a longer path, or more than `max_inferred_paths` equally short paths —
 declare an `Edge` or raise the limit — is a `LimitExceededError`).
 
-Before 0.1.0: `EXISTS`/pattern predicates, lists, `IN`, string predicates. Writes and other
+Before 0.1.0: lists, `IN`, string predicates. Writes and other
 projections are not planned.
 
 ## Errors
@@ -307,7 +334,7 @@ Cypher2SQLError                 base of everything raised on purpose
 └── QueryError                  to_sql(...) rejected a query; .reason .line .column .span .hint
     ├── CypherSyntaxError       the text is not valid Cypher
     ├── CypherSemanticError     unknown label, type, property or variable; ambiguity; misuse
-    ├── UnsupportedCypherError  valid Cypher that cypher2sql does not compile (writes, a returned optional variable, ...)
+    ├── UnsupportedCypherError  valid Cypher that cypher2sql does not compile (writes, a returned optional variable, `WITH`/an aggregate inside `EXISTS`, ...)
     ├── ParameterError          a $param is missing, has an unsupported property type, misfits its property, or is a label/type selector naming an undeclared label/type (a list or tuple raises UnsupportedCypherError)
     └── LimitExceededError      a Limits field was exceeded
 ```

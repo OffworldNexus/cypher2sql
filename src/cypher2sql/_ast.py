@@ -280,5 +280,53 @@ class HasLabel:
     span: Span
 
 
+@dataclass(frozen=True, slots=True)
+class PatternPredicate:
+    """`(n)-[:T]->()` written in a `WHERE`: whether one path matches, never fetched.
+
+    A pattern predicate is a condition, not a value: it can only name variables already bound,
+    because a pattern expression introduces no new one (use `EXISTS { MATCH ... }` for that).
+    """
+
+    path: Path
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class ExistsMatch:
+    """One `[MATCH] paths [WHERE expression]` clause inside an `EXISTS { ... }` body."""
+
+    paths: tuple[Path, ...]
+    where: Where | None
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class ExistsSubquery:
+    """`EXISTS { [MATCH] paths [WHERE ...] [MATCH paths [WHERE ...]] ... }`.
+
+    The body is a list of pattern clauses evaluated together: the subquery matches when at least
+    one combination of their rows exists. An optional trailing `RETURN <literal>` is accepted and
+    dropped — an `EXISTS` body only asks whether a row exists.
+    """
+
+    clauses: tuple[ExistsMatch, ...]
+    span: Span
+
+
 type Clause = Match | With | Return | Create
-type Expr = Lit | Param | Var | Prop | Cmp | And | Or | Xor | Not | IsNull | HasLabel
+type Expr = (
+    Lit
+    | Param
+    | Var
+    | Prop
+    | Cmp
+    | And
+    | Or
+    | Xor
+    | Not
+    | IsNull
+    | HasLabel
+    | PatternPredicate
+    | ExistsSubquery
+)

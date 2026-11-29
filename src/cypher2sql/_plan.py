@@ -29,7 +29,10 @@ alternative's `EXISTS`, because those outer aliases are visible there. A walk's 
 both endpoints share one group, so every alias it names is in scope. A recursive walk seeds its
 trail with the row each such occurrence actually binds: the occurrence's own detached alias when
 uniqueness gave it one, else its single carrying end's row. Seeding both ends of an undirected edge
-would forbid a row the path never read. Two expansions of one edge type in one path
+would forbid a row the path never read. A walk only ever goes as deep as a hop leaves the node it
+arrived at: a directed edge between two labels is walkable once, and a bound that stops at the
+first hop reads no second row, so such a walk is planned as that one join and no recursive term
+is written for a step that does not exist. Two expansions of one edge type in one path
 cannot share one scope in either tier, so the binder refuses them.
 
 A bounded variable-length relationship is a `BInferred` whose alternatives are its lengths: each
@@ -63,6 +66,7 @@ from ._ir import (
     BCmp,
     BCol,
     BConst,
+    BExists,
     BExpr,
     BFold,
     BHop,
@@ -71,6 +75,7 @@ from ._ir import (
     BNaN,
     BNodeRef,
     BNot,
+    BNullWhen,
     BOr,
     Bound,
     BOwner,
@@ -160,30 +165,38 @@ class Cmp:
 
 @dataclass(frozen=True, slots=True)
 class Not:
-    """`NOT operand`."""
+    """`NOT operand`; an operand that is an `EXISTS` reads `NOT EXISTS (...)`."""
 
-    operand: SqlExpr
+    operand: Conjunct
 
 
 @dataclass(frozen=True, slots=True)
 class Parity:
     """An n-ary exclusive disjunction, emitted as one left-associative `<>` chain."""
 
-    items: tuple[SqlExpr, ...]
+    items: tuple[Conjunct, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class And:
     """A parenthesised conjunction, used by folded comparisons and composite-key links."""
 
-    items: tuple[SqlExpr, ...]
+    items: tuple[Conjunct, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class Or:
     """A parenthesised disjunction of alternative orientations or inferred paths."""
 
-    items: tuple[SqlExpr, ...]
+    items: tuple[Conjunct, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CaseNull:
+    """`CASE WHEN guard THEN NULL ELSE value END`: a missing variable makes a predicate NULL."""
+
+    guard: Conjunct
+    value: Conjunct
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,7 +356,7 @@ class Select:
     columns: tuple[ColRef, ...]
     table: str
     alias: str
-    where: tuple[SqlExpr | Exists | AnyOf | Walk, ...]
+    where: tuple[Conjunct, ...]
     laterals: tuple[Lateral, ...] = ()
     distinct: bool = False
 
@@ -361,10 +374,31 @@ type SqlExpr = (
     | Parity
     | And
     | Or
+    | CaseNull
     | TupleNe
 )
 type Walk = Recursive | UntypedWalk
 type Conjunct = SqlExpr | Exists | AnyOf | Walk
+
+#: Every plan node a value (as opposed to a correlated subquery) can be made of. This mirrors the
+#: `SqlExpr` alias member for member: a `type` alias is not a runtime type, so `isinstance` cannot
+#: use it, and the two lists must stay in step when a value node is added.
+_VALUE_EXPRS = (
+    ColRef,
+    Placeholder,
+    Bool,
+    Nan,
+    Collate,
+    IsNull,
+    Eq,
+    Cmp,
+    Not,
+    Parity,
+    And,
+    Or,
+    CaseNull,
+    TupleNe,
+)
 
 _ORDERING = frozenset({Op.LT, Op.LE, Op.GT, Op.GE})
 
@@ -464,13 +498,41 @@ class _Planner:
             for trail in trails
             for rel in trail.rels
         }
+        # Subquery bodies are their own pattern elements: register them before any alias is
+        # named, so their nodes and rows get their own `n<i>`/`r<i>` exactly like the pattern's.
+        self._bodies = _collect_bodies(
+            (
+                (*bound.properties, bound.where),
+                *((*scope.properties, scope.where) for scope in self._scopes),
+            )
+        )
+        for body in self._bodies:
+            for node in body.nodes:
+                self._nodes[node.id] = node
+            for rel in body.rels:
+                self._rels[rel.id] = rel
+            self._register(body.inferred)
+            self._rel_clause.update(
+                {rel.id: trail.clause for trail in body.trails for rel in trail.rels}
+            )
         self._detached = _detached_rows(
             [(bound.rels, bound.trails, bound.inferred, bound.recursive)]
             + [
                 (scope.rels, scope.trails, scope.inferred, scope.recursive)
                 for scope in self._scopes
             ]
+            + [(body.rels, body.trails, body.inferred, body.recursive) for body in self._bodies]
         )
+        # A body's walks continue the query's numbering, so no `reach<i>` names two walks.
+        base = len(bound.recursive) + sum(len(scope.recursive) for scope in self._scopes)
+        self._body_base: dict[int, int] = {}
+        for body in self._bodies:
+            self._body_base[body.number] = base
+            base += len(body.recursive)
+        # The aliases visible where the expression being rendered sits: the outer `WHERE` sees the
+        # target (and, after the laterals are planned, every scope's alias), a group body sees its
+        # own rows and whatever encloses it.
+        self.visible: frozenset[str] = frozenset({self.target_alias()})
         self._rel_alias: dict[int, str] = {}
         index = 0
         for rel in self._rels.values():
@@ -581,7 +643,7 @@ class _Planner:
         absent = _absent_groups(self._bound.where)
         return any(scope.index not in absent for scope in self._scopes)
 
-    def _outer_properties(self) -> list[SqlExpr]:
+    def _outer_properties(self) -> list[Conjunct]:
         """Pattern property predicates that only the target's own row can decide."""
         return [
             self.predicate(expr)
@@ -589,7 +651,7 @@ class _Planner:
             if not self.elements(_referenced(expr))
         ]
 
-    def _outer_where(self) -> list[SqlExpr]:
+    def _outer_where(self) -> list[Conjunct]:
         """`WHERE` conjuncts that name nothing outside the target's own row."""
         return [
             self.predicate(expr)
@@ -716,6 +778,7 @@ class _Planner:
         where: list[Conjunct] = [
             ColRef(unit.alias, "found") for unit in self._units if unit.required
         ]
+        self.visible = frozenset({self.target_alias()} | set(self._unit_alias))
         where.extend(self.predicate(expr) for expr in self._bound.properties)
         where.extend(self.predicate(expr) for expr in _conjuncts(self._bound.where))
         where.extend(self._outer_links())
@@ -749,8 +812,8 @@ class _Planner:
                 unit.node_ids,
                 unit.rels,
                 outer=outer,
-                properties=[self.predicate(expr) for expr in unit.properties],
-                predicates=[self.predicate(expr) for expr in unit.predicates],
+                properties=list(unit.properties),
+                predicates=list(unit.predicates),
                 inferred=unit.inferred,
                 recursive=unit.recursive,
                 uniqueness=self.trail_uniqueness(unit.trails) + self.uniqueness_in(unit.rels),
@@ -889,14 +952,13 @@ class _Planner:
 
     def _group_expressions(
         self, expressions: tuple[BExpr, ...], elements: set[_Element]
-    ) -> list[SqlExpr]:
+    ) -> list[BExpr]:
         """Expressions that only this group's aliases decide, in their written order."""
-        chosen: list[SqlExpr] = []
-        for expr in expressions:
-            named = self.elements(_referenced(expr))
-            if named and named <= elements:
-                chosen.append(self.predicate(expr))
-        return chosen
+        return [
+            expr
+            for expr in expressions
+            if (named := self.elements(_referenced(expr))) and named <= elements
+        ]
 
     def _components(self) -> list[tuple[list[int], list[BRel]]]:
         """Elements linked other than through the target: each group's nodes and edges.
@@ -1134,6 +1196,12 @@ class _Planner:
         both ends are one pattern node), so the carrying end's row is the seed. Seeding both ends
         of an undirected occurrence would forbid a row the path never read. A walk that lands on
         no hop count at all matches nothing (unless zero hops is allowed).
+
+        Zero hops are only the identity when both ends are of one node type: two different labels
+        are never one row, so that alternative is a comparison of unrelated keys and contributes
+        nothing. A walk with no hop left to make after the first is one join, not a recursion:
+        it is planned as a plain `EXISTS`, so no recursive term is written for a step that does
+        not exist.
         """
         edge = recursive.edge_type
         right_type = self._nodes[recursive.right].node_type
@@ -1155,37 +1223,77 @@ class _Planner:
             if columns not in seeded:
                 seeded.add(columns)
                 seed.append(row)
-        items: list[SqlExpr | Recursive] = []
-        if recursive.min_depth == 0:
+        items: list[SqlExpr | Exists | Recursive] = []
+        if recursive.min_depth == 0 and (
+            self._nodes[recursive.left].node_type.label
+            == self._nodes[recursive.right].node_type.label
+        ):
             same = self.same_row(recursive.left, recursive.right)
             if same is None:
                 # Zero hops always hold: the zero-length alternative satisfies the expansion.
                 return None
             items.append(same)
         depth_min = max(recursive.min_depth, 1)
-        if recursive.max_depth >= depth_min:
-            items.append(
-                Recursive(
-                    cte=f"reach{index + 1}",
-                    edge_alias=f"e{index + 1}",
-                    table=edge.table,
-                    key=edge.key,
-                    source_columns=edge.source_columns,
-                    target_columns=edge.target_columns,
-                    left=self._node_keys(recursive.left),
-                    right=self._node_keys(recursive.right),
-                    right_is_source=right_type.label == edge.source.label,
-                    right_is_target=right_type.label == edge.target.label,
-                    base=recursive.base,
-                    steps=recursive.steps,
-                    seed=tuple(seed),
-                    depth_min=depth_min,
-                    depth_max=recursive.max_depth,
-                )
+        if recursive.max_depth >= depth_min and recursive.base:
+            walk = Recursive(
+                cte=f"reach{index + 1}",
+                edge_alias=f"e{index + 1}",
+                table=edge.table,
+                key=edge.key,
+                source_columns=edge.source_columns,
+                target_columns=edge.target_columns,
+                left=self._node_keys(recursive.left),
+                right=self._node_keys(recursive.right),
+                right_is_source=right_type.label == edge.source.label,
+                right_is_target=right_type.label == edge.target.label,
+                base=recursive.base,
+                steps=recursive.steps,
+                seed=tuple(seed),
+                depth_min=depth_min,
+                depth_max=recursive.max_depth,
             )
+            if recursive.steps and recursive.max_depth > 1:
+                items.append(walk)
+            elif depth_min == 1:
+                items.append(self._hop_expr(walk))
         if not items:
             return Bool(ConstValue.FALSE)
         return items[0] if len(items) == 1 else AnyOf(tuple(items))
+
+    def _hop_expr(self, walk: Recursive) -> Exists:
+        """The one hop a walk can make when nothing leaves the end it arrives at.
+
+        A directed edge between two labels is walkable once, and a bound that stops at the first
+        hop reads no second row: the walk is one join over one edge row, so it is a plain
+        `EXISTS` with no `WITH RECURSIVE` and no step whose join could compare keys of different
+        ends. Each orientation links the end it leaves to the left node and the end it lands on to
+        the right one, and the row is still excluded when the path already read it.
+        """
+        alias = walk.edge_alias
+        alternatives: list[tuple[SqlExpr, ...]] = []
+        for orientation in walk.base:
+            forward = orientation is Orientation.FORWARD
+            leaving = walk.source_columns if forward else walk.target_columns
+            landing = walk.target_columns if forward else walk.source_columns
+            links = [
+                Eq(ColRef(alias, column), key)
+                for column, key in zip(leaving, walk.left, strict=True)
+            ]
+            links.extend(
+                Eq(ColRef(alias, column), key)
+                for column, key in zip(landing, walk.right, strict=True)
+            )
+            alternatives.append(tuple(links))
+        row = tuple(ColRef(alias, column) for column in walk.key)
+        where: tuple[Conjunct, ...] = (
+            *(
+                alternatives[0]
+                if len(alternatives) == 1
+                else (Or(tuple(And(links) for links in alternatives)),)
+            ),
+            *(TupleNe(row, earlier) for earlier in walk.seed),
+        )
+        return Exists(Group(walk.table, alias, (), where))
 
     def _untyped_expr(self, index: int, walk: BUntypedRecursive, trail: BTrail) -> Conjunct | None:
         """One untyped walk, ORed with the zero-hop identity when the bound allows it.
@@ -1359,7 +1467,7 @@ class _Planner:
                         elements.add(("rel", rel_id))
         return elements
 
-    def predicate(self, expr: BExpr) -> SqlExpr:
+    def predicate(self, expr: BExpr) -> Conjunct:
         match expr:
             case BCol(owner=owner, column=column):
                 return self._ref(self._element(owner), column)
@@ -1372,7 +1480,7 @@ class _Planner:
             case BNaN(pg_type=pg_type):
                 return Nan(pg_type)
             case BCmp(op=op, left=left, right=right):
-                return Cmp(op, self.ordering_operand(op, left), self.predicate(right))
+                return Cmp(op, self.ordering_operand(op, left), self.operand(right))
             case BAnd(items=items):
                 return And(tuple(self.predicate(item) for item in items))
             case BOr(items=items):
@@ -1382,16 +1490,68 @@ class _Planner:
             case BNot(operand=operand):
                 return Not(self.predicate(operand))
             case BIsNull(operand=operand, negated=negated):
-                return IsNull(self.predicate(operand), negated)
+                return IsNull(self.operand(operand), negated)
             case BFold(guard=guard, negated=negated):
                 rendered = self.predicate(guard)
                 if negated:
                     return Or((Not(rendered), Bool(ConstValue.NULL)))
                 return And((rendered, Bool(ConstValue.NULL)))
+            case BNullWhen(guard=guard, operand=operand):
+                return CaseNull(self.predicate(guard), self.predicate(operand))
+            case BExists() as body:
+                return self.exists(body)
+
+    def operand(self, expr: BExpr) -> SqlExpr:
+        """One comparison operand; a condition is never a value.
+
+        The binder refuses `EXISTS` and a pattern predicate in a value position with a
+        `CypherSemanticError` (`_condition_not_a_value`), so this narrowing only fails if a
+        stage above broke that contract — no query text can reach it.
+        """
+        rendered = self.predicate(expr)
+        if not isinstance(rendered, _VALUE_EXPRS):
+            raise AssertionError("internal error: a condition reached a value position")
+        return rendered
+
+    def exists(self, body: BExists) -> Exists:
+        """One correlated `EXISTS` group for a body bound inside a predicate.
+
+        The body's own elements are the group's rows; the aliases visible where the predicate is
+        written are its correlation. A body with no row of its own (`(n)-[:T]->(m)` between two
+        bound nodes) is still a group: `SELECT 1 WHERE …` is an `EXISTS` that reads no table.
+        """
+        outer = self.visible
+        inferred = [
+            _Expansion(body.inferred[index], trail)
+            for trail in body.trails
+            for index in trail.expansions
+        ]
+        base = self._body_base[body.number]
+        recursive = [
+            _WalkPlan(base + index, body.recursive[index], trail)
+            for trail in body.trails
+            for index in trail.recursions
+        ]
+        group = _GroupBuilder(
+            self,
+            [node.id for node in body.nodes],
+            list(body.rels),
+            outer=outer,
+            properties=list(body.properties),
+            predicates=list(_conjuncts(body.where)),
+            inferred=inferred,
+            recursive=recursive,
+            uniqueness=self.trail_uniqueness(list(body.trails))
+            + self.uniqueness_in(list(body.rels)),
+            rowless=True,
+        ).build()
+        if group is None:
+            raise AssertionError("internal error: an EXISTS body built no group")
+        return Exists(group)
 
     def ordering_operand(self, op: Op, left: BExpr) -> SqlExpr:
         """A string ordering is pinned to code-point order, whatever the column's collation."""
-        rendered = self.predicate(left)
+        rendered = self.operand(left)
         if op in _ORDERING and isinstance(left, BCol) and left.pg_type is PgType.TEXT:
             return Collate(rendered)
         return rendered
@@ -1406,8 +1566,8 @@ class _GroupBuilder:
         node_ids: list[int],
         rels: list[BRel],
         outer: Iterable[str] | None = None,
-        properties: list[SqlExpr] | None = None,
-        predicates: list[SqlExpr] | None = None,
+        properties: list[BExpr] | None = None,
+        predicates: list[BExpr] | None = None,
         inferred: list[_Expansion] | None = None,
         recursive: list[_WalkPlan] | None = None,
         uniqueness: list[SqlExpr] | None = None,
@@ -1453,8 +1613,15 @@ class _GroupBuilder:
             if ("node", node_id) not in self._present:
                 self._cross(("node", node_id))
         self._leftovers()
-        self._where.extend(self._properties)
-        self._where.extend(self._predicates)
+        # The body's own rows are joined now, so its predicates — and the subqueries they hold —
+        # see them as well as everything that encloses the body.
+        saved = self._planner.visible
+        self._planner.visible = frozenset(self._aliases | self._outer)
+        try:
+            self._where.extend(self._planner.predicate(expr) for expr in self._properties)
+            self._where.extend(self._planner.predicate(expr) for expr in self._predicates)
+        finally:
+            self._planner.visible = saved
         for expansion in self._inferred:
             self._check_visible(expansion.relation.left, expansion.relation.right)
             rendered = self._planner.inferred_expr(expansion)
@@ -1719,7 +1886,11 @@ def _absent_groups(where: BExpr) -> frozenset[int]:
 
 
 def _referenced(expr: BExpr) -> set[BOwner]:
-    """Every column owner an expression names; empty for a constant or a NaN literal."""
+    """Every *outer* column owner an expression names; empty for a constant or a NaN literal.
+
+    A correlated subquery names only what it reads from outside itself: its own rows are not
+    elements the enclosing pattern may be grouped by.
+    """
     match expr:
         case BCol(owner=owner):
             return {owner}
@@ -1734,6 +1905,10 @@ def _referenced(expr: BExpr) -> set[BOwner]:
             return _referenced(operand)
         case BFold(guard=guard):
             return _referenced(guard)
+        case BNullWhen(guard=guard, operand=operand):
+            return _referenced(guard) | _referenced(operand)
+        case BExists(refs=refs):
+            return set(refs)
         case BValue() | BConst() | BPresent() | BNaN():
             return set()
 
@@ -1746,16 +1921,53 @@ def _optional_references(expr: BExpr) -> set[int]:
         case BCmp(left=left, right=right):
             return _optional_references(left) | _optional_references(right)
         case BAnd(items=items) | BOr(items=items) | BXor(items=items):
-            groups: set[int] = set()
+            found: set[int] = set()
             for item in items:
-                groups |= _optional_references(item)
-            return groups
+                found |= _optional_references(item)
+            return found
         case BNot(operand=operand) | BIsNull(operand=operand):
             return _optional_references(operand)
         case BFold(guard=guard):
             return _optional_references(guard)
+        case BNullWhen(guard=guard, operand=operand):
+            return _optional_references(guard) | _optional_references(operand)
+        case BExists(groups=groups):
+            return set(groups)
         case BCol() | BValue() | BConst() | BNaN():
             return set()
+
+
+def _collect_bodies(expressions: Iterable[tuple[BExpr, ...]]) -> tuple[BExists, ...]:
+    """Every `EXISTS` body an expression tree holds, outer before nested, in written order."""
+    bodies: list[BExists] = []
+
+    def walk(expr: BExpr) -> None:
+        match expr:
+            case BExists() as body:
+                bodies.append(body)
+                walk_all((*body.properties, body.where))
+            case BCmp(left=left, right=right):
+                walk(left)
+                walk(right)
+            case BAnd(items=items) | BOr(items=items) | BXor(items=items):
+                walk_all(items)
+            case BNot(operand=operand) | BIsNull(operand=operand):
+                walk(operand)
+            case BFold(guard=guard):
+                walk(guard)
+            case BNullWhen(guard=guard, operand=operand):
+                walk(guard)
+                walk(operand)
+            case BCol() | BValue() | BConst() | BPresent() | BNaN():
+                pass
+
+    def walk_all(items: Iterable[BExpr]) -> None:
+        for item in items:
+            walk(item)
+
+    for group in expressions:
+        walk_all(group)
+    return tuple(bodies)
 
 
 def _conjuncts(expr: BExpr) -> Iterator[BExpr]:

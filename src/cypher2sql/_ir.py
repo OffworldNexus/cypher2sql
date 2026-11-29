@@ -389,6 +389,44 @@ class BFold:
 
 
 @dataclass(frozen=True, slots=True)
+class BNullWhen:
+    """`operand`, NULL whenever `guard` holds: a pattern predicate over a missing variable.
+
+    A pattern expression over a variable an `OPTIONAL MATCH` may leave unbound is NULL, not
+    FALSE, when that side matched nothing, and `BNot` around it keeps NULL as NULL.
+    """
+
+    guard: BExpr
+    operand: BExpr
+
+
+@dataclass(frozen=True, slots=True)
+class BExists:
+    """One correlated `EXISTS` body: a pattern bound inside a predicate, never fetched.
+
+    `nodes`, `rels`, `inferred`, `recursive`, `trails` and `properties` are the body's own
+    elements — the pattern a `PatternPredicate` or an `EXISTS { ... }` subquery resolved to;
+    `where` filters it, and every `MATCH` of the body is a clause of its own for uniqueness.
+    `refs` and `groups` are what the body reads from outside it — the outer columns it
+    correlates through and the optional scopes whose presence it names — so nothing downstream
+    has to walk into the body to place it. `number` is the body's position in bind order, which
+    names the `WITH RECURSIVE` walks it contains (`reach<i>`) without colliding with another
+    body's.
+    """
+
+    nodes: tuple[BNode, ...]
+    rels: tuple[BRel, ...]
+    inferred: tuple[BInferred, ...]
+    recursive: tuple[BWalk, ...]
+    trails: tuple[BTrail, ...]
+    properties: tuple[BExpr, ...]
+    where: BExpr
+    refs: frozenset[BOwner]
+    groups: frozenset[int]
+    number: int
+
+
+@dataclass(frozen=True, slots=True)
 class Bound:
     """A fully resolved query: the target node, the whole pattern, predicates and values.
 
@@ -412,5 +450,18 @@ class Bound:
 
 
 type BExpr = (
-    BCol | BValue | BConst | BPresent | BNaN | BCmp | BAnd | BOr | BXor | BNot | BIsNull | BFold
+    BCol
+    | BValue
+    | BConst
+    | BPresent
+    | BNaN
+    | BCmp
+    | BAnd
+    | BOr
+    | BXor
+    | BNot
+    | BIsNull
+    | BFold
+    | BNullWhen
+    | BExists
 )

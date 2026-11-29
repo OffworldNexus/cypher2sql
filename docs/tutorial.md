@@ -422,5 +422,105 @@ WHERE o1."found" IS NULL
 ```
 The `WHERE` is a boundary, not a predicate pushed into the optional body: written inside the `OPTIONAL MATCH`, `o IS NULL` would filter the orders it found, match nothing for every customer and bring all four back. Outside, the optional side's `found` column decides, and since `o IS NULL` pins that group to its one null row no `DISTINCT` is needed.
 `WITH c, o` keeps exactly those variables; anything bound earlier is gone afterwards, and a later reference to it is a `CypherSemanticError` naming it. Rename with `WITH c AS customer` — the keys do not change — and chain clauses with another `WITH` to rebind again. `WITH DISTINCT` is accepted and does nothing: the result is a key set already. Only whole variables are supported for 0.1.0: aggregation, a function call, a property projection, `WITH *`, `ORDER BY`, `SKIP` and `LIMIT` raise `UnsupportedCypherError` with a hint. The `WHERE` after the `WITH` may also name variables bound before it — `WITH c WHERE o IS NULL` compiles and keeps the customers without orders.
-**Coming before 0.1.0:** `EXISTS { ... }` and `NOT` patterns, `p.sku IN $skus`,
-`STARTS WITH`, `ENDS WITH`, `CONTAINS`.
+## 14. Ask whether something exists, do not fetch it
+A permission question is not a fetch. "Has this customer ordered the lamp?" needs a yes or no per customer, not the order rows, and a pattern written in `WHERE` is exactly that question. Wrap the pattern in `EXISTS { ... }` when it needs a `WHERE` or names of its own:
+```python
+lamp = shop.to_sql(
+    "MATCH (c:Customer) WHERE EXISTS { MATCH (c)-[:PLACED]->(o:Order)-[:CONTAINS]->(p:Product) "
+    "WHERE p.sku = 'LAMP' } RETURN c"
+)
+print(lamp.sql)
+print(lamp.params, keys(lamp))
+```
+```text output
+SELECT n1."id"
+FROM "customer" AS n1
+WHERE EXISTS (
+  SELECT 1
+  FROM "order" AS n2
+  JOIN "order_line" AS r1 ON r1."order_id" = n2."id"
+  JOIN "product" AS n3 ON n3."sku" = r1."product_sku"
+  WHERE n2."customer_id" = n1."id"
+    AND n3."sku" = %s::text
+)
+('LAMP',) [(1,)]
+```
+Nothing about the order or the product reaches the result: each customer is kept or dropped by one correlated `EXISTS`, and the target's table is still the only one in the outer `FROM`. Only Ada ordered the LAMP; Grace's order has the MUG and Alan's the BOOK.
+
+The relation alone needs no `EXISTS { }`: `WHERE (c)-[:PLACED]->()` is the same question about the pattern's existence, and `NOT` asks the opposite. Edsger, who has never ordered anything, is the one a `NOT` keeps — `NOT EXISTS` is true when there is nothing to match, so a missing row is not a third answer:
+```python
+placed = shop.to_sql("MATCH (c:Customer) WHERE (c)-[:PLACED]->() RETURN c")
+never = shop.to_sql("MATCH (c:Customer) WHERE NOT (c)-[:PLACED]->() RETURN c")
+not_book = shop.to_sql(
+    "MATCH (c:Customer) WHERE (c)-[:PLACED]->(:Order)-[:CONTAINS]->(:Product) "
+    "AND NOT (c)-[:PLACED]->(:Order)-[:CONTAINS]->(:Product {sku: 'BOOK'}) RETURN c"
+)
+print(placed.sql)
+print(keys(placed), keys(never), keys(not_book))
+```
+```text output
+SELECT n1."id"
+FROM "customer" AS n1
+WHERE EXISTS (
+  SELECT 1
+  FROM "order" AS n2
+  WHERE n2."customer_id" = n1."id"
+)
+[(1,), (2,), (3,)] [(4,)] [(1,), (2,)]
+```
+Two predicates in one `WHERE` must both hold, direction and type are part of the question, and a variable-length bound works the same way. A pattern predicate names only variables already bound; a name it does not know is a `CypherSemanticError` with a hint to use `EXISTS { MATCH ... }` instead.
+The bound is part of the question too: `shelf` from step 10 asks which products can be substituted by the BOOK within two hops, without fetching the alternatives:
+```python
+reachable = shelf.to_sql(
+    "MATCH (p:Product) WHERE (p)-[:SUBSTITUTE*1..2]->(:Product {sku: 'BOOK'}) RETURN p"
+)
+print(reachable.sql)
+print(reachable.params, keys(reachable))
+```
+```text output
+SELECT n1."sku"
+FROM "product" AS n1
+WHERE EXISTS (
+  SELECT 1
+  FROM "product" AS n2
+  WHERE n2."sku" = %s::text
+    AND (
+      EXISTS (
+        SELECT 1
+        FROM "substitute" AS r1
+        WHERE r1."product_sku" = n1."sku"
+          AND r1."alternative_sku" = n2."sku"
+      )
+      OR EXISTS (
+        SELECT 1
+        FROM "product" AS n3
+        JOIN "substitute" AS r2 ON r2."alternative_sku" = n3."sku"
+        JOIN "substitute" AS r3 ON r3."product_sku" = n3."sku"
+        WHERE r2."product_sku" = n1."sku"
+          AND r3."alternative_sku" = n2."sku"
+          AND (r2."product_sku", r2."alternative_sku") <> (r3."product_sku", r3."alternative_sku")
+      )
+    )
+)
+('BOOK',) [('LAMP',), ('MUG',)]
+```
+Each length in the bound is one alternative inside the same `EXISTS`, and `p` is still the only table in the outer `FROM`; the targets are pinned to the BOOK, so `MUG` survives only through `LAMP`.
+
+Over a variable an `OPTIONAL MATCH` may have left missing, a pattern predicate is NULL, not false — and `NOT` keeps it NULL. Back in the shape of §13, only Alan's BOOK matches; Edsger has no order, so the predicate is NULL for him and he is dropped unless the query asks for the missing row as well:
+```python
+book = shop.to_sql(
+    "MATCH (c:Customer) OPTIONAL MATCH (c)-[:PLACED]->(o:Order) "
+    "WITH c, o WHERE (o)-[:CONTAINS]->(:Product {sku: 'BOOK'}) RETURN c"
+)
+book_or_missing = shop.to_sql(
+    "MATCH (c:Customer) OPTIONAL MATCH (c)-[:PLACED]->(o:Order) "
+    "WITH c, o WHERE (o)-[:CONTAINS]->(:Product {sku: 'BOOK'}) OR o IS NULL RETURN c"
+)
+print(keys(book), keys(book_or_missing))
+```
+```text output
+[(3,)] [(3,), (4,)]
+```
+`EXISTS` is two-valued instead: it is false, never NULL, when the optional side matched nothing, so it drops the row without the `CASE` guard the pattern predicate needs.
+An unlabeled `()` is legal only where exactly one declared node type fits. A typed relationship narrows both of the ends it touches, so `(c)-[:PLACED]->()` is always an `Order` and that end needs no label. An untyped `(c)-[]->()` narrows nothing: from `:Customer` a `:PLACED` row reaches an `:Order` and a `:WROTE` row reaches a `:Review`, so the schema cannot choose, and the error names the types it could not choose between: `CypherSemanticError: cannot tell which node type the pattern is: :Order or :Review`. Name the label on the ambiguous end, or name the relationship type.
+**Coming before 0.1.0:** `p.sku IN $skus`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`.

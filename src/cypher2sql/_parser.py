@@ -20,6 +20,8 @@ from ._ast import (
     Comparison,
     Create,
     Direction,
+    ExistsMatch,
+    ExistsSubquery,
     Expr,
     HasLabel,
     IsNull,
@@ -33,6 +35,7 @@ from ._ast import (
     Or,
     Param,
     Path,
+    PatternPredicate,
     Prop,
     PropEntry,
     Query,
@@ -57,6 +60,19 @@ from ._limits import Limits
 
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
+
+_WITH_PATTERN_HINT = (
+    "a pattern is a condition; filter with WHERE, and use EXISTS { MATCH ... } for a subquery"
+)
+_WITH_EXISTS_HINT = (
+    "EXISTS is a condition; write it in WHERE, and list only whole variables in WITH"
+)
+_EXISTS_RETURN_HINT = (
+    "drop RETURN and return an outer variable, or move that MATCH out of EXISTS if you need it"
+)
+_EXISTS_RETURN_LAST_HINT = (
+    "move RETURN to the end of the EXISTS body, or drop it: it changes no answer"
+)
 
 _UNSUPPORTED_CLAUSES: dict[str, str] = {
     "CALL": "CALL",
@@ -143,6 +159,14 @@ def _depth_of(expr: Expr) -> int:
             return 1 + _depth_of(operand)
         case HasLabel():
             return 1
+        case PatternPredicate():
+            return 1
+        case ExistsSubquery(clauses=clauses):
+            body = max(
+                (_depth_of(clause.where.expr) for clause in clauses if clause.where is not None),
+                default=0,
+            )
+            return 1 + body
 
 
 def _token_name(token: Token) -> str:
@@ -310,6 +334,13 @@ class _Parser:
                 query=self._query,
                 span=token.span,
                 hint=_WITH_ITEM_HINT,
+            )
+        if self._at_keyword("EXISTS") and self._peek(1).kind is TokenKind.LBRACE:
+            raise UnsupportedCypherError(
+                "a pattern expression in WITH is not supported yet",
+                query=self._query,
+                span=(token.span[0], self._peek(1).span[1]),
+                hint=_WITH_EXISTS_HINT,
             )
         var = self._name("a variable")
         if self._peek().kind is TokenKind.LPAREN:
@@ -633,6 +664,8 @@ class _Parser:
             case TokenKind.MINUS:
                 return self._negative_number()
             case TokenKind.LPAREN:
+                if self._starts_path():
+                    return self._pattern_predicate()
                 self._advance()
                 with self._nested(token.span):
                     inner = self._expression()
@@ -642,6 +675,12 @@ class _Parser:
                 if token.kind is TokenKind.KEYWORD and token.text.upper() in _LITERAL_KEYWORDS:
                     self._advance()
                     return Lit(self._literal_keyword(token), token.span)
+                if (
+                    token.kind is TokenKind.KEYWORD
+                    and token.text.upper() == "EXISTS"
+                    and self._peek(1).kind is TokenKind.LBRACE
+                ):
+                    return self._exists_subquery()
                 if token.kind is TokenKind.KEYWORD and token.text.upper() in _OPERATOR_KEYWORDS:
                     raise self._syntax(f"expected a value, found {describe(token)}", token.span)
                 return self._var_or_property()
@@ -684,9 +723,187 @@ class _Parser:
         token = self._advance()
         owner = _token_name(token)
         if self._peek().kind is TokenKind.LPAREN:
-            raise self._unsupported(token, "function calls")
+            raise UnsupportedCypherError(
+                "a function call is not supported yet",
+                query=self._query,
+                span=(token.span[0], self._peek().span[1]),
+                hint="filter with comparisons, AND/OR/NOT, IS [NOT] NULL and pattern predicates; "
+                "function calls and aggregates are not supported",
+            )
         if self._peek().kind is not TokenKind.DOT:
             return Var(owner, token.span)
         self._advance()
         key = self._name("a property name")
         return Prop(owner, key.text, key.span, (token.span[0], key.span[1]))
+
+    # ---------------------------------------------------------------- patterns in WHERE
+
+    def _starts_path(self) -> bool:
+        """Whether the `(` at the cursor opens a pattern path rather than a parenthesised value.
+
+        Only a node pattern followed by a relationship starts one: `(n)-->(m)`, `(n)-[:T]->()`,
+        `(n)<-[:T]-(m)`. Everything else — `(a = b)`, `(a) - 1` — stays an expression, so an
+        arithmetic operator keeps its own teaching error.
+        """
+        depth = 0
+        index = self._index
+        while index < len(self._tokens):
+            token = self._tokens[index]
+            if token.kind is TokenKind.LPAREN:
+                depth += 1
+            elif token.kind is TokenKind.RPAREN:
+                depth -= 1
+                if depth == 0:
+                    return self._continues_pattern(index + 1)
+            elif token.kind is TokenKind.EOF:
+                return False
+            index += 1
+        return False
+
+    def _continues_pattern(self, index: int) -> bool:
+        """Whether the token after a node pattern's `)` opens a relationship."""
+        if index >= len(self._tokens):
+            return False
+        token = self._tokens[index]
+        following = self._tokens[index + 1] if index + 1 < len(self._tokens) else None
+        if token.kind is TokenKind.MINUS:
+            return following is not None and following.kind in (
+                TokenKind.MINUS,
+                TokenKind.LBRACKET,
+                TokenKind.GT,
+            )
+        if token.kind is TokenKind.LT:
+            return following is not None and following.kind is TokenKind.MINUS
+        return False
+
+    def _pattern_predicate(self) -> PatternPredicate:
+        """`(n)-[:T]->()` inside a `WHERE`: one path, asked as a condition."""
+        start = self._peek()
+        path = self._path()
+        return PatternPredicate(path, (start.span[0], path.span[1]))
+
+    def _exists_subquery(self) -> ExistsSubquery:
+        """`EXISTS { [MATCH] paths [WHERE ...] ... [RETURN <literal>] }`.
+
+        Every clause of the body is a pattern the subquery requires; an optional trailing
+        `RETURN <literal>` is read and dropped, because an `EXISTS` body only asks whether a row
+        exists. Anything that would change the answer (an aggregate, a projection, `WITH`, a
+        write, another clause) is refused here, in the subquery's own words.
+        """
+        start = self._advance()
+        self._expect(TokenKind.LBRACE)
+        clauses: list[ExistsMatch] = []
+        with self._nested(start.span):
+            while self._peek().kind is not TokenKind.RBRACE:
+                clause = self._exists_clause()
+                if clause is not None:
+                    clauses.append(clause)
+                elif self._peek().kind is not TokenKind.RBRACE:
+                    raise CypherSyntaxError(
+                        "RETURN must be the last clause of an EXISTS body",
+                        query=self._query,
+                        span=self._peek().span,
+                        hint=_EXISTS_RETURN_LAST_HINT,
+                    )
+            if not clauses:
+                raise self._syntax("expected a pattern or MATCH inside EXISTS", self._peek().span)
+            closing = self._expect(TokenKind.RBRACE)
+        return ExistsSubquery(tuple(clauses), (start.span[0], closing.span[1]))
+
+    def _exists_clause(self) -> ExistsMatch | None:
+        """One pattern clause of a subquery body, or `None` for the dropped literal `RETURN`."""
+        token = self._peek()
+        if self._at_keyword("OPTIONAL"):
+            raise UnsupportedCypherError(
+                "OPTIONAL MATCH inside EXISTS is not supported yet",
+                query=self._query,
+                span=token.span,
+                hint="a subquery asks whether a row exists; an optional side cannot change that",
+            )
+        if self._at_keyword("MATCH"):
+            start = self._advance()
+            return self._exists_match(start.span[0])
+        if self._at_keyword("RETURN"):
+            self._exists_return()
+            return None
+        if token.kind is TokenKind.LPAREN:
+            return self._exists_match(token.span[0])
+        if token.kind is TokenKind.KEYWORD and token.text.upper() in _UNSUPPORTED_CLAUSES:
+            raise UnsupportedCypherError(
+                f"{_UNSUPPORTED_CLAUSES[token.text.upper()]} inside EXISTS is not supported yet",
+                query=self._query,
+                span=token.span,
+                hint="an EXISTS body may contain MATCH and WHERE only",
+            )
+        if self._at_keyword("WITH"):
+            raise UnsupportedCypherError(
+                "WITH inside EXISTS is not supported yet",
+                query=self._query,
+                span=token.span,
+                hint="filter with WHERE; a subquery has no variable scope of its own to project",
+            )
+        raise self._syntax(
+            f"expected a pattern, MATCH or RETURN, found {describe(token)}", token.span
+        )
+
+    def _exists_match(self, start: int) -> ExistsMatch:
+        if self._peek().kind is not TokenKind.LPAREN:
+            raise self._syntax(
+                f"expected a pattern, found {describe(self._peek())}", self._peek().span
+            )
+        paths = tuple(self._paths())
+        where = self._where() if self._at_keyword("WHERE") else None
+        end = where.span[1] if where is not None else paths[-1].span[1]
+        return ExistsMatch(paths, where, (start, end))
+
+    def _exists_return(self) -> None:
+        """`RETURN <literal>` in an `EXISTS` body: read, then dropped (it changes no answer).
+
+        The body returns no value, so anything that is not one literal is refused here, with the
+        `RETURN`'s own hint: an expression such as `1 + 1`, `NOT true` or a list would otherwise
+        fall through to the expression parser's WHERE-shaped error and lose the reason.
+        """
+        self._advance()
+        token = self._peek()
+        if token.kind in (TokenKind.IDENT, TokenKind.KEYWORD) and (
+            self._peek(1).kind is TokenKind.LPAREN
+        ):
+            raise UnsupportedCypherError(
+                "a function call is not supported yet",
+                query=self._query,
+                span=(token.span[0], self._peek(1).span[1]),
+                hint=_EXISTS_RETURN_HINT,
+            )
+        if not self._starts_literal(token):
+            raise UnsupportedCypherError(
+                "only a literal may be returned inside EXISTS",
+                query=self._query,
+                span=token.span,
+                hint=_EXISTS_RETURN_HINT,
+            )
+        try:
+            expr = self._expression()
+        except UnsupportedCypherError as error:
+            raise UnsupportedCypherError(
+                "only a literal may be returned inside EXISTS",
+                query=self._query,
+                span=error.span,
+                hint=_EXISTS_RETURN_HINT,
+            ) from None
+        if not isinstance(expr, Lit):
+            raise UnsupportedCypherError(
+                "only a literal may be returned inside EXISTS",
+                query=self._query,
+                span=expr.span,
+                hint=_EXISTS_RETURN_HINT,
+            )
+
+    def _starts_literal(self, token: Token) -> bool:
+        """Whether `token` opens a literal and nothing else: a number, string, sign or keyword.
+
+        `-` is included because a negative number is one literal; `(` is not, so `(1)`, `(n)` and a
+        pattern all reach the `RETURN`'s own refusal instead of the expression parser's.
+        """
+        if token.kind in (TokenKind.INTEGER, TokenKind.FLOAT, TokenKind.STRING, TokenKind.MINUS):
+            return True
+        return token.kind is TokenKind.KEYWORD and token.text.upper() in _LITERAL_KEYWORDS

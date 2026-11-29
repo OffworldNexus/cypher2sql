@@ -15,6 +15,7 @@ from ._plan import (
     And,
     AnyOf,
     Bool,
+    CaseNull,
     Cmp,
     Collate,
     ColRef,
@@ -45,7 +46,21 @@ _CONST_TEXT: dict[ConstValue, str] = {
     ConstValue.FALSE: "FALSE",
     ConstValue.NULL: "NULL",
 }
-_ATOMS = (ColRef, Placeholder, Bool, Nan, Collate)
+#: Nodes whose rendering is already one delimited operand: no extra brackets around them, so a
+#: negated subquery reads `NOT EXISTS (…)` and a CASE expression is not wrapped twice. A walk or
+#: an OR-of-`EXISTS` is deliberately absent: `group()` brackets it, because its block rendering
+#: (and the CTE inside it) is not an atom a surrounding operator can order itself against.
+_SELF_DELIMITED = (
+    ColRef,
+    Placeholder,
+    Bool,
+    Nan,
+    Collate,
+    And,
+    Or,
+    CaseNull,
+    Exists,
+)
 
 
 def emit(select: Select, values: tuple[object, ...]) -> SQLQuery:
@@ -463,16 +478,22 @@ class _Emitter:
 
     # ---------------------------------------------------------------- expressions
 
-    def group(self, expr: SqlExpr, indent: int) -> str:
-        """An operand of an operator: a bare atom, or a parenthesised compound expression."""
-        if isinstance(expr, _ATOMS):
-            return self.expression(expr, indent)
-        text = self.expression(expr, indent)
-        # `AND`/`OR` and a real parity chain render their own parentheses.
-        parenthesised = isinstance(expr, (And, Or)) or (
-            isinstance(expr, Parity) and len(expr.items) > 1
-        )
-        return text if parenthesised else f"({text})"
+    def group(self, expr: Conjunct, indent: int, *, comparison: bool = False) -> str:
+        """An operand of an operator: a bare atom, or a parenthesised compound expression.
+
+        `comparison` says the operand is a comparison side. `CASE … END` is an atom everywhere
+        else (`NOT CASE … END` is scoped by `END`), but a comparison must bracket it so the
+        NULL-preserving guard stays the whole operand rather than being read as part of the
+        comparison.
+        """
+        text = self.conjunct(expr, indent)
+        if isinstance(expr, CaseNull) and comparison:
+            return f"({text})"
+        # `AND`/`OR`, a real parity chain, `CASE … END` and every correlated subquery delimit
+        # themselves; anything else — a walk or an OR-of-`EXISTS` included — needs brackets.
+        if isinstance(expr, _SELF_DELIMITED) or (isinstance(expr, Parity) and len(expr.items) > 1):
+            return text
+        return f"({text})"
 
     def expression(self, expr: SqlExpr, indent: int) -> str:
         match expr:
@@ -493,7 +514,10 @@ class _Emitter:
             case Eq(left=left, right=right):
                 return f"{self.group(left, indent)} = {self.group(right, indent)}"
             case Cmp(op=op, left=left, right=right):
-                return f"{self.group(left, indent)} {op.value} {self.group(right, indent)}"
+                return (
+                    f"{self.group(left, indent, comparison=True)} {op.value} "
+                    f"{self.group(right, indent, comparison=True)}"
+                )
             case Not(operand=operand):
                 return f"NOT {self.group(operand, indent)}"
             case Parity(items=items):
@@ -509,11 +533,16 @@ class _Emitter:
                     f"({', '.join(self.column(column) for column in right)})"
                 )
             case And(items=items):
-                joined = " AND ".join(self.expression(item, indent) for item in items)
+                joined = " AND ".join(self.conjunct(item, indent) for item in items)
                 return f"({joined})"
             case Or(items=items):
-                joined = " OR ".join(self.expression(item, indent) for item in items)
+                joined = " OR ".join(self.conjunct(item, indent) for item in items)
                 return f"({joined})"
+            case CaseNull(guard=guard, value=value):
+                return (
+                    f"CASE WHEN {self.group(guard, indent)} THEN NULL "
+                    f"ELSE {self.group(value, indent)} END"
+                )
 
 
 def _row(columns: Iterable[str]) -> str:

@@ -45,6 +45,8 @@ from ._ast import (
     Comparison,
     Create,
     Direction,
+    ExistsMatch,
+    ExistsSubquery,
     Expr,
     HasLabel,
     IsNull,
@@ -57,12 +59,15 @@ from ._ast import (
     Not,
     Or,
     Param,
+    Path,
+    PatternPredicate,
     Prop,
     Query,
     RelPat,
     Return,
     Selector,
     Var,
+    Where,
     With,
     Xor,
 )
@@ -98,6 +103,7 @@ from ._ir import (
     BCmp,
     BCol,
     BConst,
+    BExists,
     BExpr,
     BFold,
     BHop,
@@ -107,6 +113,7 @@ from ._ir import (
     BNode,
     BNodeRef,
     BNot,
+    BNullWhen,
     BOr,
     Bound,
     BOwner,
@@ -143,6 +150,9 @@ _DECLARE_IN_MATCH = "declare it in MATCH"
 _DROPPED_BY_WITH = "it was dropped by WITH; list it there to keep it"
 _WITH_ITEMS_SEE_BEFORE = "a WITH item sees the scope before WITH; chain another WITH"
 _NOT_A_CONDITION = "a WHERE clause filters with a condition, e.g. n.prop = $value"
+_PATTERN_VARIABLE_HINT = (
+    "a pattern predicate names variables already bound; use EXISTS { MATCH ... } to introduce one"
+)
 _OPS: dict[Comparison, Op] = {
     Comparison.EQ: Op.EQ,
     Comparison.NE: Op.NE,
@@ -173,10 +183,16 @@ type _Operand = BCol | _ValueSource | _Conditional
 
 @dataclass(slots=True)
 class _NodeSlot:
-    """One node occurrence while the pattern is resolved; `label` is already a declared name."""
+    """One node occurrence while the pattern is resolved; `label` is already a declared name.
+
+    A *constraint* slot belongs to a pattern predicate or an `EXISTS` body that the clause's
+    inference reads to narrow the pattern's labels; it is never built, so it needs no type of
+    its own (`_infer` skips its ambiguity check) and is charged when its own body is bound.
+    """
 
     pattern: NodePat
     label: Name | None
+    constraint: bool = False
     bound: BNode | None = None
 
 
@@ -193,6 +209,22 @@ class _Parts:
     unsat: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _ClauseState:
+    """The per-clause slot machine, so a subquery can bind a pattern without disturbing it."""
+
+    node_slots: list[_NodeSlot]
+    rel_slots: list[_RelSlot]
+    node_slot_by_key: dict[tuple[int, int], int]
+    rel_slot_by_key: dict[tuple[int, int], int]
+    node_candidates: list[tuple[NodeType, ...]]
+    rel_allowed: list[tuple[EdgeType, ...]]
+    resolutions: list[_Resolution]
+    inferred_slot: dict[int, int]
+    recursive_slot: dict[int, int]
+    inline: bool
+
+
 @dataclass(slots=True)
 class _RelSlot:
     """One relationship occurrence while the pattern is being resolved."""
@@ -206,6 +238,7 @@ class _RelSlot:
     unsat: bool = False
     bound: Length | None = None
     recursive: bool = False
+    constraint: bool = False
 
 
 #: One expansion path: each hop as the declared edge plus the orientations that traverse it.
@@ -293,6 +326,11 @@ class _Binder:
         self._next_rel = 0
         self._optional_group: int | None = None
         self._clause = 0
+        # A pattern predicate may only name variables already bound; an `EXISTS` body may declare
+        # its own. The flag is on while a predicate's body is flattened.
+        self._refuse_new = False
+        # Subquery bodies are numbered in bind order, so their walks never share a CTE name.
+        self._body_number = 0
         self._start_clause()
 
     def _start_clause(self) -> None:
@@ -321,7 +359,6 @@ class _Binder:
         wheres: list[BExpr] = []
         scopes: list[BScope] = []
         unsatisfiable = False
-        clause_index = 0
         for clause in query.clauses:
             match clause:
                 case Create():
@@ -343,12 +380,13 @@ class _Binder:
                     continue
                 case Match():
                     pass
-            self._clause = clause_index
-            clause_index += 1
+            # One number per pattern scope: a `BTrail`'s uniqueness holds only among the
+            # occurrences that share it, and a subquery's clauses take their own.
+            self._clause += 1
             self._optional_group = len(scopes) if clause.optional else None
             rel_names = set(self._rel_vars)
             self._start_clause()
-            parts = self._pattern(clause)
+            parts = self._pattern(clause.paths, clause.where, clause.span)
             where = (
                 self._condition(clause.where.expr)
                 if clause.where is not None
@@ -528,25 +566,34 @@ class _Binder:
             return _DROPPED_BY_WITH
         return _WITH_ITEMS_SEE_BEFORE if source in projected else _DECLARE_IN_MATCH
 
-    def _pattern(self, clause: Match) -> _Parts:
-        """Flatten, resolve and build one clause; the parts, names, trails and satisfiability."""
-        elements = sum(len(path.elements) for path in clause.paths)
+    def _pattern(self, paths: tuple[Path, ...], where: Where | None, span: Span) -> _Parts:
+        """Flatten, resolve and build one clause; the parts, names, trails and satisfiability.
+
+        The `WHERE`'s positive pattern predicates and `EXISTS` bodies are flattened *first*, as
+        constraint-only slots: an unlabeled node in `MATCH` is narrowed by the pattern that
+        filters it, exactly as a JOIN would. They are never built here, so they are charged when
+        their own body is bound — once, against the same `max_pattern_size`.
+        """
+        elements = sum(len(path.elements) for path in paths)
         limit = self._schema.limits.max_pattern_size
         self._used += elements
         if self._used > limit:
             raise LimitExceededError(
                 f"pattern has {self._used} elements; max_pattern_size is {limit}",
                 query=self._text,
-                span=clause.span,
+                span=span,
             )
-        self._flatten(clause)
-        charged = self._check_expansions(self._used, clause)
+        constraints = () if where is None else _constraint_groups(where.expr)
+        self._flatten(paths, constraints)
+        charged = self._check_expansions(self._used, paths, span)
         self._infer()
-        return self._build(clause, limit, charged)
+        return self._build(paths, span, limit, charged)
 
     # ---------------------------------------------------------------- flattening
 
-    def _flatten(self, clause: Match) -> None:
+    def _flatten(
+        self, paths: tuple[Path, ...], constraints: tuple[tuple[Path, ...], ...] = ()
+    ) -> None:
         """Turn the paths into node and relationship slots, reusing a variable's slot.
 
         Every label and type position is resolved here, before inference, so a `$param` selector
@@ -555,10 +602,30 @@ class _Binder:
         previous clause declared names the node it already names: the pattern element constrains
         that node (one static label, so a different label is a semantic error), it does not add a
         second one.
+
+        Each constraint group is one predicate's pattern (or one `EXISTS` body) and gets its own
+        copy of the names: a variable it declares is local to it, so two subqueries may both use
+        `m` without meeting. A name it only *reuses* is the outer one, which is what correlates.
         """
         variables: dict[str, int] = {}
+        self._flatten_paths(paths, 0, variables, constraint=False)
+        first = len(paths)
+        for group in constraints:
+            self._flatten_paths(group, first, dict(variables), constraint=True)
+            first += len(group)
+
+    def _flatten_paths(
+        self,
+        paths: tuple[Path, ...],
+        first_path: int,
+        variables: dict[str, int],
+        *,
+        constraint: bool,
+    ) -> None:
+        """Flatten one group of paths, starting at pattern position `first_path`."""
         zero_relationships: set[tuple[int, int]] = set()
-        for path_index, path in enumerate(clause.paths):
+        for offset, path in enumerate(paths):
+            path_index = first_path + offset
             for index, element in enumerate(path.elements):
                 if not isinstance(element, NodePat):
                     continue
@@ -569,7 +636,7 @@ class _Binder:
                     self._unify_zero_node(key, left_key, element, variables)
                     continue
                 reused = element.var.text if element.var is not None else None
-                slot = _NodeSlot(element, self._node_label(element))
+                slot = _NodeSlot(element, self._node_label(element), constraint)
                 if reused is not None and reused in variables:
                     first = variables[reused]
                     self._check_reused_label(self._node_slots[first].label, slot)
@@ -586,13 +653,20 @@ class _Binder:
                     self._node_slots.append(slot)
                     variables[element.var.text] = first
                 else:
+                    if reused is not None and self._refuse_new and not constraint:
+                        raise self._unknown_variable(
+                            reused,
+                            element.var.span if element.var else element.span,
+                            _PATTERN_VARIABLE_HINT,
+                        )
                     first = len(self._node_slots)
                     self._node_slots.append(slot)
                     if reused is not None:
                         variables[reused] = first
                 self._node_slot_by_key[key] = first
         relation_variables: set[str] = set()
-        for path_index, path in enumerate(clause.paths):
+        for offset, path in enumerate(paths):
+            path_index = first_path + offset
             for index, element in enumerate(path.elements):
                 if not isinstance(element, RelPat):
                     continue
@@ -605,7 +679,7 @@ class _Binder:
                         bound_in = "this clause"
                     else:
                         bound_in = None
-                    if bound_in is not None:
+                    if bound_in is not None and not constraint:
                         raise UnsupportedCypherError(
                             f"relationship variable {bounded_text(element.var.text)} is already "
                             f"bound in {bound_in}",
@@ -613,6 +687,10 @@ class _Binder:
                             span=element.var.span,
                             hint="give the second occurrence a new variable — cypher2sql does not "
                             "compile the equality a reused relationship variable implies",
+                        )
+                    if bound_in is None and self._refuse_new and not constraint:
+                        raise self._unknown_variable(
+                            element.var.text, element.var.span, _PATTERN_VARIABLE_HINT
                         )
                     relation_variables.add(element.var.text)
                 if (path_index, index) in zero_relationships:
@@ -631,6 +709,7 @@ class _Binder:
                         self._candidate_edges(type_name),
                         unsat,
                         bound,
+                        constraint=constraint,
                     )
                 )
 
@@ -742,7 +821,7 @@ class _Binder:
         bound = Length(length.min, reach, length.span)
         return bound.min > reach, bound
 
-    def _check_expansions(self, elements: int, clause: Match) -> int:
+    def _check_expansions(self, elements: int, paths: tuple[Path, ...], span: Span) -> int:
         """Bound every join-tier expansion's emitted hops before any alternative is built.
 
         The join plan writes one `EXISTS` per length in `min..max`, and a `k`-hop chain is `2k-1`
@@ -758,10 +837,10 @@ class _Binder:
         """
         limit = self._schema.limits.max_pattern_size
         contributions: list[tuple[_RelSlot, int]] = []
-        for path_index in range(len(clause.paths)):
+        for path_index in range(len(paths)):
             for slot in self._rel_slots:
                 length = slot.bound
-                if slot.path != path_index or length is None or slot.unsat:
+                if slot.constraint or slot.path != path_index or length is None or slot.unsat:
                     continue
                 if not length.max or slot.type_name is None:
                     continue
@@ -909,10 +988,14 @@ class _Binder:
             if not self._narrow():
                 break
         for index, slot in enumerate(self._rel_slots):
+            # A constraint slot is only read for narrowing: its own body reports the error, with
+            # the span of the predicate that wrote it, once that body is bound.
+            if slot.constraint:
+                continue
             if slot.type_name is not None and not self._rel_allowed[index]:
                 raise self._no_edge(slot, slot.type_name)
         for index, node_slot in enumerate(self._node_slots):
-            if node_slot.label is not None or node_slot.bound is not None:
+            if node_slot.label is not None or node_slot.bound is not None or node_slot.constraint:
                 continue
             candidates = self._node_candidates[index]
             if len(candidates) == 1:
@@ -930,7 +1013,8 @@ class _Binder:
                 hint="add a label",
             )
         self._resolutions = [
-            self._resolve(slot, index) for index, slot in enumerate(self._rel_slots)
+            _PathResolution(()) if slot.constraint else self._resolve(slot, index)
+            for index, slot in enumerate(self._rel_slots)
         ]
 
     def _narrow(self) -> bool:
@@ -1181,10 +1265,16 @@ class _Binder:
 
     # ---------------------------------------------------------------- building
 
-    def _build(self, clause: Match, limit: int, charged: int) -> _Parts:
+    def _build(self, paths: tuple[Path, ...], span: Span, limit: int, charged: int) -> _Parts:
+        # Constraint-only slots are a predicate's own pattern, bound later by `_exists_body`;
+        # their resolution is an empty `_PathResolution` and says nothing about this clause's
+        # paths. Counting them would turn one inline inferred path into a row-nested `EXISTS`
+        # just because an unrelated pattern predicate is written beside it.
         self._inline = all(
-            not isinstance(resolution, _PathResolution) or len(resolution.alternatives) == 1
-            for resolution in self._resolutions
+            slot.constraint
+            or not isinstance(resolution, _PathResolution)
+            or len(resolution.alternatives) == 1
+            for slot, resolution in zip(self._rel_slots, self._resolutions, strict=True)
         )
         nodes: list[BNode] = []
         rels: list[BRel] = []
@@ -1196,7 +1286,7 @@ class _Binder:
         reserved: dict[tuple[int, int], int] = {}
         next_node = self._next_node
         next_rel = self._next_rel
-        for path_index, path in enumerate(clause.paths):
+        for path_index, path in enumerate(paths):
             trail_rels: list[BRel] = []
             trail_expansions: list[int] = []
             trail_recursions: list[int] = []
@@ -1278,7 +1368,7 @@ class _Binder:
             raise LimitExceededError(
                 f"pattern has {total} elements; max_pattern_size is {limit}",
                 query=self._text,
-                span=clause.span,
+                span=span,
             )
         self._used = total
         nodes.sort(key=lambda node: node.id)
@@ -1671,6 +1761,10 @@ class _Binder:
                 return self._is_null(operand, negated)
             case HasLabel(operand=operand, label=label):
                 return self._has_label(operand, label)
+            case PatternPredicate(path=path, span=span):
+                return self._pattern_predicate(path, span)
+            case ExistsSubquery(clauses=clauses, span=span):
+                return self._exists_subquery(clauses, span)
             case Prop(owner=owner, key=key, key_span=key_span, span=span):
                 return self._condition_property(owner, key, key_span, span)
             case Lit(value=value) if value is True:
@@ -1681,6 +1775,17 @@ class _Binder:
                 return BConst(ConstValue.NULL)
             case Param(name=name, span=span):
                 return self._boolean_param(name, span)
+            case Var(name=name, span=span):
+                # `WHERE (a)` with `a` unbound names a variable that is not there: saying so is
+                # more use than "expected a condition", which is about a bound node.
+                if name not in self._variables and name not in self._rel_vars:
+                    raise self._unknown_variable(name, span)
+                raise CypherSemanticError(
+                    "expected a condition",
+                    query=self._text,
+                    span=span,
+                    hint=_NOT_A_CONDITION,
+                )
             case _:
                 raise CypherSemanticError(
                     "expected a condition",
@@ -1688,6 +1793,155 @@ class _Binder:
                     span=expr.span,
                     hint=_NOT_A_CONDITION,
                 )
+
+    def _pattern_predicate(self, path: Path, span: Span) -> BExpr:
+        """A path written in `WHERE`: an `EXISTS` body, NULL when a variable it names is missing.
+
+        A pattern expression introduces no variable, so every name in it must already be bound;
+        a name an `OPTIONAL MATCH` may have left unbound makes the whole predicate NULL (not
+        FALSE), and the guard keeps that answer through `NOT` and `OR`.
+        """
+        groups = sorted(
+            {
+                group
+                for name in _path_names(path)
+                if (group := self._optional_of.get(name)) is not None
+                and group != self._optional_group
+            }
+        )
+        body = self._exists_body(
+            (((path,), None),), span, new_variables=False, guarded=frozenset(groups)
+        )
+        if not groups:
+            return body
+        guard = BOr(tuple(BIsNull(BPresent(group)) for group in groups))
+        return BNullWhen(guard, body)
+
+    def _exists_subquery(self, clauses: tuple[ExistsMatch, ...], span: Span) -> BExpr:
+        """`EXISTS { ... }`: two-valued, so it needs no null guard (a row exists or it does not)."""
+        return self._exists_body(
+            tuple((clause.paths, clause.where) for clause in clauses),
+            span,
+            new_variables=True,
+        )
+
+    def _exists_body(
+        self,
+        clauses: tuple[tuple[tuple[Path, ...], Where | None], ...],
+        span: Span,
+        *,
+        new_variables: bool,
+        guarded: frozenset[int] = frozenset(),
+    ) -> BExists:
+        """Bind one subquery body: a pattern of its own, correlated to the names in scope.
+
+        The body's clauses are bound in order into their own slots but the same name maps, so a
+        later clause names what an earlier one declared; the maps are restored afterwards, so a
+        name the body introduced is local to it. Each clause is a uniqueness scope of its own. The
+        body's own elements are charged against `max_pattern_size` like any other pattern, and
+        the outer name maps are only read while binding, never mutated.
+
+        `guarded` names the optional scopes an enclosing `BNullWhen` already turns into NULL when
+        they are absent: requiring their presence again inside the body would be a conjunct that
+        only ever holds when it is evaluated.
+        """
+        saved = self._clause_state()
+        names = (dict(self._variables), dict(self._rel_vars), dict(self._optional_of))
+        present = self._present_groups
+        optional_group = self._optional_group
+        refuse_new = self._refuse_new
+        nodes: list[BNode] = []
+        rels: list[BRel] = []
+        inferred: list[BInferred] = []
+        recursive: list[BWalk] = []
+        trails: list[BTrail] = []
+        properties: list[BExpr] = []
+        wheres: list[BExpr] = []
+        try:
+            self._start_clause()
+            self._present_groups = set()
+            self._optional_group = None
+            self._refuse_new = not new_variables
+            for paths, where in clauses:
+                self._clause += 1
+                self._start_clause()
+                parts = self._pattern(paths, where, span)
+                trails.extend(
+                    BTrail(
+                        trail.rels,
+                        tuple(position + len(inferred) for position in trail.expansions),
+                        tuple(position + len(recursive) for position in trail.recursions),
+                        trail.clause,
+                    )
+                    for trail in parts.trails
+                )
+                nodes.extend(parts.nodes)
+                rels.extend(parts.rels)
+                inferred.extend(parts.inferred)
+                recursive.extend(parts.recursive)
+                properties.extend(parts.properties)
+                body_where = (
+                    self._condition(where.expr) if where is not None else BConst(ConstValue.TRUE)
+                )
+                if not (isinstance(body_where, BConst) and body_where.value is ConstValue.TRUE):
+                    wheres.append(body_where)
+            wheres.extend(
+                BIsNull(BPresent(group), negated=True)
+                for group in sorted(self._present_groups - guarded)
+            )
+            own = _body_elements(nodes, rels, inferred)
+            refs, groups = _body_refs((*properties, *wheres), own)
+            # A relationship endpoint may be a node an earlier clause bound — `(c)-[:T]->(o)`
+            # with both names already in scope — and the body then reads that node's row, so it
+            # is a correlation like a column reference even when no expression names it.
+            refs |= _body_end_refs(nodes, rels, inferred, recursive)
+            number = self._body_number
+            self._body_number += 1
+            return BExists(
+                tuple(nodes),
+                tuple(rels),
+                tuple(inferred),
+                tuple(recursive),
+                tuple(trails),
+                tuple(properties),
+                _all_wheres(wheres),
+                frozenset(refs),
+                frozenset(groups),
+                number,
+            )
+        finally:
+            self._restore_clause_state(saved)
+            self._variables, self._rel_vars, self._optional_of = names
+            self._present_groups = present
+            self._optional_group = optional_group
+            self._refuse_new = refuse_new
+
+    def _clause_state(self) -> _ClauseState:
+        """The per-clause slot machine, saved while a subquery binds a pattern of its own."""
+        return _ClauseState(
+            self._node_slots,
+            self._rel_slots,
+            self._node_slot_by_key,
+            self._rel_slot_by_key,
+            self._node_candidates,
+            self._rel_allowed,
+            self._resolutions,
+            self._inferred_slot,
+            self._recursive_slot,
+            self._inline,
+        )
+
+    def _restore_clause_state(self, saved: _ClauseState) -> None:
+        self._node_slots = saved.node_slots
+        self._rel_slots = saved.rel_slots
+        self._node_slot_by_key = saved.node_slot_by_key
+        self._rel_slot_by_key = saved.rel_slot_by_key
+        self._node_candidates = saved.node_candidates
+        self._rel_allowed = saved.rel_allowed
+        self._resolutions = saved.resolutions
+        self._inferred_slot = saved.inferred_slot
+        self._recursive_slot = saved.recursive_slot
+        self._inline = saved.inline
 
     def _boolean_param(self, name: str, span: Span) -> BExpr:
         source = self._param_value(name, span)
@@ -1740,6 +1994,10 @@ class _Binder:
                     # null-ness is the scope's absence, whichever label it names.
                     return BIsNull(BPresent(group), negated)
                 null = False
+            case PatternPredicate() as condition:
+                raise self._condition_not_a_value(condition)
+            case ExistsSubquery() as condition:
+                raise self._condition_not_a_value(condition)
             case _:
                 return BIsNull(self._condition(operand), negated)
         answer = not null if negated else null
@@ -1786,12 +2044,42 @@ class _Binder:
                 return self._param_value(name, span)
             case Cmp() | And() | Or() | Xor() | Not() | IsNull() | HasLabel() as condition:
                 return _Conditional(self._condition(condition))
+            case PatternPredicate() as condition:
+                raise self._condition_not_a_value(condition)
+            case ExistsSubquery() as condition:
+                raise self._condition_not_a_value(condition)
             case _:
                 raise CypherSemanticError(
                     "expected a value",
                     query=self._text,
                     span=expr.span,
                     hint="compare a property, a literal or a $parameter",
+                )
+
+    def _condition_not_a_value(
+        self, expr: PatternPredicate | ExistsSubquery
+    ) -> CypherSemanticError:
+        """A construct that is only ever a condition, used where a value is required.
+
+        `EXISTS` and a pattern predicate ask a question; they are not values, so neither a
+        comparison operand nor an `IS NULL` operand has an answer for them. Saying so is a
+        teaching error, never an internal assertion that escapes as a crash.
+        """
+        match expr:
+            case PatternPredicate(span=span):
+                return CypherSemanticError(
+                    "a pattern predicate is a condition, not a value",
+                    query=self._text,
+                    span=span,
+                    hint="use it as a condition; when a variable it names may be missing, "
+                    "test that variable with IS NULL",
+                )
+            case ExistsSubquery(span=span):
+                return CypherSemanticError(
+                    "EXISTS is a condition, not a value",
+                    query=self._text,
+                    span=span,
+                    hint="EXISTS is false, never NULL, when no row matches; use it as a condition",
                 )
 
     def _comparison(
@@ -2532,3 +2820,129 @@ def _connects(
             return backward
         case _:
             return forward or backward
+
+
+def _path_names(path: Path) -> frozenset[str]:
+    """Every variable a pattern path names, in written order."""
+    return frozenset(
+        element.var.text
+        for element in path.elements
+        if isinstance(element, NodePat | RelPat) and element.var is not None
+    )
+
+
+def _constraint_groups(expr: Expr) -> tuple[tuple[Path, ...], ...]:
+    """The pattern groups a `WHERE` contributes to its clause's type inference.
+
+    Only a pattern in *positive* conjunctive position constrains anything: `(n)-[:T]->()` says
+    `n` can be `:T`'s source, while `NOT (n)-[:T]->()` and `a OR b` say nothing (a node of
+    another label simply satisfies the negation). Groups are flattened into the clause's slot
+    machine, never built, so they only narrow labels and are charged by their own bodies.
+    """
+    match expr:
+        case And(items=items):
+            return tuple(group for item in items for group in _constraint_groups(item))
+        case PatternPredicate(path=path):
+            return ((path,),)
+        case ExistsSubquery(clauses=clauses):
+            body: tuple[Path, ...] = tuple(path for clause in clauses for path in clause.paths)
+            nested = tuple(
+                group
+                for clause in clauses
+                if clause.where is not None
+                for group in _constraint_groups(clause.where.expr)
+            )
+            return (body, *nested)
+        case _:
+            return ()
+
+
+def _body_elements(
+    nodes: list[BNode], rels: list[BRel], inferred: list[BInferred]
+) -> frozenset[BOwner]:
+    """Every column owner whose columns a subquery body's own rows carry."""
+    owners: set[BOwner] = {BNodeRef(node.id) for node in nodes}
+    owners |= {BRelRef(rel.id) for rel in rels}
+    for relation in inferred:
+        for path in relation.alternatives:
+            owners |= {BNodeRef(node.id) for node in path.nodes}
+            owners |= {BRelRef(rel.id) for rel in path.rels}
+    return frozenset(owners)
+
+
+def _body_refs(
+    expressions: tuple[BExpr, ...], own: frozenset[BOwner]
+) -> tuple[set[BOwner], set[int]]:
+    """What a subquery body reads from outside itself: outer columns, optional-scope presences.
+
+    A nested body's references to this body's own elements stay inside it, so only the ones that
+    escape are propagated — that is what lets the planner see which group a correlated body
+    belongs to.
+    """
+    owners: set[BOwner] = set()
+    groups: set[int] = set()
+
+    def walk(expr: BExpr) -> None:
+        match expr:
+            case BCol(owner=owner):
+                if owner not in own:
+                    owners.add(owner)
+            case BCmp(left=left, right=right):
+                walk(left)
+                walk(right)
+            case BAnd(items=items) | BOr(items=items) | BXor(items=items):
+                for item in items:
+                    walk(item)
+            case BNot(operand=operand) | BIsNull(operand=operand):
+                walk(operand)
+            case BFold(guard=guard):
+                walk(guard)
+            case BNullWhen(guard=guard, operand=operand):
+                walk(guard)
+                walk(operand)
+            case BExists(refs=refs, groups=presences):
+                owners.update(owner for owner in refs if owner not in own)
+                groups.update(presences)
+            case BPresent(index=index):
+                groups.add(index)
+            case BValue() | BConst() | BNaN():
+                pass
+
+    for expression in expressions:
+        walk(expression)
+    return owners, groups
+
+
+def _body_end_refs(
+    nodes: list[BNode],
+    rels: list[BRel],
+    inferred: list[BInferred],
+    recursive: list[BWalk],
+) -> set[BOwner]:
+    """The outer nodes a body's relationship endpoints name, beyond the body's own nodes.
+
+    An endpoint an earlier clause bound is not one of the body's nodes: the body reads the row
+    that clause already produced, exactly like a column reference, so the planner has to place
+    the body where that alias is in scope.
+    """
+    own = {node.id for node in nodes}
+    own |= {
+        node.id for relation in inferred for path in relation.alternatives for node in path.nodes
+    }
+    ends: set[int] = set()
+    for rel in rels:
+        ends |= {rel.left, rel.right}
+    for relation in inferred:
+        ends |= {relation.left, relation.right}
+    for walk in recursive:
+        ends |= {walk.left, walk.right}
+    return {BNodeRef(end) for end in ends if end not in own}
+
+
+def _all_wheres(wheres: list[BExpr]) -> BExpr:
+    """One conjunction of the body's filters; `TRUE` when it has none."""
+    if not wheres:
+        return BConst(ConstValue.TRUE)
+    if len(wheres) == 1:
+        return wheres[0]
+    return BAnd(tuple(wheres))

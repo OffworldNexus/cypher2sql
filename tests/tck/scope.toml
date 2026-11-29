@@ -11,7 +11,7 @@
 # else in this file are not preserved by the next run.
 
 [ratchet]
-in_scope_floor = 20
+in_scope_floor = 34
 
 ["clauses/call/Call1.feature"]
 "[1] Standalone call to procedure that takes no arguments and yields no results" = "setup-unsupported"
@@ -248,7 +248,7 @@ in_scope_floor = 20
 
 ["clauses/match-where/MatchWhere4.feature"]
 "[1] Join nodes on inequality" = "projection"
-"[2] Join with disjunctive multi-part predicates including patterns" = "planned"
+"[2] Join with disjunctive multi-part predicates including patterns" = "unsupported-expression"
 
 ["clauses/match-where/MatchWhere5.feature"]
 "[1] Filter out on null" = "in"
@@ -1391,7 +1391,7 @@ in_scope_floor = 20
 
 ["clauses/with-where/WithWhere4.feature"]
 "[1] Join nodes on inequality" = "projection"
-"[2] Join with disjunctive multi-part predicates including patterns" = "planned"
+"[2] Join with disjunctive multi-part predicates including patterns" = "unsupported-expression"
 
 ["clauses/with-where/WithWhere5.feature"]
 "[1] Filter out on null" = "in"
@@ -1759,20 +1759,20 @@ in_scope_floor = 20
 "[1] Simple cases over integers #12" = "projection"
 
 ["expressions/existentialSubqueries/ExistentialSubquery1.feature"]
-"[1] Simple subquery without WHERE clause" = "planned"
-"[2] Simple subquery with WHERE clause" = "planned"
-"[3] Simple subquery without WHERE clause, not existing pattern" = "planned"
+"[1] Simple subquery without WHERE clause" = "schemaless-only"
+"[2] Simple subquery with WHERE clause" = "schemaless-only"
+"[3] Simple subquery without WHERE clause, not existing pattern" = "schemaless-only"
 "[4] Simple subquery with WHERE clause, not existing pattern" = "schemaless-only"
 
 ["expressions/existentialSubqueries/ExistentialSubquery2.feature"]
-"[1] Full existential subquery" = "planned"
+"[1] Full existential subquery" = "schemaless-only"
 "[2] Full existential subquery with aggregation" = "aggregation"
 "[3] Full existential subquery with update clause should fail" = "write-query"
 
 ["expressions/existentialSubqueries/ExistentialSubquery3.feature"]
-"[1] Nested simple existential subquery" = "planned"
-"[2] Nested full existential subquery" = "planned"
-"[3] Nested full existential subquery with pattern predicate" = "planned"
+"[1] Nested simple existential subquery" = "schemaless-only"
+"[2] Nested full existential subquery" = "schemaless-only"
+"[3] Nested full existential subquery with pattern predicate" = "schemaless-only"
 
 ["expressions/graph/Graph1.feature"]
 
@@ -2363,31 +2363,31 @@ in_scope_floor = 20
 "[3] Failing when using `length()` on a relationship" = "projection"
 
 ["expressions/pattern/Pattern1.feature"]
-"[1] Matching on any single outgoing directed connection" = "planned"
-"[2] Matching on a single undirected connection" = "planned"
-"[3] Matching on any single incoming directed connection" = "planned"
-"[4] Matching on a specific type of single outgoing directed connection" = "planned"
-"[5] Matching on a specific type of single undirected connection" = "planned"
-"[6] Matching on a specific type of single incoming directed connection" = "planned"
+"[1] Matching on any single outgoing directed connection" = "schemaless-only"
+"[2] Matching on a single undirected connection" = "schemaless-only"
+"[3] Matching on any single incoming directed connection" = "schemaless-only"
+"[4] Matching on a specific type of single outgoing directed connection" = "schemaless-only"
+"[5] Matching on a specific type of single undirected connection" = "schemaless-only"
+"[6] Matching on a specific type of single incoming directed connection" = "schemaless-only"
 "[7] Matching on a specific type of a variable length outgoing directed connection" = "planned"
 "[8] Matching on a specific type of variable length undirected connection" = "planned"
 "[9] Matching on a specific type of variable length incoming directed connection" = "planned"
-"[10] Fail on introducing unbounded variables in pattern #1" = "unsupported-expression"
-"[10] Fail on introducing unbounded variables in pattern #2" = "unsupported-expression"
-"[10] Fail on introducing unbounded variables in pattern #3" = "unsupported-expression"
-"[10] Fail on introducing unbounded variables in pattern #4" = "unsupported-expression"
-"[10] Fail on introducing unbounded variables in pattern #5" = "unsupported-expression"
-"[10] Fail on introducing unbounded variables in pattern #6" = "unsupported-expression"
-"[10] Fail on introducing unbounded variables in pattern #7" = "unsupported-expression"
-"[10] Fail on introducing unbounded variables in pattern #8" = "unsupported-expression"
-"[10] Fail on introducing unbounded variables in pattern #9" = "unsupported-expression"
-"[10] Fail on introducing unbounded variables in pattern #10" = "unsupported-expression"
-"[10] Fail on introducing unbounded variables in pattern #11" = "unsupported-expression"
-"[10] Fail on introducing unbounded variables in pattern #12" = "unsupported-expression"
-"[10] Fail on introducing unbounded variables in pattern #13" = "unsupported-expression"
-"[10] Fail on introducing unbounded variables in pattern #14" = "unsupported-expression"
+"[10] Fail on introducing unbounded variables in pattern #1" = "in"
+"[10] Fail on introducing unbounded variables in pattern #2" = "in"
+"[10] Fail on introducing unbounded variables in pattern #3" = "in"
+"[10] Fail on introducing unbounded variables in pattern #4" = "in"
+"[10] Fail on introducing unbounded variables in pattern #5" = "in"
+"[10] Fail on introducing unbounded variables in pattern #6" = "in"
+"[10] Fail on introducing unbounded variables in pattern #7" = "in"
+"[10] Fail on introducing unbounded variables in pattern #8" = "in"
+"[10] Fail on introducing unbounded variables in pattern #9" = "in"
+"[10] Fail on introducing unbounded variables in pattern #10" = "in"
+"[10] Fail on introducing unbounded variables in pattern #11" = "in"
+"[10] Fail on introducing unbounded variables in pattern #12" = "in"
+"[10] Fail on introducing unbounded variables in pattern #13" = "in"
+"[10] Fail on introducing unbounded variables in pattern #14" = "in"
 "[10] Fail on introducing unbounded variables in pattern #15" = "unsupported-expression"
-"[10] Matching on a specific type of undirected connection with length 2" = "planned"
+"[10] Matching on a specific type of undirected connection with length 2" = "schemaless-only"
 "[11] Fail on checking self pattern" = "unsupported-expression"
 "[12] Matching two nodes on a single directed connection between them" = "projection"
 "[13] Fail on matching two nodes on a single undirected connection between them" = "schemaless-only"
@@ -2396,9 +2396,9 @@ in_scope_floor = 20
 "[16] Matching two nodes on a specific type of a variable length outgoing directed connection" = "projection"
 "[17] Matching two nodes on a specific type of variable length undirected connection" = "projection"
 "[18] Matching two nodes on a specific type of undirected connection with length 2" = "projection"
-"[19] Using a negated existential pattern predicate" = "planned"
-"[20] Using two existential pattern predicates in a conjunction" = "planned"
-"[21] Using two existential pattern predicates in a disjunction" = "planned"
+"[19] Using a negated existential pattern predicate" = "schemaless-only"
+"[20] Using two existential pattern predicates in a conjunction" = "schemaless-only"
+"[21] Using two existential pattern predicates in a disjunction" = "schemaless-only"
 "[22] Fail on using pattern in RETURN projection" = "projection"
 "[23] Fail on using pattern in WITH projection" = "unsupported-expression"
 "[24] Fail on using pattern in right-hand side of SET" = "write-query"
