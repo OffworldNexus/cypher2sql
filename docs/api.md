@@ -218,39 +218,75 @@ Frozen, keyword-only: `Schema(..., limits=Limits(max_pattern_size=8))`; see `Lim
 | `open_path_length` | `None` | the depth an open-ended `*`/`*a..` resolves to before anything else is planned, typed or untyped; it has no default — unset, an open-ended path raises `LimitExceededError` naming this field, because a path that never stops is not a query — and it must be a positive integer no larger than `max_path_length` (else `SchemaError`). An open-ended `*a..` whose lower end exceeds the resolved depth raises `LimitExceededError` too, naming the depth, rather than returning no rows. Truncation at this depth is silent — a rewrite would change results — and a chain longer than N is cut there: keys beyond N hops are not returned |
 
 ## Supported Cypher
-`MATCH` with comma-separated paths; nodes with zero or one label and a property map; relationships `-[r:TYPE {..}]->`, `<-`,
-undirected, untyped; a relationship may be a variable-length expansion `-[r:TYPE*a..b]->` or `-[*a..b]-` (`*2` is `*2..2`,
-`*..3` is `*1..3`, `*0..0` is zero hops: both sides are the node itself). A typed bound's every length is one
-join/`EXISTS` alternative while its hops fit `max_pattern_size`; an open-ended `*`/`*a..` or a bound whose hops
-exceed that budget is one cycle-safe `WITH RECURSIVE` walk instead, stopping at `open_path_length` (`*` resolved
-first) or at the bound; a chain longer than that is cut there, so keys beyond it are not returned. A non-zero untyped
-bound is one `WITH RECURSIVE` walk over the declared edge set: `->` reads every declared edge forward,
-`<-` every declared edge backward, and an undirected `-` both ways. Only the hops that can still reach the
-target within the remaining depth are emitted; each reads any row of its declared edge whose
-leaving key equals the current node's key, and one path never reads the same edge row twice. The walk stops at the
-last hop that can land on the target, never past `b` (or `open_path_length` for `*`/`*a..`), each declared-edge
-branch it unions is capped by `max_edge_branches`, and keys come back once each; `*0..0` is the identity — both
-sides are the node itself and no edge row is read. An endpoint no walk of the bound reaches matches nothing.
-Two occurrences in one path never bind the same relationship row: a join-tier expansion's
-hops are compared with the path's declared relationships inside its `EXISTS`, and a recursive walk starts its
-trail with the row each one actually binds (never both ends of an undirected edge) and never re-reads a row. A
-single declared relationship — or a `--` that resolves to one — therefore composes with an untyped walk: the walk's
-trail is seeded with the row it already read. Only occurrences that each need their own row stream are refused:
-two variable-length occurrences sharing a declared edge (two `[*a..b]`, typed or untyped), two inferred multi-hop
-`--` sharing one, or one of each. Two occurrences that merely share a type name on different declared edges are
-not refused. A property map on a variable-length relationship raises `UnsupportedCypherError` too. An empty interval (`*2..1`, `*..0`) matches nothing; an open-ended `*a..` whose lower
-end is past the resolved `open_path_length` is not an empty interval: it raises `LimitExceededError`
-naming that depth, because the bound itself was refused, not satisfied by no path;
+`MATCH` with comma-separated paths; nodes with zero or one label and a property map; relationships
+`-[r:TYPE {..}]->`, `<-`, undirected, untyped; a relationship may be a variable-length expansion
+`-[r:TYPE*a..b]->` or `-[*a..b]-` (`*2` is `*2..2`, `*..3` is `*1..3`, `*0..0` is zero hops: both sides are
+the node itself).
+
+A typed bound's every length is one join/`EXISTS` alternative while its hops fit `max_pattern_size`; an
+open-ended `*`/`*a..` or a bound whose hops exceed that budget is one cycle-safe `WITH RECURSIVE` walk
+instead, stopping at `open_path_length` (`*` resolved first) or at the bound; a chain longer than that is cut
+there, so keys beyond it are not returned.
+
+A non-zero untyped bound is one `WITH RECURSIVE` walk over the declared edge set: `->` reads every declared
+edge forward, `<-` every declared edge backward, and an undirected `-` both ways. Only the hops that can still
+reach the target within the remaining depth are emitted; each reads any row of its declared edge whose leaving
+key equals the current node's key, and one path never reads the same edge row twice. The walk stops at the
+last hop that can land on the target, never past `b` (or `open_path_length` for `*`/`*a..`), each
+declared-edge branch it unions is capped by `max_edge_branches`, and keys come back once each; `*0..0` is the
+identity — both sides are the node itself and no edge row is read. An endpoint no walk of the bound reaches
+matches nothing.
+
+Two occurrences in one path never bind the same relationship row: a join-tier expansion's hops are compared
+with the path's declared relationships inside its `EXISTS`, and a recursive walk starts its trail with the row
+each one actually binds (never both ends of an undirected edge) and never re-reads a row. A single declared
+relationship — or a `--` that resolves to one — therefore composes with an untyped walk: the walk's trail is
+seeded with the row it already read. Only occurrences that each need their own row stream are refused: two
+variable-length occurrences sharing a declared edge (two `[*a..b]`, typed or untyped), two inferred multi-hop
+`--` sharing one, or one of each. Two occurrences that merely share a type name on different declared edges
+are not refused. A property map on a variable-length relationship raises `UnsupportedCypherError` too.
+
+An empty interval (`*2..1`, `*..0`) matches nothing; an open-ended `*a..` whose lower end is past the resolved
+`open_path_length` is not an empty interval: it raises `LimitExceededError` naming that depth, because the
+bound itself was refused, not satisfied by no path.
+
 `WHERE` over `n.prop` and `r.prop` with `= <> < <= > >=`, `AND OR XOR NOT`, `IS [NOT] NULL`, `n:Label`;
-literals; `$params` (a value, or a declared label or type as a selector); t-string interpolations; `RETURN [DISTINCT] v`. Missing labels and types are inferred (ambiguity is an
-error). A named relationship type must resolve to exactly one declared edge between the endpoints (either direction when
-undirected), else a `CypherSemanticError`. An untyped relationship first tries any declared edge joining the endpoints in the
-pattern's direction (either direction when the relationship is undirected); only when none joins them does it follow the
-shortest declared path (`A-C-B`) up to `max_path_length`, a deliberate extension of Cypher's single-relationship `--`, emitted
-as OR-of-`EXISTS`; no path at all is a `CypherSemanticError` naming the foreign keys that would relate them (a longer
-path, or more than `max_inferred_paths` equally short paths — declare an `Edge` or raise the limit — is a
-`LimitExceededError`). Before 0.1.0: `OPTIONAL MATCH`, `WITH`, `EXISTS`/pattern predicates, lists, `IN`, string
-predicates. Writes and other projections are not planned.
+literals; `$params` (a value, or a declared label or type as a selector); t-string interpolations;
+`RETURN [DISTINCT] v`.
+
+Several `MATCH` clauses chain: a later clause reuses the variables an earlier one declared, and each `MATCH`
+filters the rows the previous ones produced. `OPTIONAL MATCH` keeps every row of the required part when its
+pattern matches nothing, leaving the variables it introduced NULL; a `WHERE` written inside it filters that
+optional expansion only, never the required rows, and a predicate outside it reads an optional variable
+through three-valued logic (`b IS NULL`, `b.total > 5`).
+
+A later `MATCH` naming an optional variable — a bare `(b)`, `(b:Label)`, or a relationship such as
+`(b)-[:CONTAINS]->(p)` — requires that variable to be present, because NULL is not a node; a bare
+re-declaration adds no second node and the relationship is checked against the columns the optional group
+exposes. `r IS NULL` on a relationship an `OPTIONAL MATCH` declared — variable-length ones included — is true
+exactly when that optional side matched nothing. Relationship uniqueness holds within one clause: two `MATCH`
+clauses may bind the same relationship, two paths of one clause may not; naming a relationship variable again
+in a later clause raises `UnsupportedCypherError`.
+
+An optional group that no predicate or later clause reads is pruned before planning: it cannot change the key
+set.
+
+The result is a key set, so `RETURN` of any variable an `OPTIONAL MATCH` introduced raises
+`UnsupportedCypherError`, even when a later mandatory `MATCH` requires it to be present: a null row is not a
+key set, so return the variable the optional side hangs off.
+
+Missing labels and types are inferred (ambiguity is an error). A named relationship type must resolve to
+exactly one declared edge between the endpoints (either direction when undirected), else a
+`CypherSemanticError`. An untyped relationship first tries any declared edge joining the endpoints in the
+pattern's direction (either direction when the relationship is undirected); only when none joins them does it
+follow the shortest declared path (`A-C-B`) up to `max_path_length`, a deliberate extension of Cypher's
+single-relationship `--`, emitted as OR-of-`EXISTS`; no path at all is a `CypherSemanticError` naming the
+foreign keys that would relate them (a longer path, or more than `max_inferred_paths` equally short paths —
+declare an `Edge` or raise the limit — is a `LimitExceededError`).
+
+Before 0.1.0: `WITH`, `EXISTS`/pattern predicates, lists, `IN`, string predicates. Writes and other
+projections are not planned.
+
 ## Errors
 ```text
 Cypher2SQLError                 base of everything raised on purpose
@@ -258,7 +294,7 @@ Cypher2SQLError                 base of everything raised on purpose
 └── QueryError                  to_sql(...) rejected a query; .reason .line .column .span .hint
     ├── CypherSyntaxError       the text is not valid Cypher
     ├── CypherSemanticError     unknown label, type, property or variable; ambiguity; misuse
-    ├── UnsupportedCypherError  valid Cypher that cypher2sql does not compile (writes, ...)
+    ├── UnsupportedCypherError  valid Cypher that cypher2sql does not compile (writes, a returned optional variable, ...)
     ├── ParameterError          a $param is missing, has an unsupported property type, misfits its property, or is a label/type selector naming an undeclared label/type (a list or tuple raises UnsupportedCypherError)
     └── LimitExceededError      a Limits field was exceeded
 ```

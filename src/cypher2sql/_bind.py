@@ -110,12 +110,15 @@ from ._ir import (
     Bound,
     BOwner,
     BPath,
+    BPresent,
     BRecursive,
     BRel,
     BRelRef,
+    BScope,
     BTrail,
     BUntypedRecursive,
     BValue,
+    BWalk,
     BXor,
     Carrier,
     ConstValue,
@@ -171,6 +174,20 @@ class _NodeSlot:
 
     pattern: NodePat
     label: Name | None
+    bound: BNode | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Parts:
+    """What one `MATCH` clause resolved to, before it is merged into the query's `Bound`."""
+
+    nodes: tuple[BNode, ...]
+    rels: tuple[BRel, ...]
+    inferred: tuple[BInferred, ...]
+    recursive: tuple[BWalk, ...]
+    trails: tuple[BTrail, ...]
+    properties: tuple[BExpr, ...]
+    unsat: bool
 
 
 @dataclass(slots=True)
@@ -259,6 +276,22 @@ class _Binder:
         self._interpolations = source.interpolations
         self._template = source.template
         self._values: list[object] = []
+        # The whole query: names and pattern positions continue across clauses, so reusing a
+        # variable in a later `MATCH` resolves to the node it already names.
+        self._variables: dict[str, BNode] = {}
+        self._rel_vars: dict[str, tuple[BRel | None, RelPat]] = {}
+        self._optional_of: dict[str, int] = {}
+        # Groups a later mandatory clause forces to be present, whichever variable it names.
+        self._present_groups: set[int] = set()
+        self._used = 0
+        self._next_node = 0
+        self._next_rel = 0
+        self._optional_group: int | None = None
+        self._clause = 0
+        self._start_clause()
+
+    def _start_clause(self) -> None:
+        """Forget the previous clause's slots; names, ids and the budget keep counting."""
         self._node_slots: list[_NodeSlot] = []
         self._rel_slots: list[_RelSlot] = []
         self._node_slot_by_key: dict[tuple[int, int], int] = {}
@@ -266,8 +299,6 @@ class _Binder:
         self._node_candidates: list[tuple[NodeType, ...]] = []
         self._rel_allowed: list[tuple[EdgeType, ...]] = []
         self._resolutions: list[_Resolution] = []
-        self._variables: dict[str, BNode] = {}
-        self._rel_vars: dict[str, tuple[BRel | None, RelPat]] = {}
         self._inferred_slot: dict[int, int] = {}
         self._recursive_slot: dict[int, int] = {}
         self._inline = True
@@ -287,28 +318,90 @@ class _Binder:
                     matches.append(clause)
                 case Return():
                     target_return = clause
-        for match_clause in matches:
-            if match_clause.optional:
-                raise UnsupportedCypherError(
-                    "OPTIONAL MATCH is not supported yet",
-                    query=self._text,
-                    span=match_clause.span,
-                )
-        if len(matches) > 1:
-            raise UnsupportedCypherError(
-                "multiple MATCH clauses are not supported yet",
-                query=self._text,
-                span=matches[1].span,
-            )
         if target_return is None:
             raise CypherSemanticError(
                 "a query must end with RETURN", query=self._text, span=query.span
             )
-        pattern = matches[0] if matches else None
-        nodes, rels, inferred, recursive, trails, properties, variables, unsat = self._pattern(
-            pattern
+        nodes: list[BNode] = []
+        rels: list[BRel] = []
+        inferred: list[BInferred] = []
+        recursive: list[BWalk] = []
+        trails: list[BTrail] = []
+        properties: list[BExpr] = []
+        wheres: list[BExpr] = []
+        scopes: list[BScope] = []
+        unsatisfiable = False
+        for clause_index, clause in enumerate(matches):
+            self._clause = clause_index
+            self._optional_group = len(scopes) if clause.optional else None
+            rel_names = set(self._rel_vars)
+            self._start_clause()
+            parts = self._pattern(clause)
+            where = (
+                self._condition(clause.where.expr)
+                if clause.where is not None
+                else BConst(ConstValue.TRUE)
+            )
+            declares = bool(parts.nodes or parts.rels or parts.inferred or parts.recursive)
+            if clause.optional or (scopes and declares):
+                # From the first OPTIONAL MATCH on, a clause is a row scope of its own: it can only
+                # name what earlier clauses declared, so the scopes are planned in clause order and
+                # a relationship's uniqueness never spans two of them.
+                index = len(scopes)
+                if parts.unsat and clause.optional:
+                    # An empty interval matches nothing, so the optional side is its null row.
+                    where = BConst(ConstValue.FALSE)
+                unsatisfiable = unsatisfiable or (parts.unsat and not clause.optional)
+                scopes.append(
+                    BScope(
+                        index,
+                        clause.optional,
+                        parts.nodes,
+                        parts.rels,
+                        parts.inferred,
+                        parts.recursive,
+                        parts.trails,
+                        parts.properties,
+                        where,
+                    )
+                )
+                if clause.optional:
+                    # Every variable this clause declared may be missing afterwards, nodes and
+                    # relationships alike (a variable-length one included): `IS [NOT] NULL` on any
+                    # reads the scope's presence, and a later mandatory clause naming a node
+                    # requires it to be present.
+                    declared = {node.id for node in parts.nodes}
+                    for name, known in self._variables.items():
+                        if known.id in declared:
+                            self._optional_of[name] = index
+                    for name in set(self._rel_vars) - rel_names:
+                        self._optional_of[name] = index
+                continue
+            # The pattern every row has: indices into the merged expansions and walks continue
+            # across clauses, so each trail still names its own clause's ones.
+            trails.extend(
+                BTrail(
+                    trail.rels,
+                    tuple(position + len(inferred) for position in trail.expansions),
+                    tuple(position + len(recursive) for position in trail.recursions),
+                    trail.clause,
+                )
+                for trail in parts.trails
+            )
+            nodes.extend(parts.nodes)
+            rels.extend(parts.rels)
+            inferred.extend(parts.inferred)
+            recursive.extend(parts.recursive)
+            properties.extend(parts.properties)
+            if not (isinstance(where, BConst) and where.value is ConstValue.TRUE):
+                wheres.append(where)
+            unsatisfiable = unsatisfiable or parts.unsat
+        # A variable a mandatory clause names again is present from that clause on, and one
+        # presence test per group covers every later naming of it.
+        wheres.extend(
+            BIsNull(BPresent(group), negated=True) for group in sorted(self._present_groups)
         )
-        target = variables.get(target_return.var.text)
+        target = self._variables.get(target_return.var.text)
         if target is None:
             raise CypherSemanticError(
                 f"unknown variable {bounded_text(target_return.var.text)}",
@@ -316,66 +409,52 @@ class _Binder:
                 span=target_return.var.span,
                 hint=_DECLARE_IN_MATCH,
             )
-        if unsat:
+        if any(node.id == target.id for scope in scopes if scope.optional for node in scope.nodes):
+            raise UnsupportedCypherError(
+                "cannot return a variable an OPTIONAL MATCH may leave unbound",
+                query=self._text,
+                span=target_return.var.span,
+                hint="a null row is not a key set; return the variable the optional side hangs "
+                "off, so every returned row has its keys",
+            )
+        if not wheres:
+            where = BConst(ConstValue.TRUE)
+        elif len(wheres) == 1:
+            where = wheres[0]
+        else:
+            where = BAnd(tuple(wheres))
+        if unsatisfiable:
             # An empty interval cannot match: `WHERE FALSE`, with no `EXISTS` and no parameter
             # left behind (every value bound while validating the pattern is dropped with it).
             return Bound(target, (), (), (), (), (), (), BConst(ConstValue.FALSE), ())
-        where = (
-            self._condition(pattern.where.expr)
-            if pattern is not None and pattern.where is not None
-            else BConst(ConstValue.TRUE)
-        )
         return Bound(
             target,
-            nodes,
-            rels,
-            inferred,
-            recursive,
-            trails,
-            properties,
+            tuple(nodes),
+            tuple(rels),
+            tuple(inferred),
+            tuple(recursive),
+            tuple(trails),
+            tuple(properties),
             where,
             tuple(self._values),
+            tuple(scopes),
         )
 
-    def _pattern(
-        self, clause: Match | None
-    ) -> tuple[
-        tuple[BNode, ...],
-        tuple[BRel, ...],
-        tuple[BInferred, ...],
-        tuple[BRecursive | BUntypedRecursive, ...],
-        tuple[BTrail, ...],
-        tuple[BExpr, ...],
-        dict[str, BNode],
-        bool,
-    ]:
-        """Flatten, resolve and build the pattern; the parts, names, trails and satisfiability."""
-        if clause is None:
-            return (), (), (), (), (), (), {}, True
+    def _pattern(self, clause: Match) -> _Parts:
+        """Flatten, resolve and build one clause; the parts, names, trails and satisfiability."""
         elements = sum(len(path.elements) for path in clause.paths)
         limit = self._schema.limits.max_pattern_size
-        if elements > limit:
+        self._used += elements
+        if self._used > limit:
             raise LimitExceededError(
-                f"pattern has {elements} elements; max_pattern_size is {limit}",
+                f"pattern has {self._used} elements; max_pattern_size is {limit}",
                 query=self._text,
                 span=clause.span,
             )
         self._flatten(clause)
-        charged = self._check_expansions(elements, clause)
+        charged = self._check_expansions(self._used, clause)
         self._infer()
-        nodes, rels, inferred, recursive, trails, properties, variables = self._build(
-            clause, limit, charged
-        )
-        return (
-            nodes,
-            rels,
-            inferred,
-            recursive,
-            trails,
-            properties,
-            variables,
-            any(slot.unsat for slot in self._rel_slots),
-        )
+        return self._build(clause, limit, charged)
 
     # ---------------------------------------------------------------- flattening
 
@@ -384,7 +463,10 @@ class _Binder:
 
         Every label and type position is resolved here, before inference, so a `$param` selector
         is already the declared name the rest of the binder reasons about. A relationship whose
-        length is exactly `*0..0` adds no slot: its right node *is* its left node.
+        length is exactly `*0..0` adds no slot: its right node *is* its left node. A variable a
+        previous clause declared names the node it already names: the pattern element constrains
+        that node (one static label, so a different label is a semantic error), it does not add a
+        second one.
         """
         variables: dict[str, int] = {}
         zero_relationships: set[tuple[int, int]] = set()
@@ -403,6 +485,18 @@ class _Binder:
                 if reused is not None and reused in variables:
                     first = variables[reused]
                     self._check_reused_label(self._node_slots[first].label, slot)
+                elif element.var is not None and reused in self._variables:
+                    slot.bound = self._reuse(element.var, slot.label)
+                    group = self._optional_of.get(element.var.text)
+                    if group is not None and self._optional_group is None:
+                        # A mandatory pattern element naming a variable an earlier OPTIONAL
+                        # MATCH may leave unbound requires it to be present: a bare `(b)` is a
+                        # node pattern, and NULL is not a node. An optional clause naming it
+                        # does not: its expansion simply matches nothing for a null variable.
+                        self._present_groups.add(group)
+                    first = len(self._node_slots)
+                    self._node_slots.append(slot)
+                    variables[element.var.text] = first
                 else:
                     first = len(self._node_slots)
                     self._node_slots.append(slot)
@@ -415,11 +509,22 @@ class _Binder:
                 if not isinstance(element, RelPat):
                     continue
                 if element.var is not None:
-                    if element.var.text in relation_variables:
+                    # A name an earlier clause gave a relationship would mean that same row;
+                    # binding it afresh would silently drop the equality, so it is refused too.
+                    if element.var.text in self._rel_vars:
+                        bound_in = "an earlier clause"
+                    elif element.var.text in relation_variables:
+                        bound_in = "this clause"
+                    else:
+                        bound_in = None
+                    if bound_in is not None:
                         raise UnsupportedCypherError(
-                            "reusing a relationship variable is not supported yet",
+                            f"relationship variable {bounded_text(element.var.text)} is already "
+                            f"bound in {bound_in}",
                             query=self._text,
                             span=element.var.span,
+                            hint="give the second occurrence a new variable — cypher2sql does not "
+                            "compile the equality a reused relationship variable implies",
                         )
                     relation_variables.add(element.var.text)
                 if (path_index, index) in zero_relationships:
@@ -440,6 +545,18 @@ class _Binder:
                         bound,
                     )
                 )
+
+    def _reuse(self, name: Name, label: Name | None) -> BNode:
+        """The node an earlier clause declared under this name, with its label re-checked."""
+        bound = self._variables[name.text]
+        if label is not None and label.text != bound.node_type.label:
+            raise CypherSemanticError(
+                f"variable {bounded_text(name.text)} is already :{bound.node_type.label}",
+                query=self._text,
+                span=label.span,
+                hint=f"use another variable for the :{label.text} node",
+            )
+        return bound
 
     def _unify_zero_node(
         self,
@@ -707,7 +824,7 @@ class _Binder:
             if slot.type_name is not None and not self._rel_allowed[index]:
                 raise self._no_edge(slot, slot.type_name)
         for index, node_slot in enumerate(self._node_slots):
-            if node_slot.label is not None:
+            if node_slot.label is not None or node_slot.bound is not None:
                 continue
             candidates = self._node_candidates[index]
             if len(candidates) == 1:
@@ -829,6 +946,8 @@ class _Binder:
         return changed
 
     def _initial_candidates(self, slot: _NodeSlot) -> tuple[NodeType, ...]:
+        if slot.bound is not None:
+            return (slot.bound.node_type,)
         if slot.label is not None:
             return (self._find_node_type(slot.label),)
         return self._schema.nodes
@@ -974,17 +1093,7 @@ class _Binder:
 
     # ---------------------------------------------------------------- building
 
-    def _build(
-        self, clause: Match, limit: int, charged: int
-    ) -> tuple[
-        tuple[BNode, ...],
-        tuple[BRel, ...],
-        tuple[BInferred, ...],
-        tuple[BRecursive | BUntypedRecursive, ...],
-        tuple[BTrail, ...],
-        tuple[BExpr, ...],
-        dict[str, BNode],
-    ]:
+    def _build(self, clause: Match, limit: int, charged: int) -> _Parts:
         self._inline = all(
             not isinstance(resolution, _PathResolution) or len(resolution.alternatives) == 1
             for resolution in self._resolutions
@@ -995,11 +1104,10 @@ class _Binder:
         recursive: list[BRecursive | BUntypedRecursive] = []
         trails: list[BTrail] = []
         properties: list[BExpr] = []
-        variables: dict[str, BNode] = {}
         built: dict[int, BNode] = {}
         reserved: dict[tuple[int, int], int] = {}
-        next_node = 0
-        next_rel = 0
+        next_node = self._next_node
+        next_rel = self._next_rel
         for path_index, path in enumerate(clause.paths):
             trail_rels: list[BRel] = []
             trail_expansions: list[int] = []
@@ -1010,21 +1118,26 @@ class _Binder:
                         slot = self._node_slot_by_key[(path_index, index)]
                         node = built.get(slot)
                         if node is None:
-                            node_id = reserved.pop((path_index, index), next_node)
-                            node = BNode(node_id, self._node_candidates[slot][0])
-                            next_node = max(next_node, node_id + 1)
+                            bound = self._node_slots[slot].bound
+                            if bound is not None:
+                                # Declared by an earlier clause: the element names that node.
+                                node = bound
+                            else:
+                                node_id = reserved.pop((path_index, index), next_node)
+                                node = BNode(node_id, self._node_candidates[slot][0])
+                                next_node = max(next_node, node_id + 1)
+                                nodes.append(node)
                             built[slot] = node
-                            nodes.append(node)
                         properties.extend(self._node_properties(node, element))
                         if element.var is not None:
                             self._declare(element.var, element.var.text in self._rel_vars)
-                            variables[element.var.text] = node
+                            self._variables[element.var.text] = node
                     case RelPat():
                         slot_index = self._rel_slot_by_key.get((path_index, index))
                         if slot_index is None:
                             # `*0..0`: the right node is already the left node, no row read.
                             if element.var is not None:
-                                self._declare(element.var, element.var.text in variables)
+                                self._declare(element.var, element.var.text in self._variables)
                                 self._rel_vars[element.var.text] = (None, element)
                             continue
                         rels_before, inferred_before = len(rels), len(inferred)
@@ -1050,13 +1163,20 @@ class _Binder:
                             trail_recursions.append(created_index)
                             self._recursive_slot[created_index] = slot_index
                         if element.var is not None:
-                            self._declare(element.var, element.var.text in variables)
+                            self._declare(element.var, element.var.text in self._variables)
                             resolution = self._resolutions[slot_index]
                             created = rels[-1] if isinstance(resolution, _EdgeResolution) else None
                             self._rel_vars[element.var.text] = (created, element)
             trails.append(
-                BTrail(tuple(trail_rels), tuple(trail_expansions), tuple(trail_recursions))
+                BTrail(
+                    tuple(trail_rels),
+                    tuple(trail_expansions),
+                    tuple(trail_recursions),
+                    self._clause,
+                )
             )
+        self._next_node = next_node
+        self._next_rel = next_rel
         self._reject_shared_inferred_rows(trails, inferred, recursive)
         # Expansions were charged exactly by `_check_expansions`; what can still grow here is an
         # untyped relationship's inferred alternatives, each emitting its own `EXISTS`.
@@ -1072,16 +1192,16 @@ class _Binder:
                 query=self._text,
                 span=clause.span,
             )
+        self._used = total
         nodes.sort(key=lambda node: node.id)
-        self._variables = variables
-        return (
+        return _Parts(
             tuple(nodes),
             tuple(rels),
             tuple(inferred),
             tuple(recursive),
             tuple(trails),
             tuple(properties),
-            variables,
+            any(slot.unsat for slot in self._rel_slots),
         )
 
     def _reject_shared_inferred_rows(
@@ -1213,7 +1333,14 @@ class _Binder:
         right_slot = self._node_slot_by_key[(path_index, index + 1)]
         right_key = (path_index, index + 1)
         previous = built[self._node_slot_by_key[(path_index, index - 1)]]
-        right_id = built[right_slot].id if right_slot in built else None
+        known = self._node_slots[right_slot].bound
+        # A node declared by an earlier clause is already known: an element naming it must not
+        # reserve a fresh position, which would give the relationship an id no node has.
+        right_id = (
+            built[right_slot].id
+            if right_slot in built
+            else (known.id if known is not None else None)
+        )
         if slot.unsat:
             # An empty interval matches nothing: reserve the right node so later elements keep
             # their pattern positions; `bind` turns the whole query into `WHERE FALSE`.
@@ -1504,12 +1631,23 @@ class _Binder:
             case Lit(value=value):
                 null = value is None
             case Var(name=name, span=span):
-                # A bound node or relationship is never missing.
+                # A bound node or relationship is never missing, unless a previous clause made it
+                # optional: then only the optional scope's own presence column knows.
                 if name not in self._rel_vars:
                     self._variable(name, span)
+                group = self._optional_of.get(name)
+                if group is not None and group != self._optional_group:
+                    return BIsNull(BPresent(group), negated)
                 null = False
             case HasLabel(operand=operand, label=label):
+                # Validate the operand and the label first: a relationship has none, and an
+                # unknown variable is a semantic error whatever an optional scope adds.
                 self._has_label(operand, label)
+                group = self._optional_of.get(operand.name)
+                if group is not None and group != self._optional_group:
+                    # `b:Label` is NULL exactly when the optional row is missing, so its
+                    # null-ness is the scope's absence, whichever label it names.
+                    return BIsNull(BPresent(group), negated)
                 null = False
             case _:
                 return BIsNull(self._condition(operand), negated)
@@ -1517,7 +1655,12 @@ class _Binder:
         return BConst(ConstValue.TRUE if answer else ConstValue.FALSE)
 
     def _has_label(self, operand: Var, label: Name) -> BExpr:
-        """Labels are static: the inferred node type decides the predicate at bind time."""
+        """Labels are static: the inferred node type decides the predicate at bind time.
+
+        A node an earlier `OPTIONAL MATCH` may leave unbound is not static: `b:B` is null when the
+        optional side matched nothing, so the predicate cannot be folded without changing whether
+        a row survives a `NOT`.
+        """
         if operand.name in self._rel_vars:
             raise CypherSemanticError(
                 f"a relationship cannot have a label: {bounded_text(operand.name)}",
@@ -1525,6 +1668,17 @@ class _Binder:
                 span=operand.span,
                 hint="labels apply to nodes",
             )
+        group = self._optional_of.get(operand.name)
+        if group is not None and group != self._optional_group:
+            node = self._variable(operand.name, operand.span)
+            node_type = self._find_node_type(label)
+            if node_type.label == node.node_type.label:
+                # Present and the right label, or missing: the group's presence is exactly the
+                # `TRUE`/`NULL` this predicate has, so a `NOT` keeps NULL as NULL.
+                return BPresent(group)
+            # The variable's one label cannot change, so a different label is `FALSE` when the
+            # optional side matched and `NULL` when it did not.
+            return BAnd((BNot(BPresent(group)), BConst(ConstValue.NULL)))
         node = self._variable(operand.name, operand.span)
         node_type = self._find_node_type(label)
         return BConst(

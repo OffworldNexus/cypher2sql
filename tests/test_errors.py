@@ -139,15 +139,6 @@ def test_an_unsupported_clause_carries_its_own_span() -> None:
     )
 
 
-def test_optional_and_extra_patterns_are_unsupported() -> None:
-    assert str(error_of("MATCH (c:Customer) OPTIONAL MATCH (d:Order) RETURN c")).startswith(
-        "OPTIONAL MATCH is not supported yet (line 1, column 20)"
-    )
-    assert str(error_of("MATCH (c:Customer) MATCH (o:Order) RETURN c")).startswith(
-        "multiple MATCH clauses are not supported yet"
-    )
-
-
 def test_creating_nodes_is_valid_cypher_the_binder_rejects() -> None:
     error = error_of("CREATE (c:Customer {name: 'Ada'})")
 

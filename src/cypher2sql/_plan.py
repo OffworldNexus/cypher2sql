@@ -19,10 +19,11 @@ rows the occurrences actually use.
 
 Uniqueness compares two rows, so it is evaluated exactly once, where both aliases are in scope:
 the two occurrences' elements share one group, and a pair whose rows are both the target's own
-row is an outer conjunct.
+row is an outer conjunct. It holds between the occurrences of one `MATCH` clause only (Cypher lets
+a later clause bind a relationship an earlier one bound), so each pair is of one clause.
 
-Relationship uniqueness is per path: no occurrence in one trail (`_ir.BTrail`) may bind a row
-another occurrence of the same declared edge binds. The declared occurrences are compared in their
+Within a path, no occurrence in one trail (`_ir.BTrail`) may bind a row another occurrence of the
+same declared edge binds. The declared occurrences are compared in their
 group; an expansion's hop is compared against the path's declared occurrences inside each
 alternative's `EXISTS`, because those outer aliases are visible there. A walk's declared rows and
 both endpoints share one group, so every alias it names is in scope. A recursive walk seeds its
@@ -34,6 +35,22 @@ cannot share one scope in either tier, so the binder refuses them.
 A bounded variable-length relationship is a `BInferred` whose alternatives are its lengths: each
 non-empty alternative is an `EXISTS` over that many joins, an empty one is the zero-hop equality
 of the two endpoints, and the alternatives are ORed.
+
+A query with an `OPTIONAL MATCH` cannot use that semi-join shape: a row the optional pattern
+matches nothing for has to survive, with its variables NULL. So every row scope becomes one
+`LEFT JOIN LATERAL` in the same `FROM` as the target: first the components of the pattern every
+row has, then each `_ir.BScope` in clause order. A clause can only name what earlier clauses
+declared, so that order puts every scope after the ones it reads; a scope reads an earlier one's
+element through the columns it exposes, and renders all of its own relationships, expansions and
+walks itself — nothing of a scope is ever left for another to pick up. A required scope's (and a
+component's) `found` column is required in the outer `WHERE`, which keeps its semi-join meaning;
+an optional scope adds no requirement, and its columns are NULL when it matched nothing. A later
+clause that names an optional variable requires that scope to be present. A scope whose every
+element an earlier one declared reads no row of its own: its body has no `FROM`. An optional
+scope nothing outside it names is pruned before planning: it cannot change the key set, so it
+adds neither a join nor `DISTINCT`. One target row may meet several rows of a surviving unit, so
+the keys are selected `DISTINCT` unless no required unit survives and every optional one is
+pinned to its null row.
 """
 
 from __future__ import annotations
@@ -57,12 +74,15 @@ from ._ir import (
     BOr,
     Bound,
     BOwner,
+    BPresent,
     BRecursive,
     BRel,
     BRelRef,
+    BScope,
     BTrail,
     BUntypedRecursive,
     BValue,
+    BWalk,
     BXor,
     Carrier,
     ConstValue,
@@ -71,6 +91,9 @@ from ._ir import (
     PgType,
 )
 from ._schema import EdgeType
+
+#: PostgreSQL's identifier limit: a projected column name longer than this is shortened.
+_MAX_IDENT = 63
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,12 +213,41 @@ class CrossJoin:
 
 @dataclass(frozen=True, slots=True)
 class Group:
-    """One `EXISTS` body: its `FROM`, its joins and its `WHERE` conjuncts."""
+    """One `EXISTS` or lateral body: its `FROM`, its joins and its `WHERE` conjuncts.
 
-    table: str
+    `table` is `None` for a lateral body that reads no row of its own: it has no `FROM` and decides
+    its `WHERE` from columns earlier scopes expose.
+    """
+
+    table: str | None
     alias: str
     joins: tuple[Join | CrossJoin, ...]
     where: tuple[Conjunct, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Projection:
+    """One column a left-joined group exposes: `n2."title" AS "n2:title"`."""
+
+    name: str
+    expr: SqlExpr
+
+
+@dataclass(frozen=True, slots=True)
+class Lateral:
+    """`LEFT JOIN LATERAL (…) AS o<i> ON TRUE`: one null-tolerant row scope.
+
+    Its body is one scope's matches; when it matches nothing the join still yields one row whose
+    columns are all NULL, which is Cypher's null row, and every predicate outside the scope reads
+    it through three-valued logic. `columns` are the columns a later scope or predicate names,
+    plus `found`, which is null exactly when the body matched nothing; a required scope's `found`
+    is required in the outer `WHERE`. One target row may meet several rows of the body, so a plan
+    whose surviving scope is not pinned to its null row selects `DISTINCT` keys.
+    """
+
+    alias: str
+    columns: tuple[Projection, ...]
+    group: Group
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,6 +344,8 @@ class Select:
     table: str
     alias: str
     where: tuple[SqlExpr | Exists | AnyOf | Walk, ...]
+    laterals: tuple[Lateral, ...] = ()
+    distinct: bool = False
 
 
 type SqlExpr = (
@@ -342,6 +396,48 @@ def _orientations(rel: BRel) -> tuple[Orientation, ...]:
 type _Element = tuple[str, int]
 
 
+@dataclass(frozen=True, slots=True)
+class _Expansion:
+    """One inferred relationship as a scope plans it, with the path its hops must not repeat."""
+
+    relation: BInferred
+    trail: BTrail
+
+
+@dataclass(frozen=True, slots=True)
+class _WalkPlan:
+    """One recursive walk as a scope plans it: its query-wide number, the walk and its path.
+
+    `number` names the walk's SQL (`reach<n>`, `e<n>`, `step<n>`): the pattern's walks keep their
+    own positions and each scope's continue after them, so no two walks of one query share a name.
+    """
+
+    number: int
+    walk: BWalk
+    trail: BTrail
+
+
+@dataclass(slots=True)
+class _Unit:
+    """One row scope of a lateral plan: a component of the pattern, or one `BScope`.
+
+    `scope` is the `Bound.scopes` index, or `None` for a component of the pattern every row has.
+    `required` units must match (their `found` column is required in the outer `WHERE`); an
+    optional scope's unit may yield its null row.
+    """
+
+    alias: str
+    scope: int | None
+    required: bool
+    node_ids: list[int]
+    rels: list[BRel]
+    inferred: list[_Expansion]
+    recursive: list[_WalkPlan]
+    trails: list[BTrail]
+    properties: tuple[BExpr, ...]
+    predicates: tuple[BExpr, ...]
+
+
 class _Planner:
     """One plan of one bound query: alias table, groups and outer predicates."""
 
@@ -350,40 +446,140 @@ class _Planner:
         self._target = bound.target.id
         self._nodes = {node.id: node for node in bound.nodes}
         self._rels = {rel.id: rel for rel in bound.rels}
-        for inferred in bound.inferred:
-            for path in inferred.alternatives:
-                for node in path.nodes:
-                    self._nodes[node.id] = node
-                for rel in path.rels:
-                    self._rels[rel.id] = rel
-        self._inferred_trail: dict[int, BTrail] = {}
-        self._recursive_trail: dict[int, BTrail] = {}
-        for trail in bound.trails:
-            for index in trail.expansions:
-                self._inferred_trail[index] = trail
-            for index in trail.recursions:
-                self._recursive_trail[index] = trail
-        self._detached = _detached_rows(bound)
+        self._register(bound.inferred)
+        self._scope_of = {
+            element: scope.index for scope in bound.scopes for element in _scope_elements(scope)
+        }
+        self._scopes = self._live_scopes()
+        for scope in self._scopes:
+            for node in scope.nodes:
+                self._nodes[node.id] = node
+            for rel in scope.rels:
+                self._rels[rel.id] = rel
+            self._register(scope.inferred)
+        # Relationship uniqueness holds within one `MATCH` clause, across its paths.
+        self._rel_clause = {
+            rel.id: trail.clause
+            for trails in (bound.trails, *(scope.trails for scope in self._scopes))
+            for trail in trails
+            for rel in trail.rels
+        }
+        self._detached = _detached_rows(
+            [(bound.rels, bound.trails, bound.inferred, bound.recursive)]
+            + [
+                (scope.rels, scope.trails, scope.inferred, scope.recursive)
+                for scope in self._scopes
+            ]
+        )
         self._rel_alias: dict[int, str] = {}
         index = 0
         for rel in self._rels.values():
             if self.own_row(rel):
                 index += 1
                 self._rel_alias[rel.id] = f"r{index}"
+        # The lateral plan: every element belongs to one row scope (`_unit_owner`), which is a
+        # `LEFT JOIN LATERAL` exposing the columns a later scope or the outer `WHERE` names.
+        self._unit_owner: dict[_Element, int] = {}
+        self._unit_alias: list[str] = []
+        self._projected: list[dict[tuple[_Element, str], str]] = []
+        self._scope_alias: dict[int, str] = {}
+        self._scope: int | None = None
+        self._units: list[_Unit] = []
+        if self._scopes:
+            self._units = self._unit_list()
+            self._scope_alias = {
+                unit.scope: unit.alias for unit in self._units if unit.scope is not None
+            }
+
+    def _register(self, inferred: tuple[BInferred, ...]) -> None:
+        """Make every hop of every alternative path findable by its node or relationship id."""
+        for relation in inferred:
+            for path in relation.alternatives:
+                for node in path.nodes:
+                    self._nodes[node.id] = node
+                for rel in path.rels:
+                    self._rels[rel.id] = rel
+
+    def _live_scopes(self) -> tuple[BScope, ...]:
+        """The scopes whose result is observable; the rest are pruned before planning.
+
+        A required scope always is: it filters rows. An optional one is when an outer predicate
+        reads one of its elements or its presence, or when a live scope's pattern or predicate
+        does. An optional scope nothing reads can neither filter nor project, so planning it would
+        only add a lateral join and a `DISTINCT`.
+        """
+        scope_of = self._scope_of
+
+        def named(expressions: Iterable[BExpr]) -> set[int]:
+            scopes: set[int] = set()
+            for expr in expressions:
+                scopes |= _optional_references(expr)
+                scopes |= {
+                    scope_of[element]
+                    for owner in _referenced(expr)
+                    if (element := self._element(owner)) in scope_of
+                }
+            return scopes
+
+        def pattern(scope: BScope) -> set[int]:
+            """The scopes one scope's pattern hangs off, its own excluded."""
+            elements: set[_Element] = set()
+            for rel in scope.rels:
+                elements |= {("node", rel.left), ("node", rel.right)}
+            for inferred in scope.inferred:
+                elements |= {("node", inferred.left), ("node", inferred.right)}
+            for walk in scope.recursive:
+                elements |= {("node", walk.left), ("node", walk.right)}
+            return {scope_of[element] for element in elements if element in scope_of} - {
+                scope.index
+            }
+
+        live = named((*self._bound.properties, *_conjuncts(self._bound.where)))
+        live |= {scope.index for scope in self._bound.scopes if not scope.optional}
+        changed = True
+        while changed:
+            changed = False
+            for scope in self._bound.scopes:
+                if scope.index not in live:
+                    continue
+                found = named((*scope.properties, *_conjuncts(scope.where))) | pattern(scope)
+                if not found <= live:
+                    live |= found
+                    changed = True
+        return tuple(scope for scope in self._bound.scopes if scope.index in live)
 
     # ---------------------------------------------------------------- the outer SELECT
 
     def select(self) -> Select:
         alias = self.alias(self._target)
-        columns = tuple(ColRef(alias, column) for column in self._bound.target.node_type.key)
-        where: list[Conjunct] = []
-        where.extend(self._outer_properties())
-        where.extend(self._outer_where())
-        where.extend(self._outer_links())
-        where.extend(self._group_predicates())
-        where.extend(self._outer_paths())
-        where.extend(self._outer_uniqueness())
-        return Select(columns, self._bound.target.node_type.table, alias, tuple(where))
+        columns = tuple(
+            self._ref(("node", self._target), column) for column in self._bound.target.node_type.key
+        )
+        table = self._bound.target.node_type.table
+        if self._units:
+            where, laterals = self._lateral_mode()
+            return Select(columns, table, alias, where, laterals, distinct=self._distinct())
+        where_items: list[Conjunct] = []
+        where_items.extend(self._outer_properties())
+        where_items.extend(self._outer_where())
+        where_items.extend(self._outer_links())
+        where_items.extend(self._group_predicates())
+        where_items.extend(self._outer_paths())
+        where_items.extend(self._outer_uniqueness())
+        return Select(columns, table, alias, tuple(where_items))
+
+    def _distinct(self) -> bool:
+        """Whether a surviving unit can turn one target row into several.
+
+        A required unit is a lateral join that may match many rows per target, so it always can;
+        an optional scope can too unless the outer `WHERE` pins it to its null row (`o IS NULL`),
+        which contributes at most that one row. Keys are a set, so `DISTINCT` whenever a unit
+        might multiply rows is always correct, only slower.
+        """
+        if any(unit.required for unit in self._units):
+            return True
+        absent = _absent_groups(self._bound.where)
+        return any(scope.index not in absent for scope in self._scopes)
 
     def _outer_properties(self) -> list[SqlExpr]:
         """Pattern property predicates that only the target's own row can decide."""
@@ -440,6 +636,169 @@ class _Planner:
             parts.append(("rel", rel.id))
         return parts
 
+    # ---------------------------------------------------------------- lateral scopes
+
+    def _unit_list(self) -> list[_Unit]:
+        """Every row scope, in the order a later one may name the columns an earlier one exposes.
+
+        The pattern's components come first: they name only the target and themselves. Then each
+        live `BScope`, in clause order: a clause can only name what earlier clauses declared, so
+        that order already puts every scope after the ones it reads, and `o<i>` follows it.
+        """
+        units: list[_Unit] = []
+        for members, rels in self._components():
+            trails = self._component_trails(members, rels)
+            units.append(
+                _Unit(
+                    "",
+                    None,
+                    True,
+                    members,
+                    rels,
+                    [
+                        _Expansion(self._bound.inferred[index], trail)
+                        for trail in trails
+                        for index in trail.expansions
+                    ],
+                    [
+                        _WalkPlan(index, self._bound.recursive[index], trail)
+                        for trail in trails
+                        for index in trail.recursions
+                    ],
+                    trails,
+                    (),
+                    (),
+                )
+            )
+        number = len(self._bound.recursive)
+        for scope in self._scopes:
+            units.append(
+                _Unit(
+                    "",
+                    scope.index,
+                    not scope.optional,
+                    [node.id for node in scope.nodes if node.id != self._target],
+                    list(scope.rels),
+                    [
+                        _Expansion(scope.inferred[index], trail)
+                        for trail in scope.trails
+                        for index in trail.expansions
+                    ],
+                    [
+                        _WalkPlan(number + index, scope.recursive[index], trail)
+                        for trail in scope.trails
+                        for index in trail.recursions
+                    ],
+                    list(scope.trails),
+                    scope.properties,
+                    tuple(_conjuncts(scope.where)),
+                )
+            )
+            number += len(scope.recursive)
+        self._unit_alias = [f"o{position + 1}" for position in range(len(units))]
+        self._projected = [{} for _ in units]
+        for position, unit in enumerate(units):
+            unit.alias = self._unit_alias[position]
+            for element in _element_set(unit.node_ids, unit.rels):
+                self._unit_owner[element] = position
+        return units
+
+    def _element(self, owner: BOwner) -> _Element:
+        match owner:
+            case BNodeRef(id=node_id):
+                return ("node", node_id)
+            case BRelRef(id=rel_id):
+                return ("rel", rel_id)
+
+    def _lateral_mode(self) -> tuple[tuple[Conjunct, ...], tuple[Lateral, ...]]:
+        """Plan every scope as a lateral left join; the outer `WHERE` comes back with them."""
+        built = [self._unit_group(unit, position) for position, unit in enumerate(self._units)]
+        where: list[Conjunct] = [
+            ColRef(unit.alias, "found") for unit in self._units if unit.required
+        ]
+        where.extend(self.predicate(expr) for expr in self._bound.properties)
+        where.extend(self.predicate(expr) for expr in _conjuncts(self._bound.where))
+        where.extend(self._outer_links())
+        where.extend(self._outer_paths())
+        where.extend(self._outer_uniqueness())
+        laterals = tuple(
+            Lateral(unit.alias, self._columns(position), group)
+            for position, (unit, group) in enumerate(zip(self._units, built, strict=True))
+        )
+        return tuple(where), laterals
+
+    def _columns(self, position: int) -> tuple[Projection, ...]:
+        """What one lateral group exposes: its presence, then every column named outside it."""
+        columns = [Projection("found", Bool(ConstValue.TRUE))]
+        columns.extend(
+            Projection(name, ColRef(self.element_alias(element), column))
+            for (element, column), name in self._projected[position].items()
+        )
+        return tuple(columns)
+
+    def _unit_group(self, unit: _Unit, position: int) -> Group:
+        """Render one scope's body with its own elements unprojected and earlier ones projected."""
+        saved = self._scope
+        self._scope = position
+        try:
+            outer = frozenset(
+                {self.target_alias()} | {self._unit_alias[earlier] for earlier in range(position)}
+            )
+            group = _GroupBuilder(
+                self,
+                unit.node_ids,
+                unit.rels,
+                outer=outer,
+                properties=[self.predicate(expr) for expr in unit.properties],
+                predicates=[self.predicate(expr) for expr in unit.predicates],
+                inferred=unit.inferred,
+                recursive=unit.recursive,
+                uniqueness=self.trail_uniqueness(unit.trails) + self.uniqueness_in(unit.rels),
+                rowless=True,
+            ).build()
+        finally:
+            self._scope = saved
+        if group is None:
+            raise AssertionError("internal error: a rowless lateral scope built no body")
+        return group
+
+    def visible_alias(self, element: _Element) -> str:
+        """The alias the current scope reads one element's columns through, projecting nothing."""
+        owner = self._unit_owner.get(element)
+        if owner is None or owner == self._scope:
+            return self.element_alias(element)
+        return self._unit_alias[owner]
+
+    def _ref(self, element: _Element, column: str) -> ColRef:
+        """A column of one element, as the current scope can read it.
+
+        Inside the element's own scope it is the table's alias; from another scope it is the
+        lateral group's projected column, which is NULL when that group matched nothing.
+        """
+        owner = self._unit_owner.get(element)
+        if owner is None or owner == self._scope:
+            return ColRef(self.element_alias(element), column)
+        return ColRef(self._unit_alias[owner], self._project(owner, element, column))
+
+    def _project(self, owner: int, element: _Element, column: str) -> str:
+        """The name one lateral group gives a column, recorded the first time a scope names it.
+
+        `<alias>:<column>` reads well and cannot repeat: aliases are `n<i>`/`r<i>`, so the first
+        `:` ends the alias. A name over PostgreSQL's 63-byte limit would be truncated, maybe into
+        another one, so it becomes `<alias>#<k>` instead, which has no `:` at all and so can never
+        equal a column's name (whatever that column is called); `k` grows with every name the
+        group exposes, so two shortened names never meet either.
+        """
+        known = self._projected[owner]
+        name = known.get((element, column))
+        if name is None:
+            alias = self.element_alias(element)
+            name = f"{alias}:{column}"
+            if len(name.encode("utf-8")) > _MAX_IDENT:
+                name = f"{alias}#{len(known) + 1}"
+            known[(element, column)] = name
+        return name
+
     # ---------------------------------------------------------------- groups
 
     def _group_predicates(self) -> list[Conjunct]:
@@ -448,12 +807,12 @@ class _Planner:
             trails = self._component_trails(members, rels)
             elements = _element_set(members, rels)
             inferred = [
-                (index, self._bound.inferred[index])
+                _Expansion(self._bound.inferred[index], trail)
                 for trail in trails
                 for index in trail.expansions
             ]
             recursive = [
-                (index, self._bound.recursive[index])
+                _WalkPlan(index, self._bound.recursive[index], trail)
                 for trail in trails
                 for index in trail.recursions
             ]
@@ -504,11 +863,12 @@ class _Planner:
             if not self._trail_is_outer(trail):
                 continue
             for index in trail.expansions:
-                rendered = self.inferred_expr(self._bound.inferred[index], trail.rels)
+                rendered = self.inferred_expr(_Expansion(self._bound.inferred[index], trail))
                 if rendered is not None:
                     items.append(rendered)
             for index in trail.recursions:
-                rendered = self.recursive_expr(index, self._bound.recursive[index])
+                walk = _WalkPlan(index, self._bound.recursive[index], trail)
+                rendered = self.recursive_expr(walk)
                 if rendered is not None:
                     items.append(rendered)
         return items
@@ -572,7 +932,7 @@ class _Planner:
                 union(known)
 
         for rel in self._bound.rels:
-            union(self._parts(rel))
+            union_known(set(self._parts(rel)))
         for trail in self._bound.trails:
             # One path's declared rows and both endpoints of its expansions/walks share a group:
             # uniqueness compares the declared row with the walk's hops, and a walk seeds itself
@@ -592,7 +952,7 @@ class _Planner:
                 )
             union_known(set(elements))
         for first, second in self._uniqueness_pairs():
-            union([*self._parts(first), *self._parts(second)])
+            union_known({*self._parts(first), *self._parts(second)})
         for expr in _conjuncts(self._bound.where):
             union_known(self.elements(_referenced(expr)))
         groups: dict[_Element, list[_Element]] = {}
@@ -613,7 +973,15 @@ class _Planner:
 
     def _uniqueness_pairs(self) -> list[tuple[BRel, BRel]]:
         """Pairs of declared occurrences that stand for the same edge: none may share a row."""
-        return _identity_pairs([rel for rel in self._bound.rels if rel.declared])
+        return self._clause_pairs(self._bound.rels)
+
+    def _clause_pairs(self, rels: Iterable[BRel]) -> list[tuple[BRel, BRel]]:
+        """Declared occurrences of one edge in one `MATCH` clause; other clauses may share rows."""
+        return [
+            (first, second)
+            for first, second in _identity_pairs(rel for rel in rels if rel.declared)
+            if self._rel_clause.get(first.id) == self._rel_clause.get(second.id)
+        ]
 
     def _uniqueness(self, first: BRel, second: BRel) -> SqlExpr:
         left = self._keys(first)
@@ -628,23 +996,25 @@ class _Planner:
         """The columns identifying the row one occurrence binds."""
         edge = rel.edge_type
         if rel.carrier is Carrier.OWN:
-            return tuple(ColRef(self._rel_alias[rel.id], column) for column in edge.key)
-        node_type = edge.target if rel.carrier is Carrier.TARGET else edge.source
-        if rel.id in self._detached:
-            alias = self._rel_alias[rel.id]
+            element: _Element = ("rel", rel.id)
         else:
-            # One orientation, or both ends are one node: the row alias cannot vary.
-            alias = self._row_alias(rel, _orientations(rel)[0])
-        return tuple(ColRef(alias, column) for column in node_type.key)
+            node_type = edge.target if rel.carrier is Carrier.TARGET else edge.source
+            if rel.id in self._detached:
+                element = ("rel", rel.id)
+            else:
+                # One orientation, or both ends are one node: the row alias cannot vary.
+                element = self._row_element(rel, _orientations(rel)[0])
+            return tuple(self._ref(element, column) for column in node_type.key)
+        return tuple(self._ref(element, column) for column in edge.key)
 
     def uniqueness_in(self, rels: list[BRel]) -> list[SqlExpr]:
-        """Uniqueness predicates of a group; `_components` put both rows of each pair in it."""
-        rel_ids = {rel.id for rel in rels}
-        return [
-            self._uniqueness(first, second)
-            for first, second in self._uniqueness_pairs()
-            if first.id in rel_ids or second.id in rel_ids
-        ]
+        """Uniqueness of the occurrences of one declared edge inside one row scope.
+
+        Pairing within the passed scope lets a `BScope` compare its own two occurrences of one
+        edge, which the pattern's pair list cannot see. Cypher's rule is per clause, so a pair of
+        two clauses is never compared.
+        """
+        return [self._uniqueness(first, second) for first, second in self._clause_pairs(rels)]
 
     # ---------------------------------------------------------------- aliases and links
 
@@ -665,7 +1035,7 @@ class _Planner:
     def links(self, rel: BRel, orientation: Orientation) -> tuple[_Link, ...]:
         """The equalities that make `rel` hold in one orientation, row side first."""
         edge = rel.edge_type
-        row = self._row_alias(rel, orientation)
+        row = self._row_element(rel, orientation)
         if orientation is Orientation.FORWARD:
             source, target = rel.left, rel.right
         else:
@@ -680,8 +1050,8 @@ class _Planner:
                         rel.id,
                         orientation,
                         len(links),
-                        ColRef(row, column),
-                        ColRef(self.alias(source), key),
+                        self._ref(row, column),
+                        self._ref(("node", source), key),
                     )
                 )
         if carrier is not Carrier.TARGET:
@@ -691,34 +1061,33 @@ class _Planner:
                         rel.id,
                         orientation,
                         len(links),
-                        ColRef(row, column),
-                        ColRef(self.alias(target), key),
+                        self._ref(row, column),
+                        self._ref(("node", target), key),
                     )
                 )
         return tuple(links)
 
-    def _row_alias(self, rel: BRel, orientation: Orientation) -> str:
+    def _row_element(self, rel: BRel, orientation: Orientation) -> _Element:
+        """The row that carries one orientation of `rel`: its own row, or one end's."""
         if self.own_row(rel):
-            return self._rel_alias[rel.id]
+            return ("rel", rel.id)
         if rel.carrier is Carrier.SOURCE:
-            return self.alias(rel.left if orientation is Orientation.FORWARD else rel.right)
-        return self.alias(rel.right if orientation is Orientation.FORWARD else rel.left)
+            return ("node", rel.left if orientation is Orientation.FORWARD else rel.right)
+        return ("node", rel.right if orientation is Orientation.FORWARD else rel.left)
 
     def target_alias(self) -> str:
         return self.alias(self._target)
 
-    def inferred_rels(self, index: int) -> tuple[BRel, ...]:
-        """The path's other relationship occurrences: declared rels and inlined chains."""
-        return self._inferred_trail[index].rels
-
-    def inferred_expr(self, inferred: BInferred, trail_rels: tuple[BRel, ...]) -> Conjunct | None:
+    def inferred_expr(self, expansion: _Expansion) -> Conjunct | None:
         """One `EXISTS` per alternative path, ORed; each references the two endpoints.
 
         An empty alternative is the zero-hop case: the two endpoints are the same row, so it
         becomes their key equality, or nothing at all when they are already one pattern node.
-        Every non-empty alternative also compares its hops with `trail_rels`, whose aliases the
-        enclosing scope makes visible here.
+        Every non-empty alternative also compares its hops with the trail's other occurrences,
+        whose aliases the enclosing scope makes visible here.
         """
+        inferred = expansion.relation
+        trail_rels = expansion.trail.rels
         branches: list[SqlExpr | Exists] = []
         for path in inferred.alternatives:
             if not path.rels:
@@ -734,7 +1103,10 @@ class _Planner:
                 self,
                 [node.id for node in path.nodes],
                 list(path.rels),
-                outer=(self.alias(inferred.left), self.alias(inferred.right)),
+                outer=(
+                    self.visible_alias(("node", inferred.left)),
+                    self.visible_alias(("node", inferred.right)),
+                ),
                 uniqueness=uniqueness,
             ).build()
             if group is not None:
@@ -745,15 +1117,15 @@ class _Planner:
             return Bool(ConstValue.FALSE)
         return branches[0] if len(branches) == 1 else AnyOf(tuple(branches))
 
-    def recursive_expr(self, index: int, walk: BRecursive | BUntypedRecursive) -> Conjunct | None:
+    def recursive_expr(self, plan: _WalkPlan) -> Conjunct | None:
         """One `WITH RECURSIVE` walk, ORed with the zero-hop identity when the bound allows it."""
-        match walk:
-            case BRecursive():
-                return self._typed_expr(index, walk)
-            case BUntypedRecursive():
-                return self._untyped_expr(index, walk)
+        match plan.walk:
+            case BRecursive() as walk:
+                return self._typed_expr(plan.number, walk, plan.trail)
+            case BUntypedRecursive() as walk:
+                return self._untyped_expr(plan.number, walk, plan.trail)
 
-    def _typed_expr(self, index: int, recursive: BRecursive) -> Conjunct | None:
+    def _typed_expr(self, index: int, recursive: BRecursive, trail: BTrail) -> Conjunct | None:
         """One typed walk: its state is one edge row and its trail is the rows already read.
 
         The trail seed is the row each earlier occurrence of the same declared edge actually
@@ -766,7 +1138,6 @@ class _Planner:
         edge = recursive.edge_type
         right_type = self._nodes[recursive.right].node_type
         identity = (edge.type, edge.source.label, edge.target.label)
-        trail = self._recursive_trail[index]
         seed: list[tuple[ColRef, ...]] = []
         seeded: set[tuple[tuple[str, str], ...]] = set()
         for rel in trail.rels:
@@ -774,12 +1145,12 @@ class _Planner:
                 identity
             ):
                 continue
-            alias = (
-                self._rel_alias[rel.id]
+            row_element = (
+                ("rel", rel.id)
                 if self.own_row(rel)
-                else self._row_alias(rel, _orientations(rel)[0])
+                else self._row_element(rel, _orientations(rel)[0])
             )
-            row = tuple(ColRef(alias, column) for column in edge.key)
+            row = tuple(self._ref(row_element, column) for column in edge.key)
             columns = tuple((column.alias, column.column) for column in row)
             if columns not in seeded:
                 seeded.add(columns)
@@ -816,7 +1187,7 @@ class _Planner:
             return Bool(ConstValue.FALSE)
         return items[0] if len(items) == 1 else AnyOf(tuple(items))
 
-    def _untyped_expr(self, index: int, walk: BUntypedRecursive) -> Conjunct | None:
+    def _untyped_expr(self, index: int, walk: BUntypedRecursive, trail: BTrail) -> Conjunct | None:
         """One untyped walk, ORed with the zero-hop identity when the bound allows it.
 
         The seed is every declared relationship of this path whose edge the walk can read, in the
@@ -831,12 +1202,14 @@ class _Planner:
             items.append(same)
         depth_min = max(walk.min_depth, 1)
         if walk.max_depth >= depth_min:
-            items.append(self._untyped_walk(index, walk, depth_min))
+            items.append(self._untyped_walk(index, walk, depth_min, trail))
         if not items:
             return Bool(ConstValue.FALSE)
         return items[0] if len(items) == 1 else AnyOf(tuple(items))
 
-    def _untyped_walk(self, index: int, walk: BUntypedRecursive, depth_min: int) -> UntypedWalk:
+    def _untyped_walk(
+        self, index: int, walk: BUntypedRecursive, depth_min: int, trail: BTrail
+    ) -> UntypedWalk:
         """The plan of one untyped walk: its hop branches, endpoint identities and trail seed."""
         tags = {_edge_identity(hop.edge_type): hop.tag for hop in (*walk.base, *walk.steps)}
         # One counter for base and step hops, so no alias repeats within one statement.
@@ -849,19 +1222,18 @@ class _Planner:
             self._walk_hop(f"e{index + 1}{position}", hop)
             for position, hop in numbered[len(walk.base) :]
         )
-        trail = self._recursive_trail[index]
         seed: list[tuple[int, tuple[ColRef, ...]]] = []
         seeded: set[tuple[int, tuple[tuple[str, str], ...]]] = set()
         for rel in trail.rels:
             tag = tags.get(_edge_identity(rel.edge_type))
             if tag is None:
                 continue
-            alias = (
-                self._rel_alias[rel.id]
+            row_element = (
+                ("rel", rel.id)
                 if self.own_row(rel)
-                else self._row_alias(rel, _orientations(rel)[0])
+                else self._row_element(rel, _orientations(rel)[0])
             )
-            row = tuple(ColRef(alias, column) for column in rel.edge_type.key)
+            row = tuple(self._ref(row_element, column) for column in rel.edge_type.key)
             key = (tag, tuple((column.alias, column.column) for column in row))
             if key not in seeded:
                 seeded.add(key)
@@ -899,9 +1271,9 @@ class _Planner:
         )
 
     def _node_keys(self, node_id: int) -> tuple[ColRef, ...]:
-        """The key columns of the pattern node at this position, under its alias."""
+        """The key columns of the pattern node at this position, as this scope reads them."""
         return tuple(
-            ColRef(self.alias(node_id), column) for column in self._nodes[node_id].node_type.key
+            self._ref(("node", node_id), column) for column in self._nodes[node_id].node_type.key
         )
 
     def chain_predicate(self, rels: tuple[BRel, ...]) -> SqlExpr:
@@ -959,7 +1331,10 @@ class _Planner:
         if left == right:
             return None
         pairs = tuple(
-            Eq(ColRef(self.alias(left), column), ColRef(self.alias(right), column))
+            Eq(
+                self._ref(("node", left), column),
+                self._ref(("node", right), column),
+            )
             for column in self._nodes[left].node_type.key
         )
         return pairs[0] if len(pairs) == 1 else And(pairs)
@@ -967,21 +1342,29 @@ class _Planner:
     # ---------------------------------------------------------------- IR → plan
 
     def elements(self, owners: set[BOwner]) -> set[_Element]:
-        """The non-target group elements a set of column owners names."""
+        """The elements of a mandatory group a set of column owners names.
+
+        The target is the outer `FROM` and a lateral scope's element is read through its exposed
+        columns, so neither is an element a group can decide on its own: a predicate naming one
+        stays in the outer `WHERE`.
+        """
         elements: set[_Element] = set()
         for owner in owners:
             match owner:
                 case BNodeRef(id=node_id):
-                    if node_id != self._target:
+                    if node_id != self._target and ("node", node_id) not in self._unit_owner:
                         elements.add(("node", node_id))
                 case BRelRef(id=rel_id):
-                    elements.add(("rel", rel_id))
+                    if ("rel", rel_id) not in self._unit_owner:
+                        elements.add(("rel", rel_id))
         return elements
 
     def predicate(self, expr: BExpr) -> SqlExpr:
         match expr:
             case BCol(owner=owner, column=column):
-                return ColRef(self.owner_alias(owner), column)
+                return self._ref(self._element(owner), column)
+            case BPresent(index=index):
+                return ColRef(self._scope_alias[index], "found")
             case BValue(index=index, pg_type=pg_type):
                 return Placeholder(index, pg_type)
             case BConst(value=value):
@@ -1013,13 +1396,6 @@ class _Planner:
             return Collate(rendered)
         return rendered
 
-    def owner_alias(self, owner: BOwner) -> str:
-        match owner:
-            case BNodeRef(id=node_id):
-                return self.alias(node_id)
-            case BRelRef(id=rel_id):
-                return self._rel_alias[rel_id]
-
 
 class _GroupBuilder:
     """One `EXISTS` body under construction: what is joined, and what is left to `WHERE`."""
@@ -1029,12 +1405,13 @@ class _GroupBuilder:
         planner: _Planner,
         node_ids: list[int],
         rels: list[BRel],
-        outer: tuple[str, ...] | None = None,
+        outer: Iterable[str] | None = None,
         properties: list[SqlExpr] | None = None,
         predicates: list[SqlExpr] | None = None,
-        inferred: list[tuple[int, BInferred]] | None = None,
-        recursive: list[tuple[int, BRecursive | BUntypedRecursive]] | None = None,
+        inferred: list[_Expansion] | None = None,
+        recursive: list[_WalkPlan] | None = None,
         uniqueness: list[SqlExpr] | None = None,
+        rowless: bool = False,
     ) -> None:
         self._planner = planner
         self._node_ids = sorted(node_ids)
@@ -1044,10 +1421,11 @@ class _GroupBuilder:
         self._inferred = inferred or []
         self._recursive = recursive or []
         self._uniqueness = uniqueness or []
+        self._rowless = rowless
         self._outer = frozenset(outer) if outer is not None else frozenset({planner.target_alias()})
         self._present: set[tuple[str, int]] = set()
         self._aliases: set[str] = set()
-        self._table = ""
+        self._table: str | None = None
         self._alias = ""
         self._joins: list[Join | CrossJoin] = []
         self._where: list[Conjunct] = []
@@ -1055,13 +1433,20 @@ class _GroupBuilder:
         self._whole: set[int] = set()
 
     def build(self) -> Group | None:
+        """The body; `None` when it has no row to read, unless built `rowless`.
+
+        A rowless body (a lateral scope whose every element an earlier scope declared, or whose
+        relationships are all stored in those rows) has no `FROM`: `SELECT … WHERE …` decides it
+        from the columns already in scope.
+        """
         if self._node_ids:
             self._start(("node", self._node_ids[0]))
         else:
             first = next((rel for rel in self._rels if self._planner.own_row(rel)), None)
-            if first is None:
+            if first is not None:
+                self._start(("rel", first.id))
+            elif not self._rowless:
                 return None
-            self._start(("rel", first.id))
         for rel in self._rels:
             self._consider(rel)
         for node_id in self._node_ids:
@@ -1070,33 +1455,37 @@ class _GroupBuilder:
         self._leftovers()
         self._where.extend(self._properties)
         self._where.extend(self._predicates)
-        for index, inferred in self._inferred:
-            if not self._owns(inferred.left, inferred.right):
-                continue
-            rendered = self._planner.inferred_expr(inferred, self._planner.inferred_rels(index))
+        for expansion in self._inferred:
+            self._check_visible(expansion.relation.left, expansion.relation.right)
+            rendered = self._planner.inferred_expr(expansion)
             if rendered is not None:
                 self._where.append(rendered)
-        for index, recursive in self._recursive:
-            if not self._owns(recursive.left, recursive.right):
-                continue
-            rendered = self._planner.recursive_expr(index, recursive)
+        for plan in self._recursive:
+            self._check_visible(plan.walk.left, plan.walk.right)
+            rendered = self._planner.recursive_expr(plan)
             if rendered is not None:
                 self._where.append(rendered)
         self._where.extend(self._uniqueness)
         return Group(self._table, self._alias, tuple(self._joins), tuple(self._where))
 
-    def _owns(self, left: int, right: int) -> bool:
-        """Whether both endpoint aliases are visible here, so this group may render the walk.
+    def _check_visible(self, left: int, right: int) -> None:
+        """Both endpoints of an expansion or walk this group renders must be readable here.
 
-        `_components` puts both endpoints of one expansion or walk in one group, so exactly one
-        group sees both; rendering it in any other would name an alias outside its `FROM`.
+        The group's own rows, the target and every earlier lateral scope are; the planner hands a
+        walk only to the group that owns it, so anything else is a planning bug. It is raised,
+        never skipped: a skipped walk would silently drop a required pattern and leak rows.
         """
         scope = self._aliases | self._outer
-        return self._planner.alias(left) in scope and self._planner.alias(right) in scope
+        for node_id in (left, right):
+            if self._planner.visible_alias(("node", node_id)) not in scope:
+                raise AssertionError(
+                    f"internal error: a variable-length path reads n{node_id + 1} "
+                    "outside the group that renders it"
+                )
 
     # ---------------------------------------------------------------- joining
 
-    def _start(self, element: tuple[str, int]) -> None:
+    def _start(self, element: _Element) -> None:
         self._table, self._alias = self._planner.element_table(element)
         self._present.add(element)
         self._aliases.add(self._alias)
@@ -1229,7 +1618,11 @@ def _row_varies(rel: BRel) -> bool:
     return rel.carrier is not Carrier.OWN and len(rel.orientations) > 1 and rel.left != rel.right
 
 
-def _detached_rows(bound: Bound) -> frozenset[int]:
+def _detached_rows(
+    groups: list[
+        tuple[tuple[BRel, ...], tuple[BTrail, ...], tuple[BInferred, ...], tuple[BWalk, ...]]
+    ],
+) -> frozenset[int]:
     """End-row edges whose row depends on the orientation, so uniqueness must name it.
 
     An edge stored in an end's own table can be either end's row when it is undirected and joins
@@ -1237,25 +1630,26 @@ def _detached_rows(bound: Bound) -> frozenset[int]:
     a walk from it, needs an alias pinned to the row the chosen orientation binds. A recursive
     walk is one such occurrence even though it carries no `BRel` of its own: its edge identity
     detaches the declared rel, and an untyped walk detaches every declared edge it can read.
+    Each group (the mandatory part, then one per `OPTIONAL MATCH`) is its own set of trails.
     """
-    scopes: list[tuple[list[BRel], frozenset[tuple[str, str, str]]]] = [
-        (list(bound.rels), frozenset())
-    ]
-    for trail in bound.trails:
-        for index in trail.expansions:
-            for path in bound.inferred[index].alternatives:
-                scopes.append(([*trail.rels, *path.rels], frozenset()))
-        if trail.recursions:
-            walks = frozenset(
-                identity
-                for index in trail.recursions
-                for identity in _walk_identities(bound.recursive[index])
-            )
-            scopes.append((list(trail.rels), walks))
+    scopes: list[tuple[list[BRel], frozenset[tuple[str, str, str]]]] = []
+    for rels, trails, inferred, recursive in groups:
+        scopes.append((list(rels), frozenset()))
+        for trail in trails:
+            for index in trail.expansions:
+                for path in inferred[index].alternatives:
+                    scopes.append(([*trail.rels, *path.rels], frozenset()))
+            if trail.recursions:
+                walks = frozenset(
+                    identity
+                    for index in trail.recursions
+                    for identity in _walk_identities(recursive[index])
+                )
+                scopes.append((list(trail.rels), walks))
     detached: set[int] = set()
-    for rels, walks in scopes:
-        identities = [_identity(rel) for rel in rels]
-        for rel in rels:
+    for row_rels, walks in scopes:
+        identities = [_identity(rel) for rel in row_rels]
+        for rel in row_rels:
             if not _row_varies(rel):
                 continue
             identity = _identity(rel)
@@ -1298,6 +1692,32 @@ def _element_set(members: list[int], rels: list[BRel]) -> set[_Element]:
     return {("node", node_id) for node_id in members} | {("rel", rel.id) for rel in rels}
 
 
+def _scope_elements(scope: BScope) -> frozenset[_Element]:
+    """Every element one scope declared: nodes, edges, and its alternative paths' hops.
+
+    A walk's endpoints are pattern nodes, declared by this scope (and then in `nodes`) or by an
+    earlier one, so they never make an element this scope's.
+    """
+    elements = _element_set([node.id for node in scope.nodes], list(scope.rels))
+    for inferred in scope.inferred:
+        for path in inferred.alternatives:
+            elements |= _element_set([node.id for node in path.nodes], list(path.rels))
+    return frozenset(elements)
+
+
+def _absent_groups(where: BExpr) -> frozenset[int]:
+    """The optional scopes the outer `WHERE` pins to their null row, so they cannot multiply."""
+    groups: set[int] = set()
+    for conjunct in _conjuncts(where):
+        if (
+            isinstance(conjunct, BIsNull)
+            and not conjunct.negated
+            and isinstance(conjunct.operand, BPresent)
+        ):
+            groups.add(conjunct.operand.index)
+    return frozenset(groups)
+
+
 def _referenced(expr: BExpr) -> set[BOwner]:
     """Every column owner an expression names; empty for a constant or a NaN literal."""
     match expr:
@@ -1314,7 +1734,27 @@ def _referenced(expr: BExpr) -> set[BOwner]:
             return _referenced(operand)
         case BFold(guard=guard):
             return _referenced(guard)
-        case BValue() | BConst() | BNaN():
+        case BValue() | BConst() | BPresent() | BNaN():
+            return set()
+
+
+def _optional_references(expr: BExpr) -> set[int]:
+    """Every `OPTIONAL MATCH` group whose presence an expression reads."""
+    match expr:
+        case BPresent(index=index):
+            return {index}
+        case BCmp(left=left, right=right):
+            return _optional_references(left) | _optional_references(right)
+        case BAnd(items=items) | BOr(items=items) | BXor(items=items):
+            groups: set[int] = set()
+            for item in items:
+                groups |= _optional_references(item)
+            return groups
+        case BNot(operand=operand) | BIsNull(operand=operand):
+            return _optional_references(operand)
+        case BFold(guard=guard):
+            return _optional_references(guard)
+        case BCol() | BValue() | BConst() | BNaN():
             return set()
 
 

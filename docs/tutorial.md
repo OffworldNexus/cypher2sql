@@ -29,7 +29,7 @@ from cypher2sql import Column, Edge, Limits, Node, Schema
 customer = Node("Customer", table="customer", key="id", properties={"name": str, "country": str})
 product = Node("Product", table="product", key="sku",
                properties={"sku": str, "price": Column("price_cents", int)})
-order = Node("Order", table="order", key="id")
+order = Node("Order", table="order", key="id", properties={"id": int})
 review = Node("Review", table="review", key=("customer_id", "product_sku"), properties={"stars": int})
 shop = Schema(nodes=[customer, product, order, review], edges=[
     Edge("PLACED", customer, order, source_columns="customer_id"),
@@ -372,5 +372,28 @@ sides the same node with no edge read. An omitted upper end (`*1..`) uses
 [`open_path_length`](api.md#limits), an upper end past `max_path_length` raises, and each declared-edge branch
 the walk unions counts against [`max_edge_branches`](api.md#limits) (two here: `PLACED` forward from `Customer`,
 `CONTAINS` forward from `Order`). Every returned key appears once.
-**Coming before 0.1.0:** `OPTIONAL MATCH`, `WITH`, `EXISTS { ... }` and `NOT` patterns, `p.sku IN $skus`,
+## 12. Find the customers who did not place order 12
+A required pattern drops a row when it finds nothing; `OPTIONAL MATCH` keeps it and leaves the variables it introduced missing. Order 12 is Alan's order, and every customer who did not place it comes back:
+```python
+not_twelve = shop.to_sql(
+    "MATCH (c:Customer) OPTIONAL MATCH (c)-[:PLACED]->(o:Order) WHERE o.id = 12 "
+    "MATCH (c) WHERE o IS NULL RETURN c"
+)
+print(not_twelve.sql)
+print(not_twelve.params, keys(not_twelve))
+```
+```text output
+SELECT n1."id"
+FROM "customer" AS n1
+LEFT JOIN LATERAL (
+  SELECT TRUE AS "found"
+  FROM "order" AS n2
+  WHERE n2."customer_id" = n1."id"
+    AND n2."id" = %s::bigint
+) AS o1 ON TRUE
+WHERE o1."found" IS NULL
+(12,) [(1,), (2,)]
+```
+No row disappeared for a customer without order 12: the optional side contributes nothing, and the `LEFT JOIN LATERAL` still yields that customer's row. The group projects one `found` column, which is NULL exactly when it matched nothing — not the node's own columns — so `o IS NULL` reads `o1."found" IS NULL`. The `WHERE` written inside `OPTIONAL MATCH` filters that optional expansion only (`o.id = 12`), never the required rows; the later `MATCH (c)` gives the outer `WHERE` a clause to attach to, and that outer `WHERE` is what keeps only the customers the optional side missed. There is no `DISTINCT` here because `o IS NULL` pins the only optional group to its null row; a group left able to multiply rows adds it.
+**Coming before 0.1.0:** `WITH`, `EXISTS { ... }` and `NOT` patterns, `p.sku IN $skus`,
 `STARTS WITH`, `ENDS WITH`, `CONTAINS`.

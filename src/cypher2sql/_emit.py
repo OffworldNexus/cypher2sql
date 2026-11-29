@@ -25,6 +25,7 @@ from ._plan import (
     Group,
     IsNull,
     Join,
+    Lateral,
     Nan,
     Not,
     Or,
@@ -50,8 +51,11 @@ _ATOMS = (ColRef, Placeholder, Bool, Nan, Collate)
 def emit(select: Select, values: tuple[object, ...]) -> SQLQuery:
     """Render one `SELECT`, collecting each value as its placeholder is written."""
     emitter = _Emitter(values)
-    lines = [f"SELECT {', '.join(emitter.column(column) for column in select.columns)}"]
+    keyword = "SELECT DISTINCT" if select.distinct else "SELECT"
+    lines = [f"{keyword} {', '.join(emitter.column(column) for column in select.columns)}"]
     lines.append(f"FROM {quote_ident(select.table)} AS {select.alias}")
+    for lateral in select.laterals:
+        lines.extend(emitter.lateral(lateral, 0))
     lines.extend(emitter.where(select.where, 0))
     return SQLQuery(
         sql="\n".join(lines),
@@ -95,10 +99,31 @@ class _Emitter:
             case _:
                 return self.expression(expr, indent)
 
+    def lateral(self, lateral: Lateral, indent: int) -> list[str]:
+        """`LEFT JOIN LATERAL (…) AS o<i> ON TRUE`, one null-tolerant row scope."""
+        body_indent = indent + 2
+        rendered = [
+            f"{self.expression(column.expr, body_indent)} AS {quote_ident(column.name)}"
+            for column in lateral.columns
+        ]
+        lines = [f"{' ' * indent}LEFT JOIN LATERAL ("]
+        lines.extend(self.group_body(lateral.group, body_indent, ", ".join(rendered)))
+        lines.append(f"{' ' * indent}) AS {lateral.alias} ON TRUE")
+        return lines
+
     def exists(self, group: Group, indent: int) -> str:
         body_indent = indent + 2
+        body = self.group_body(group, body_indent, "1")
+        return "EXISTS (\n" + "\n".join(body) + "\n" + " " * indent + ")"
+
+    def group_body(self, group: Group, body_indent: int, projection: str) -> list[str]:
+        """One group's `SELECT` list, `FROM`, joins and `WHERE`, indented for its place."""
         pad = " " * body_indent
-        body = [f"{pad}SELECT 1", f"{pad}FROM {quote_ident(group.table)} AS {group.alias}"]
+        body = [f"{pad}SELECT {projection}"]
+        if group.table is not None:
+            # A lateral scope with no row of its own has no `FROM`: its `WHERE` reads the columns
+            # earlier scopes expose.
+            body.append(f"{pad}FROM {quote_ident(group.table)} AS {group.alias}")
         for join in group.joins:
             match join:
                 case Join(table=table, alias=alias, on=on):
@@ -109,7 +134,7 @@ class _Emitter:
                 case CrossJoin(table=table, alias=alias):
                     body.append(f"{pad}CROSS JOIN {quote_ident(table)} AS {alias}")
         body.extend(self.where(group.where, body_indent))
-        return "EXISTS (\n" + "\n".join(body) + "\n" + " " * indent + ")"
+        return body
 
     def any_of(self, items: tuple[Conjunct, ...], indent: int) -> str:
         body_indent = indent + 2

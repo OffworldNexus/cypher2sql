@@ -135,6 +135,45 @@ in one path would need one row stream over
 the whole path, which is not built, so the binder refuses them rather than emitting two walks that could both
 read the same row.
 
+**Optional groups.** A query with an `OPTIONAL MATCH` has several row scopes. The mandatory clauses before the
+first `OPTIONAL MATCH` form the pattern every row has; from that clause on, every clause that declares a node,
+relationship or path of its own is a scope (`BScope`) — optional for `OPTIONAL MATCH`, required for `MATCH` — and a
+later `MATCH` that only names earlier variables adds its predicates to the outer `WHERE`. The pattern's components
+and then the scopes, in clause order, each become one `LEFT JOIN LATERAL (…) AS o<i> ON TRUE` in the target's
+`FROM`. A clause can only name what earlier clauses declared, so clause order puts every scope after every scope it
+reads, and a scope renders all of its own relationships, expansions and walks itself: a path is never left for
+another scope to pick up, and a planner that cannot see an endpoint raises instead of dropping the path. A required
+body projects `TRUE AS "found"` and the outer `WHERE` requires that column, which keeps its semi-join meaning; an
+optional body projects `found` plus every column a later scope or predicate names, and a match that finds nothing
+contributes one all-NULL row instead of rejecting the outer row. A scope's property predicates and its own `WHERE`
+live in its body, so an optional one filters that expansion only; predicates outside it read its columns through
+three-valued logic. `BPresent(i)` names the presence of the bound scope at position `i`: TRUE when it
+matched, NULL when it did not, so a bare optional variable, `IS [NOT] NULL` on any node or
+relationship variable the clause declared (a variable-length one included) and `b:Label` use it,
+and a `NOT` keeps NULL as NULL while an inside-`WHERE` never becomes an outer null-rejecting
+predicate. It is emitted as `o<k>."found"`, where `k` is that scope's position among the emitted
+groups (the pattern's components first, then one per surviving clause) — not `i`, which indexes the
+bound scopes. A clause naming an optional variable requires its scope to be present and reads the
+variable through the projected key columns; a scope whose every element an earlier scope declared (a relationship
+stored in a row already read, a walk between two bound variables) reads no row of its own and has no `FROM`. An
+empty interval (`*2..1`) in an `OPTIONAL MATCH` makes that scope its null row (`WHERE FALSE`). Relationship
+uniqueness holds between the occurrences of one clause only — a later `MATCH` may bind a relationship an earlier
+one bound — and a relationship variable named again in a later clause is refused (`UnsupportedCypherError`) rather
+than silently bound afresh. An optional scope nothing outside it reads is pruned before planning: it can neither
+filter nor project, so it adds no join and no `DISTINCT`. A surviving unit can turn one target row into several — a
+required one is a lateral join that may match many rows, and an optional one may too unless the outer `WHERE` pins
+it to its null row (`o IS NULL`) — so a plan with any such unit selects the keys `DISTINCT`. Keys are a set, so
+listing `DISTINCT` whenever a unit might multiply rows is always correct; it is left out only when no required unit
+survives and every optional one is pinned. A projected column is named `<alias>:<column>`, or `<alias>#<k>` when that
+would pass PostgreSQL's 63-byte identifier limit — a name with no `:`, so it never meets a real column's. This is one
+plan node in the existing tier: no new SQL tier, no new `Limits` field (`max_pattern_size` already counts every
+clause's elements).
+**Narrowing.** The result is a key set, so a variable an `OPTIONAL MATCH` introduced cannot be the `RETURN`
+target, even when a later mandatory `MATCH` makes it present: the target's row is the outer `FROM`, and an optional
+scope cannot hang off the row it is the target of. The binder raises `UnsupportedCypherError` naming the variable
+and hints to return the variable the optional side hangs off. Returning a variable that a mandatory clause
+declared and an optional pattern merely *used* is fine.
+
 - **Order inside a group:** `FROM` the first non-target element in pattern order, then greedily `JOIN` the
   next linked element (`ON` = that link, new alias on the left). `WHERE`: links to the outer alias, inline
   property predicates in pattern order, then other conjuncts; target-only conjuncts stay in the outer
@@ -143,7 +182,9 @@ read the same row.
   alias, `e<i>` = the edge row a typed recursive walk reads, `e<i><j>` = one declared-edge branch of an untyped
   walk, numbered from one across its base and step hops so no alias repeats, `reach<i>` = that walk's CTE (a typed
   walk's state columns are `depth`, `src<i>`, `dst<i>`, `trail`, plus `at_target` only when it may traverse either
-  way; an untyped walk's are `current`, `depth`, `trail`, with `step<i>` naming its union of hop branches); an edge stored in an end's own table reuses that end's
+  way; an untyped walk's are `current`, `depth`, `trail`, with `step<i>` naming its union of hop branches), and
+  `o<i>` = one row scope's `LEFT JOIN LATERAL` group (the pattern's components first, then one per later clause in
+  clause order); a walk inside a scope continues the query's walk numbering, so no `reach<i>` repeats. An edge stored in an end's own table reuses that end's
   alias, unless it is undirected between two different nodes and in a uniqueness check: either end's row may be
   the edge, so it gets its own `r<i>`. `_schema.quote_ident` always quotes table/column names (`"` doubled),
   even `customer`; only our own `[ner][0-9]+`/`step[0-9]+`/`reach[0-9]+` aliases are bare.
@@ -258,7 +299,7 @@ a developer would declare and compares node identities.
 
 ```toml
 [ratchet]
-in_scope_floor = 12   # must equal the number of "in" entries; lowering it needs review
+in_scope_floor = 14   # must equal the number of "in" entries; lowering it needs review
 ["clauses/match/Match1.feature"]
 "[1] Match non-existent nodes returns empty" = "in"
 "[2] Matching all nodes" = "planned"
@@ -272,24 +313,27 @@ in_scope_floor = 12   # must equal the number of "in" entries; lowering it needs
 | `projection` | returns anything but one node variable (properties, relationships, paths, several columns) | no |
 | `aggregation` | depends on aggregates (`count`, `collect`, …) | not in 0.1.0 |
 | `ordering-paging` | depends on `ORDER BY`, `SKIP`, `LIMIT` | no (keys are a set) |
-| `unsupported-clause` | `UNWIND`, `UNION`, `CALL`, `FOREACH`, procedures and a named path (`MATCH p = …`) are not in 0.1.0. A second `MATCH` and `WITH` are promised: a row-returning query using one is `planned`, while an *error-expecting* one is here only when its construct is the first thing that stops compilation; a query that also needs an out-of-scope feature (an aggregate, ordering, a write, an unsupported setup) lands in that category. Typed and untyped open-ended `*`/`*a..` are compiled, so they are not such constructs. A query that returns something other than one node variable is `projection` even when it also has one of those, e.g. `MATCH (a)-[r*1..1]->(b) RETURN r` | no while the construct is uncompiled |
+| `unsupported-clause` | `UNWIND`, `UNION`, `CALL`, `FOREACH`, procedures and a named path (`MATCH p = …`) are not in 0.1.0. `WITH` is promised: a row-returning query using it is `planned`, while an *error-expecting* one is here only when its construct is the first thing that stops compilation. A second `MATCH` and `OPTIONAL MATCH` compile, so an *error-expecting* query using them is here only because its TCK detail is one we cannot reproduce (see [Compile-error expectations](#compile-error-expectations)); a query that also needs an out-of-scope feature (an aggregate, ordering, a write, an unsupported setup) lands in that category. Typed and untyped open-ended `*`/`*a..` are compiled, so they are not such constructs. A query that returns something other than one node variable is `projection` even when it also has one of those, e.g. `MATCH (a)-[r*1..1]->(b) RETURN r` | no while `WITH` is uncompiled or the detail unverifiable |
 | `unsupported-expression` | functions/operators outside our expression language that 0.1.0 does not promise (temporal, maps, `CASE`, comprehensions, type conversion), and an *error-expecting* scenario on a promised string/list predicate, `EXISTS` or a pattern predicate, whose construct is not compiled so the expected error is never reached. A row-returning query using one of those promised features is `planned` | no while the construct is uncompiled |
 | `schemaless-only` | the graph or query has no static-schema equivalent (multi-label nodes, mixed property types, ambiguous or untyped unlabeled matches, runtime `labels()`/`type()`) | no |
 | `runtime-error` | expects an error raised at run time | no |
 | `setup-unsupported` | setup is not plain `CREATE` | no |
 
-`planned` is a row-returning scenario whose feature is promised for 0.1.0 but not compiled yet — `WITH`, a second
-`MATCH`, string/list predicates, `EXISTS`, a pattern predicate in `WHERE`, the remaining pattern forms; it runs,
+`planned` is a row-returning scenario whose feature is promised for 0.1.0 but not compiled yet — `WITH`,
+string/list predicates, `EXISTS`, a pattern predicate in `WHERE`, the remaining pattern forms; it runs,
 and must not pass. A bounded `[*a..b]` (typed or untyped) and an open-ended `*`/`*a..` are compiled (join tier
 and `WITH RECURSIVE` respectively), so a bound is not itself a reason to stay `planned`: the planned rows that
 contain one need another construct, except Match4 [2]. That one is untyped and open-ended; the adapter derives
 `Limits()` with `open_path_length` unset, so the query raises the documented `LimitExceededError` before it can
 return rows — promoting it needs an adapter decision about that depth, not a compiler change. The `OPTIONAL MATCH`
-rows (Match7 [12]–[14], Match9 [8]) stop at `OPTIONAL MATCH` first; MatchWhere4 [2], WithWhere4 [2] (which also
+rows (Match7 [12]–[14], Match9 [8]) all stop at that same unset `open_path_length`, like Match4 [2],
+because each optional pattern has an open upper end. With a depth set, [13] compiles, [12]/[14] then
+resolve an unlabeled endpoint, and [8] stops at `a <> b`. MatchWhere4 [2], WithWhere4 [2] (which also
 needs `WITH`) and Pattern1 [7]–[10] put a relationship pattern in `WHERE`, which our expression language does not
-have — it parses as arithmetic, or as `<` for `<-`. An *error-expecting* scenario whose construct is not compiled
-is out of scope in that construct's category instead, because the expected error is never reached: that is why the
-second-`MATCH` error scenarios are `unsupported-clause` while the row-returning ones are `planned`.
+have — it parses as arithmetic, or as `<` for `<-`. An *error-expecting* scenario whose construct is not compiled,
+or whose class-and-detail pair we can never match, is out of scope in the category of what its query needs first,
+because the expected assertion is never reached: that is why the second-`MATCH` `VariableTypeConflict` scenarios are
+`unsupported-clause` while the row-returning ones compile and are classified by what they still need.
 
 The classifier is a first-match ladder over one scenario, in this order: `runtime-error`,
 `setup-unsupported`, `write-query`, `unsupported-clause` (a clause keyword or a named path),
@@ -297,7 +341,7 @@ The classifier is a first-match ladder over one scenario, in this order: `runtim
 `planned`. It reads the query with comments and string literals blanked, so `RETURN 'CREATE'`
 is not a write query. Its `unsupported-clause` rule sees the clause keywords listed above and a
 named path written directly after `MATCH`/`OPTIONAL MATCH` (`MATCH p = …`); a row whose query
-needs a second `MATCH` or `WITH`, or whose single returned identifier is not a node, is refined
+needs `WITH`, or whose single returned identifier is not a node, is refined
 by hand in `scope.toml`, and the generator keeps a hand classification. The generator only ever
 emits `planned` and the never-categories; a human sets `in`.
 
@@ -323,9 +367,9 @@ query needs before the error check is even reached — never `planned`.
 A `Then a <Type> should be raised at compile time: <Detail>` step asserts an error type *and* a detail code.
 We verify both, from two tables in `tests/tck/test_tck.py`; a step without a detail is a runner error, and a
 scenario whose type or detail is absent from the tables is out of scope. Matching the class alone was the old
-rule and inflated the ratchet, so the floor was lowered from 172 to 12 as a correction, not a regression. The
-floor's value and the reason for every moved scenario live in this subsection: `scope.toml` stays the
-canonical classification, and its header is generated from `tests/tck/_scope.py`, so hand-written reasons
+rule and inflated the ratchet, so the floor was lowered from 172 to 12 as a correction, not a regression; later
+promotions (`Match3 [20]–[21]`) have raised it to 14. The floor's value and the reason for every moved scenario
+live in this subsection: `scope.toml` stays the canonical classification, and its header is generated from `tests/tck/_scope.py`, so hand-written reasons
 there would be lost on the next `tck_scope.py` run.
 
 | TCK `Type` | the class we raise | why it is the counterpart |
@@ -350,7 +394,7 @@ The details we do not reproduce, and where their scenarios live:
 
 | detail codes | category | why we cannot verify them |
 |---|---|---|
-| `VariableTypeConflict` when the query uses a named path, a second `MATCH`, `WITH` or reuses a name across an untyped variable-length relationship; `VariableAlreadyBound` on a named path (including one written in a second `MATCH` or after `WITH`) | `unsupported-clause` | the clause construct is not compiled, so the type or reuse check is never reached: the compiler raises `UnsupportedCypherError` (second `MATCH`, `WITH`) or `CypherSyntaxError` "expected '(', found 'p'" (the named path does not parse). An untyped variable-length path now compiles, so its reuse check runs and raises our own `CypherSemanticError` "variable r is already declared" — or, with `open_path_length` unset, the documented `LimitExceededError` first. A typed open-ended `[r:T*]` compiles the same way. Neither is the TCK's assertion |
+| `VariableTypeConflict` when the query uses a named path, a second `MATCH`, `WITH` or reuses a name across an untyped variable-length relationship; `VariableAlreadyBound` on a named path (including one written in a second `MATCH` or after `WITH`) | `unsupported-clause` | the clause construct is compiled but the assertion is not the TCK's: a second `MATCH` reusing a relationship name as a node `(r)` raises our own `CypherSemanticError` ("cannot tell which node type r is: …" or "variable r is already declared"), never `VariableTypeConflict`; a reused relationship variable raises `UnsupportedCypherError` ("relationship variable `r` is already bound in an earlier clause" or "… in this clause"), as does `WITH`, and a named path does not parse (`CypherSyntaxError` "expected '(', found 'p'"), so `VariableAlreadyBound` is unreachable. An untyped variable-length path compiles, so reusing its variable as a node `(r)` runs the node/relationship clash check and raises our own `CypherSemanticError` "variable r is already declared" — or, with `open_path_length` unset, the documented `LimitExceededError` first. A typed open-ended `[r:T*]` compiles the same way. None is the TCK's assertion |
 | Same-pattern reuse of one name as a node and a relationship (`MATCH ()-[r]-(r)`), `VariableTypeConflict` | `schemaless-only`; `unsupported-clause` when the pattern is an untyped open-ended variable-length one (`[r*]`) | the unlabeled endpoints stop the binder at the derived schema (`CypherSemanticError` "no relationship connects :_Unlabeled and :_Unlabeled", or "cannot tell which node type …" when the graph has several labels); `MATCH ()-[r*]-(r)` now reaches the untyped walk's checks: `LimitExceededError` when `open_path_length` is unset, else `CypherSemanticError` "variable r is already declared" — never the TCK's `VariableTypeConflict` |
 | `InvalidArgumentType` on a property of a named path (`MATCH r = … WHERE r.name = …`) | `unsupported-clause` | named paths and path-typed values are not supported, so it is rejected while parsing `MATCH r = …` |
 | `VariableTypeConflict` on an untyped relationship between unlabeled nodes (directed ones included) | `schemaless-only` | the derived schema has no such edge; the binder rejects before the variable-reuse check |
@@ -360,10 +404,10 @@ The details we do not reproduce, and where their scenarios live:
 | every other code (`InvalidAggregation`, `IntegerOverflow`, …) | its feature's category | the feature (aggregation, writes, ordering, …) is out of scope on its own |
 
 A scenario whose query needs an unimplemented construct fails loudly (`UnsupportedCypherError` for
-a second `MATCH`, `WITH`, or a relationship pattern in `WHERE`, whose `(n)-[r:T]->()` text parses as
-subtraction; `CypherSyntaxError` for a named path or `<-`; `LimitExceededError` for an untyped
-open-ended bound while the adapter's `open_path_length` is unset), so it can never be mistaken for
-the expected error and promoted early.
+`WITH`, for returning a variable an `OPTIONAL MATCH` introduced, or for a relationship pattern in `WHERE`,
+whose `(n)-[r:T]->()` text parses as subtraction; `CypherSyntaxError` for a named path or `<-`;
+`LimitExceededError` for an untyped open-ended bound while the adapter's `open_path_length` is unset), so it
+can never be mistaken for the expected error and promoted early.
 
 ## Decisions
 

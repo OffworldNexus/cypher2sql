@@ -18,6 +18,13 @@ The predicate tree mirrors the query's boolean structure: `BAnd`/`BOr`/`BXor` ar
 and `BIsNull` wrap one operand, and comparisons carry their operator. A comparison Cypher decides
 alone stays a `BFold` over its `IS NULL` guard, so it keeps Cypher's three-valued answer; `BNaN`
 is the `'NaN'::<type>` literal a NaN guard compares a column with.
+
+Several `MATCH` clauses bind into one `Bound`. The mandatory clauses before the first
+`OPTIONAL MATCH` merge into its pattern; from that clause on, every clause that declares a pattern
+element of its own keeps its elements and its own predicates in a `BScope`, in clause order. An
+optional scope may match nothing and the row survives with its variables missing; a required one
+must match. A clause can only name what earlier clauses declared, so a scope only ever reads the
+pattern and the scopes before it.
 """
 
 from __future__ import annotations
@@ -225,16 +232,43 @@ type BWalk = BRecursive | BUntypedRecursive
 class BTrail:
     """One path's relationship occurrences: declared rels, inlined chains, recursive walks.
 
-    Relationship uniqueness is per path: no two occurrences in one trail may bind the same row.
-    `rels` are the occurrences planned in the path's own scope (declared relationships and the
-    hops of a single inferred path, inlined), `expansions` index `Bound.inferred`; an expansion's
-    hops live in its alternatives, each its own `EXISTS`; `recursions` index `Bound.recursive`,
-    whose right end is the state of one `WITH RECURSIVE` walk (typed or untyped).
+    No two occurrences in one trail may bind the same row, and Cypher's relationship uniqueness
+    holds between the paths of one `MATCH` clause too: `clause` numbers that clause across the
+    query, and two occurrences of different clauses may bind the same row. `rels` are the
+    occurrences planned in the path's own scope (declared relationships and the hops of a single
+    inferred path, inlined); `expansions` index the `inferred` of the pattern or `BScope` the
+    trail belongs to, and an expansion's hops live in its alternatives, each its own `EXISTS`;
+    `recursions` index that owner's `recursive`, whose right end is the state of one
+    `WITH RECURSIVE` walk (typed or untyped).
     """
 
     rels: tuple[BRel, ...]
     expansions: tuple[int, ...]
     recursions: tuple[int, ...] = ()
+    clause: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class BScope:
+    """One clause from the first `OPTIONAL MATCH` on that declares pattern elements of its own.
+
+    An optional scope may match nothing: the row then survives with every variable the clause
+    declared missing together, which is what a null-tolerant left join expresses, and its
+    `properties` and `where` filter that expansion alone — they never reject the outer row. A
+    required scope (a later `MATCH`) must match at least once. `nodes` and `rels` are the elements
+    the clause declared; the ones it names again belong to an earlier clause, so a scope only reads
+    the pattern and the scopes before it. `index` is this scope's position in `Bound.scopes`.
+    """
+
+    index: int
+    optional: bool
+    nodes: tuple[BNode, ...]
+    rels: tuple[BRel, ...]
+    inferred: tuple[BInferred, ...]
+    recursive: tuple[BWalk, ...]
+    trails: tuple[BTrail, ...]
+    properties: tuple[BExpr, ...]
+    where: BExpr
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,6 +295,18 @@ class BCol:
     owner: BOwner
     column: str
     pg_type: PgType
+
+
+@dataclass(frozen=True, slots=True)
+class BPresent:
+    """Whether one optional scope matched: null exactly when it matched nothing.
+
+    `index` is the position of the `OPTIONAL MATCH` in `Bound.scopes`. It is the only null-ness
+    test that cannot be read off a column: a relationship carried by the outer row's table has no
+    column of its own that could go missing, yet the optional side as a whole still can.
+    """
+
+    index: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,7 +390,14 @@ class BFold:
 
 @dataclass(frozen=True, slots=True)
 class Bound:
-    """A fully resolved query: the target node, the whole pattern, predicates and values."""
+    """A fully resolved query: the target node, the whole pattern, predicates and values.
+
+    `nodes`, `rels`, `inferred`, `recursive`, `trails`, `properties` and `where` are the pattern
+    every row has: the mandatory clauses before the first `OPTIONAL MATCH`, plus the predicates of
+    a later `MATCH` that declares nothing of its own. Every other clause keeps its own `BScope` in
+    `scopes`, in clause order, so nothing downstream has to re-derive which rows may be missing or
+    which clause a relationship's uniqueness belongs to.
+    """
 
     target: BNode
     nodes: tuple[BNode, ...]
@@ -355,6 +408,9 @@ class Bound:
     properties: tuple[BExpr, ...]
     where: BExpr
     values: tuple[object, ...]
+    scopes: tuple[BScope, ...] = ()
 
 
-type BExpr = BCol | BValue | BConst | BNaN | BCmp | BAnd | BOr | BXor | BNot | BIsNull | BFold
+type BExpr = (
+    BCol | BValue | BConst | BPresent | BNaN | BCmp | BAnd | BOr | BXor | BNot | BIsNull | BFold
+)

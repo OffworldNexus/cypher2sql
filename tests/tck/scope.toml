@@ -11,7 +11,7 @@
 # else in this file are not preserved by the next run.
 
 [ratchet]
-in_scope_floor = 12
+in_scope_floor = 14
 
 ["clauses/call/Call1.feature"]
 "[1] Standalone call to procedure that takes no arguments and yields no results" = "setup-unsupported"
@@ -462,8 +462,8 @@ in_scope_floor = 12
 "[17] Handling cyclic patterns" = "projection"
 "[18] Handling cyclic patterns when separated into two parts" = "projection"
 "[19] Two bound nodes pointing to the same node" = "planned"
-"[20] Three bound nodes pointing to the same node" = "planned"
-"[21] Three bound nodes pointing to the same node with extra connections" = "planned"
+"[20] Three bound nodes pointing to the same node" = "in"
+"[21] Three bound nodes pointing to the same node with extra connections" = "in"
 "[22] Returning bound nodes that are not part of the pattern" = "projection"
 "[23] Matching disconnected patterns" = "projection"
 "[24] Matching twice with duplicate relationship types on same relationship" = "projection"
