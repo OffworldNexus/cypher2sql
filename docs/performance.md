@@ -1,14 +1,10 @@
 # Performance: compiled Cypher on PostgreSQL against Neo4j
 
-Six shop query shapes and a one-time load, measured on identical rows on both engines on 2026-11-29.
-
-**Up to 17.1× faster than Neo4j; median 6.1× across six query shapes; geometric mean 5.5×.** Every comparison is end-to-end, on the same dataset, with the same keys and filter properties indexed on both sides.
-
-**One-time load of the same 603,500 rows: 8.781 s in PostgreSQL against 26.786 s for Neo4j (3.1×), and no migration at all for PostgreSQL.**
+This page compares the two end to end: a Cypher query compiled by cypher2sql and run as SQL on PostgreSQL, against the same query answered by Neo4j 5. On 603,500 identical rows it was **1.6× to 17.1× faster on all six query shapes** (median 6.1×).
 
 <div class="chart chart--speedup"><c2s-speedup role="img" aria-label="Bar chart: PostgreSQL is 1.6× to 17.1× faster than Neo4j on all six query shapes, median 6.1×. Higher is better."></c2s-speedup></div>
 
-*Each bar is how many times faster PostgreSQL answered that shape — higher is better, and all six clear the 1× line that means "same as Neo4j"; the box plot below shows each shape's latency distribution, where lower is better. Both charts are end-to-end, and every Neo4j figure includes its HTTP round trip. [Method and caveats](#methodology).*
+*Each bar is how many times faster PostgreSQL answered that shape; higher is better, and all six clear the 1× "same as Neo4j" line.*
 
 <div class="chart chart--boxplot"><c2s-boxplot role="img" aria-label="Box plot of end-to-end latency per query shape: two boxes per shape, PostgreSQL and Neo4j, on a log millisecond axis. PostgreSQL is lower on every shape."></c2s-boxplot></div>
 

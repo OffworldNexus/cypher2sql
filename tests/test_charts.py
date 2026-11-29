@@ -34,6 +34,7 @@ CONFIG: Final = REPO / "zensical.toml"
 PERFORMANCE: Final = REPO / "docs" / "performance.md"
 README: Final = REPO / "README.md"
 EXTRA_CSS: Final = REPO / "docs" / "assets" / "stylesheets" / "extra.css"
+BOXPLOT_SOURCE: Final = REPO / "charts-src" / "src" / "Boxplot.svelte"
 SITE_PAGE: Final = REPO / "site" / "performance" / "index.html"
 ELEMENTS: Final = ("c2s-speedup", "c2s-boxplot")
 
@@ -212,6 +213,39 @@ def test_the_box_plot_has_two_boxes_per_shape_from_the_raw_samples() -> None:
             assert row["min"] <= row["q1"] <= row["median"] <= row["q3"] <= row["max"], label
 
 
+def test_the_box_plot_draws_six_labelled_engine_lanes() -> None:
+    """The plot is six lanes of two rows, not twelve anonymous bands: each row says which engine
+    it is, and each row's median is printed in milliseconds at the lane's right edge."""
+    data = _published()
+    rows = data["box"]
+    assert len(rows) == 12, f"expected two lanes per shape, found {len(rows)} rows"
+
+    lanes: dict[int, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        lanes.setdefault(int(row["kind"]), []).append(row)
+    assert sorted(lanes) == [1, 2, 3, 4, 5, 6], "each shape needs its own lane"
+    for kind, pair in lanes.items():
+        assert len(pair) == 2, f"shape {kind} has {len(pair)} rows, not PostgreSQL + Neo4j"
+        assert {row["engineKey"] for row in pair} == {"postgres", "neo4j"}, kind
+        for row in pair:
+            label = row["label"]
+            assert isinstance(label, str), f"{row['category']} has no label"
+            assert label.strip(), f"{row['category']} has a blank label"
+            assert math.isfinite(row["median"]), f"{row['category']} has no finite median"
+
+    source = BOXPLOT_SOURCE.read_text(encoding="utf-8")
+    for engine in ("PostgreSQL", "Neo4j"):
+        assert engine in source, f"the component never labels the {engine} row"
+    assert '" ms"' in source, "the lane's right-edge number is not formatted with its unit"
+    assert "MILLIS" in source, "the median formatter does not share one unit"
+    assert 'placement="right"' not in source, "a bare-number column is still drawn"
+
+    bundle = BUNDLE.read_text(encoding="utf-8")
+    for engine in ("PostgreSQL", "Neo4j"):
+        assert engine in bundle, f"the bundle never labels the {engine} row"
+    assert " ms" in bundle, "the bundle's median label lost its millisecond unit"
+
+
 # --- the page that mounts them ------------------------------------------------------------------
 
 
@@ -357,22 +391,22 @@ def test_the_readme_headline_equals_the_computed_ratio() -> None:
     assert maximum == max(ratio for _, ratio in chartdata.ratios(report))
 
 
-def test_the_performance_page_opens_with_the_headline_and_ingest() -> None:
+def test_the_performance_page_opens_with_the_end_to_end_comparison() -> None:
     report = _require_report()
-    maximum, median, geomean = chartdata.headline(report)
-    postgres = _ingest_row(report, "PostgreSQL")
-    neo4j = _ingest_row(report, "Neo4j")
-    window = "\n".join(_first_lines(PERFORMANCE, 16))
+    maximum, median, _ = chartdata.headline(report)
+    minimum = min(ratio for _, ratio in chartdata.ratios(report))
+    window = "\n".join(_first_lines(PERFORMANCE, 8))
 
-    required = (
-        f"Up to {maximum:.1f}{TIMES} faster than Neo4j",
-        f"median {median:.1f}{TIMES}",
-        f"geometric mean {geomean:.1f}{TIMES}",
-        f"{postgres.raw_seconds:.3f}",
-        f"{neo4j.raw_seconds:.3f}",
-    )
-    absent = [text for text in required if text not in window]
-    assert not absent, f"docs/performance.md must open with {absent}:\n{window}"
+    assert "This page compares the two end to end:" in window, window
+    assert (
+        f"**{minimum:.1f}{TIMES} to {maximum:.1f}{TIMES} faster on all six query shapes**" in window
+    ), f"the page must open with the range and median:\n{window}"
+    assert f"(median {median:.1f}{TIMES})" in window, window
+
+    # The one-time load belongs to the ingest section: it must not crowd the opening comparison.
+    opening = PERFORMANCE.read_text(encoding="utf-8").split("\n## ", 1)[0]
+    early = [value for value in ("8.781", "26.786") if value in opening]
+    assert not early, f"ingest figures appear before the first section: {early}"
 
 
 # --- the page table guard -----------------------------------------------------------------------

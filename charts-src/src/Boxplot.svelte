@@ -1,7 +1,7 @@
 <svelte:options customElement={{ tag: "c2s-boxplot", shadow: "none" }} />
 
 <script>
-  import { Axis, BoxPlot, Chart, Grid, Layer, Tooltip } from "layerchart";
+  import { Axis, BoxPlot, Chart, Grid, Layer, Rect, Text, Tooltip } from "layerchart";
 
   import { bench } from "./lib/benchData.js";
   import { milliseconds } from "./lib/format.js";
@@ -12,47 +12,87 @@
   let width = $state(0);
   let height = $state(0);
 
-  // One row per (shape, engine): two boxes per shape, PostgreSQL above Neo4j. The build computed
-  // min/q1/median/q3/max/outliers from the artifact's raw `samples_ms`, so the drawn five numbers
-  // are the published ones, not a second estimate.
+  // The build computed min/q1/median/q3/max/outliers from the artifact's raw `samples_ms`, so the
+  // drawn five numbers are the published ones, not a second estimate.
   const rows = Array.isArray(bench?.box) ? bench.box : [];
-  const problem = boxProblem(bench?.box);
+  const ENGINE_LABEL = { postgres: "PostgreSQL", neo4j: "Neo4j" };
+  const ENGINE_ORDER = ["postgres", "neo4j"];
+  const MILLIS = " ms";
+
+  // One lane per shape: a bold shape header, then a PostgreSQL row and a Neo4j row. Nothing here
+  // reorders or regroups the artifact; a lane is just a run of rows that share a `kind`.
+  const lanes = [];
+  for (const row of rows) {
+    let lane = lanes.at(-1);
+    if (!lane || lane.kind !== row.kind) {
+      lane = { kind: row.kind, label: row.label, rows: [] };
+      lanes.push(lane);
+    }
+    lane.rows.push(row);
+  }
+
+  const laneProblem =
+    lanes.length === 6 &&
+    lanes.every(
+      (lane) =>
+        lane.rows.length === ENGINE_ORDER.length &&
+        ENGINE_ORDER.every((key) => lane.rows.some((row) => row.engineKey === key)),
+    )
+      ? null
+      : "the boxes do not pair into six PostgreSQL/Neo4j lanes";
+  const problem = boxProblem(bench?.box) ?? laneProblem;
   if (problem) console.error(`c2s-boxplot: ${problem}`);
 
-  const categories = rows.map((row) => row.category);
-  const bandPadding = 0.2;
-  const labels = new Map(
-    rows.map((row) => [row.category, row.engineKey === "postgres" ? row.label : ""]),
-  );
+  // Three band rows per lane: the header, PostgreSQL, Neo4j. The header row is what separates one
+  // lane from the next, so no shape name ever has to share a row with a box.
+  const bands = lanes.flatMap((lane, laneIndex) => [
+    { key: `lane-${lane.kind}-header`, lane: laneIndex, role: "header", label: lane.label },
+    ...ENGINE_ORDER.map((engineKey) => {
+      const row = lane.rows.find((candidate) => candidate.engineKey === engineKey);
+      return {
+        key: row?.category ?? `${lane.kind}:${engineKey}`,
+        lane: laneIndex,
+        role: "engine",
+        engineKey,
+        row,
+        label: ENGINE_LABEL[engineKey],
+      };
+    }),
+  ]);
+  const categories = bands.map((band) => band.key);
 
   const axis = logScale();
-  const xDomain = [0.25, 200];
+  const xDomain = [0.25, 1000];
+  const bandPadding = 0.32;
+
   const colours = $derived(palette());
   const compact = $derived(width > 0 && width < 430);
-  const fontSize = $derived(compact ? 9.5 : 10.5);
+  const fontSize = $derived(compact ? 8.5 : 9.5);
+  const headerFont = $derived(compact ? 9.5 : 10.5);
   const padding = $derived({
     top: 6,
-    right: compact ? 36 : 48,
-    bottom: 32,
-    left: compact ? 78 : 112,
+    right: compact ? 50 : 58,
+    bottom: 30,
+    left: compact ? 78 : 96,
   });
-  // d3 band step: range / (n - paddingInner + 2 * paddingOuter), paddingInner === paddingOuter.
-  const halfStep = $derived(
-    Math.max(0, height - padding.top - padding.bottom) /
-      (2 * (categories.length + bandPadding)),
+  // Exactly the band geometry Chart gives its y scale: d3 puts band `i` at `(i + padding) * step`
+  // with `step = range / (rows + padding)`. The lane band and the header/median text use it too,
+  // so nothing can drift from the boxes.
+  const bandStep = $derived(
+    Math.max(0, height - padding.top - padding.bottom) / (bands.length + bandPadding),
   );
-  const tickLabel = (value) => labels.get(String(value)) ?? "";
-  const medianLabel = (value) => {
-    const row = rows.find((candidate) => candidate.category === String(value));
-    return row ? milliseconds(row.median) : "";
-  };
+  const plotWidth = $derived(Math.max(0, width - padding.left - padding.right));
+  const bandCenter = (index) => (index + bandPadding + 0.5) * bandStep;
+  // The band sits behind the two engine rows only; the header above it keeps the lanes apart.
+  const laneBandTop = (laneIndex) => (laneIndex * 3 + 1 + bandPadding) * bandStep;
+
+  const medianLabel = (row) => `${milliseconds(row.median)}${MILLIS}`;
 </script>
 
 <div class="frame" style={surfaceVars(colours)}>
   <p class="title">End-to-end latency by query shape</p>
   <p class="subtitle">
-    25 timed runs per box · box = quartiles, whisker = 1.5×IQR, dot = outlier · log ms, lower is
-    better · number = median
+    25 timed runs per box · box = IQR, line = median, whisker = 1.5×IQR, dot = outlier
   </p>
   <p class="legend">
     <span class="legend__item">
@@ -61,6 +101,7 @@
     <span class="legend__item">
       <span class="legend__swatch" style={`background:${colours.neo4j}`}></span>Neo4j
     </span>
+    <span class="legend__note">number = median, in ms</span>
   </p>
   {#if problem}
     <p class="c2s-error" role="alert">Chart failed to render: {problem}.</p>
@@ -87,69 +128,103 @@
           highlight={false}
         >
           <Layer>
-            <Grid x={{ stroke: colours.grid, strokeWidth: 1 }} />
-            {#each rows as row (row.category)}
-              <BoxPlot
-                data={row}
-                min="min"
-                q1="q1"
-                median="median"
-                q3="q3"
-                max="max"
-                outliers="outliers"
-                capWidth={0.5}
-                radius={2}
-                outlierRadius={compact ? 2 : 2.5}
-                fill={row.engineKey === "postgres" ? colours.postgres : colours.neo4j}
-                fillOpacity={0.9}
-                stroke={row.engineKey === "postgres" ? colours.postgres : colours.neo4j}
-                strokeWidth={1.1}
-                tooltip
+            {#each lanes as lane, laneIndex (lane.kind)}
+              <Rect
+                x={0}
+                y={laneBandTop(laneIndex)}
+                width={plotWidth}
+                height={2 * bandStep}
+                rx={4}
+                fill={colours.grid}
+                fillOpacity={0.45}
               />
             {/each}
-            <Axis
-              placement="right"
-              tickLength={0}
-              tickMarks={false}
-              format={medianLabel}
-              tickLabelProps={{ fontSize: compact ? 9 : 10, fill: colours.text, dx: 2 }}
-            />
-            <Axis
-              placement="left"
-              tickLength={0}
-              tickMarks={false}
-              format={tickLabel}
-              tickLabelProps={{ fontSize, fill: colours.text, dy: halfStep }}
-            />
+            <Grid x={{ stroke: colours.grid, strokeWidth: 1 }} />
+            {#each bands as band, index (band.key)}
+              {#if band.role === "engine"}
+                <BoxPlot
+                  data={band.row}
+                  min="min"
+                  q1="q1"
+                  median="median"
+                  q3="q3"
+                  max="max"
+                  outliers="outliers"
+                  width={Math.max(4, bandStep * 0.52)}
+                  capWidth={0.5}
+                  radius={2}
+                  outlierRadius={compact ? 2 : 2.5}
+                  fill={band.engineKey === "postgres" ? colours.postgres : colours.neo4j}
+                  fillOpacity={0.9}
+                  stroke={band.engineKey === "postgres" ? colours.postgres : colours.neo4j}
+                  strokeWidth={1.1}
+                  tooltip
+                />
+                <Rect
+                  x={-padding.left + 2}
+                  y={bandCenter(index) - 2.5}
+                  width={5}
+                  height={5}
+                  rx={1}
+                  fill={band.engineKey === "postgres" ? colours.postgres : colours.neo4j}
+                />
+                <Text
+                  value={band.label}
+                  x={-padding.left + 11}
+                  y={bandCenter(index)}
+                  fontSize={fontSize}
+                  fill={colours.text}
+                  textAnchor="start"
+                  verticalAnchor="middle"
+                />
+                <Text
+                  value={medianLabel(band.row)}
+                  x={plotWidth + 6}
+                  y={bandCenter(index)}
+                  fontSize={fontSize}
+                  fill={colours.text}
+                  textAnchor="start"
+                  verticalAnchor="middle"
+                />
+              {:else}
+                <Text
+                  value={band.label}
+                  x={-padding.left + 11}
+                  y={bandCenter(index)}
+                  fontSize={headerFont}
+                  fontWeight={650}
+                  fill={colours.text}
+                  textAnchor="start"
+                  verticalAnchor="middle"
+                />
+              {/if}
+            {/each}
             <Axis
               placement="bottom"
-              label="ms, log scale · lower is better"
-              labelProps={{ fontSize: compact ? 9.5 : 10.5, fill: colours.muted }}
+              label="end-to-end latency (ms, log scale) — lower is better"
+              labelProps={{ fontSize: compact ? 8.5 : 10, fill: colours.muted }}
               tickLabelProps={{ fontSize, fill: colours.text }}
               tickLength={3}
+              format={(value) => `${value}`}
             />
           </Layer>
           <Tooltip.Root portal={false} variant="none" classes={{ content: "c2s-tip" }}>
             {#snippet children({ data })}
-              <p class="c2s-tip__title">{data.label}</p>
-              <div class="c2s-tip__row">
-                <span>Engine</span>
-                <strong>{data.engine}</strong>
-              </div>
+              <p class="c2s-tip__title">{data.label} · {data.engine}</p>
               <div class="c2s-tip__row">
                 <span>Median</span>
-                <strong>{data.median.toFixed(3)} ms</strong>
+                <strong>{medianLabel(data)}</strong>
               </div>
               <div class="c2s-tip__row c2s-tip__muted">
                 <span>Quartiles</span>
                 <span>
-                  {data.q1.toFixed(3)} – {data.q3.toFixed(3)} ms
+                  {milliseconds(data.q1)} – {milliseconds(data.q3)}{MILLIS}
                 </span>
               </div>
               <div class="c2s-tip__row c2s-tip__muted">
                 <span>Whiskers</span>
                 <span>
-                  {data.min.toFixed(3)} – {data.max.toFixed(3)} ms
+                  {milliseconds(data.min)} – {milliseconds(data.max)}{MILLIS}
                 </span>
               </div>
               <div class="c2s-tip__row c2s-tip__muted">
@@ -223,6 +298,10 @@
     height: 10px;
     border-radius: 2px;
     flex: none;
+  }
+
+  .legend__note {
+    white-space: nowrap;
   }
 
   .chart {
