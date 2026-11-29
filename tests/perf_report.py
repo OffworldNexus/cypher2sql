@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import statistics
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -32,13 +32,6 @@ def explain(conn: psycopg.Connection[tuple[object, ...]], query: SQLQuery) -> di
     # FORMAT JSON returns one row holding a one-element list of the plan object.
     payload = cast(list[dict[str, Any]], rows[0][0])
     return payload[0]
-
-
-def plan_nodes(plan: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
-    """Every node of an `EXPLAIN` JSON plan, parents before children."""
-    yield plan
-    for child in plan.get("Plans", ()):
-        yield from plan_nodes(child)
 
 
 @dataclass(frozen=True, slots=True)

@@ -73,10 +73,16 @@ One stage, one module family. `parse`, `bind` and `plan` are packages whose `__i
   `And`, `Or`, `Xor`, `Not`, `IsNull`, `Fold(guard, negated)`, `NullWhen(guard, operand)` (a pattern predicate
   over a missing optional variable), `Exists(body)`; literals and
   `$params` are `Value`s, `n:Label` is already `Const`, `And`/`Or` n-ary.
-- **Plan** (nodes in `_plan/_nodes.py`, planner in `_plan/_planner.py`): `Select(columns, table, alias, where, laterals=(), distinct=False, order=(), offset=None, limit=None)`.
-  `where` is a conjunction of `Conjunct` = `SqlExpr | Exists | AnyOf | Walk`; `Exists(group)` is one correlated
-  `EXISTS`, `AnyOf` the OR of alternative bodies; `Recursive` (a typed CTE) and `UntypedWalk` (an untyped CTE over
-  `WalkHop` branches); `Walk = Recursive | UntypedWalk`. `Projection(name, expr)` is one select-list expression
+- **Plan** (nodes in `_plan/_nodes.py`, planner in `_plan/_planner.py`): `Select(columns, table, alias, where, laterals=(), walks=(), distinct=False, order=(), offset=None, limit=None)`.
+  `walks` are its hoisted recursive walks, written before the `SELECT` so each is evaluated once per query.
+  `where` is a conjunction of `Conjunct = SqlExpr | Exists | AnyOf | Walk | WalkIn`; `Exists(group)` is one
+  correlated `EXISTS`, `AnyOf` the OR of alternative bodies, and `Recursive` (a typed CTE) and
+  `UntypedWalk` (an untyped CTE over `WalkHop` branches) make up `Walk = Recursive | UntypedWalk`.
+  `WalkSource(cte, anchor_cte, alias, anchor, columns, walk)` is one hoisted walk: the statement-level
+  recursive entry `cte`, its non-recursive `anchor_cte` entry, the `alias` the walk's left and seed
+  references give that anchor, the anchor's `anchor` group, the columns it projects, and the `walk`
+  node the inline plan renders; `WalkIn(source)` is the target's semi-join into the endpoint set
+  `source.cte` holds. `Projection(name, expr)` is one select-list expression
   and the key name it returns; `OrderColumn(operand, descending)` is one `ORDER BY` operand (the target's key
   columns in key order, a text key wrapped in `Collate`) and `offset`/`limit` are the bound page `Placeholder`s.
   `Join(table, alias, on)`, `CrossJoin`; `SqlExpr` =
@@ -136,9 +142,12 @@ shape: the statement opens with `WITH RECURSIVE`, whose non-recursive `anchor1 A
 entry selects the start row's key (and the trail rows the path already read) and whose `reach1 …
 AS MATERIALIZED` entry computes the reachable identities. When the walk's right end is the returned
 node, the outer `WHERE` asks whether that node's key is in the endpoint set, so the number of
-candidate targets cannot multiply the walk's cost; a walk anchored *at* the returned node, or one
-whose start is separately bound outside that row scope, has no set to precompute and stays inline,
-evaluated per candidate row. A typed walk's CTE has one state row per edge row: its two end keys,
+candidate targets cannot multiply the walk's cost. A start bound by an earlier clause still
+hoists: `MATCH (c:C) WITH c MATCH (c)-[*1..3]->(p:P) RETURN p` opens with the same anchor and
+materialized entries. Two shapes stay inline, evaluated per candidate row: the returned node is
+the walk's own left end (`MATCH (p:P)-[*1..3]->(q:Q) RETURN p`), or the walk is written inside a
+pattern-predicate group (`MATCH (c:C), (p:P) WHERE (c)-[*1..2]->(p) RETURN c`); neither has a
+statement-level start row to precompute. A typed walk's CTE has one state row per edge row: its two end keys,
 which end the walk arrived at, and an array of the rows the path already read. Each step leaves the arrived
 node in an orientation its label allows; the trail comparison (a `ROW(key) = ANY (trail)` check) is
 relationship uniqueness, not cycle detection — it compares row identities, so every key column
@@ -150,7 +159,13 @@ never collide), the hop count, and a trail of `tag:key` entries — the tag name
 and both orientations of one edge share it, because they read the same row. Its non-recursive term
 unions every declared edge the arrow allows that leaves the left label and can still reach the
 right label before the bound; its recursive term unions every such hop leaving a label the walk may
-stand on, joined on the current key. Hops that cannot reach the target within the remaining depth
+stand on, joined on the current key. A step casts a frontier component back to its typed column only
+when every hop that can produce that identity — plus the left node's own key, when a hoisted depth-0
+row can stand in the frontier — agrees on one producer type, the departing column's carried type
+equals it, and it is in `_EXACT_CASTS` (`bigint`, `boolean`, `uuid`, `date`, `timestamptz`, whose
+renderings are faithful keys). Otherwise the comparison is the pinned code-point text, with the edge
+column cast to text when it is not text: one value and another type's rendering of it can be
+different text (`'01'` against `1`). Hops that cannot reach the target within the remaining depth
 are pruned at bind, so the union is the declared edge set the label graph leaves possible, not the
 whole schema. **Cycle safety is the depth counter**: a
 walk stops at `open_path_length` (or the bound), never by refusing to revisit a row, so cyclic data
@@ -163,11 +178,11 @@ ends are one node type — a hoisted walk puts the depth-0 state row inside its 
 never one row, so that alternative would compare unrelated keys. A walk with
 no step to make — nothing leaves the end it arrives at, or the bound stops at the first hop — is that
 one base join as a plain `EXISTS`, so no recursive term is written for a step that cannot exist.
-A walk whose right end is the returned node and whose start is read from the same row scope is
-hoisted out of every row scope and matched to the target once through its endpoint set; a walk
-between two other aliases, or one whose start is bound outside the anchor's scope, stays inline and
-correlated, so it still composes in one pattern with inferred OR-of-`EXISTS` alternatives and
-join-tier expansions. The number of `SELECT` branches an untyped walk unions (its base hops plus
+A walk whose right end is the returned node is hoisted out of every row scope and matched to the
+target once through its endpoint set, whether its start is read from the same clause or an earlier
+one; a walk whose right end is not the returned node, or that is written inside a pattern-predicate
+group, stays inline and correlated, so it still composes in one pattern with inferred OR-of-`EXISTS`
+alternatives and join-tier expansions. The number of `SELECT` branches an untyped walk unions (its base hops plus
 its step hops) is capped by `Limits.max_edge_branches`, raising `LimitExceededError` before any
 SQL is written. Output is the pks of exactly one target type; SQL stays byte-identical for
 identical input. Known readability gap (#45): a walk's state values and trail tags are opaque in

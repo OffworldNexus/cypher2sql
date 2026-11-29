@@ -23,6 +23,7 @@ from psycopg import sql
 from cypher2sql import LimitExceededError, Limits, SQLQuery
 from tests._shop import SHOP
 from tests.conftest import PostgresCluster, fresh_database
+from tests.helpers import plan_nodes
 from tests.perf_fixture import (
     ALTERNATIVES,
     SHAPES,
@@ -31,7 +32,7 @@ from tests.perf_fixture import (
     cap_shop,
     collation_c_indexes,
 )
-from tests.perf_report import Measurement, explain, measure_all, plan_nodes
+from tests.perf_report import Measurement, explain, measure_all
 
 #: Plan node types that reach their relation through an index (a bitmap heap scan is the
 #: heap half of a bitmap index path; its index child carries the index name).
@@ -293,15 +294,45 @@ def _recursive_unions(plan: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return [node for node in plan_nodes(plan) if node["Node Type"] == "Recursive Union"]
 
 
+#: `EXPLAIN (BUFFERS)` reports a disk spill through both counters, at every node that made one.
+_TEMP_COUNTERS: Final = ("Temp Read Blocks", "Temp Written Blocks")
+
+
+def _sorts(plan: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return [node for node in plan_nodes(plan) if node["Node Type"] == "Sort"]
+
+
+def _temp_blocks(plan: Mapping[str, Any]) -> int:
+    """Every temporary block the plan read or wrote, at any depth."""
+    return sum(int(node.get(counter, 0)) for node in plan_nodes(plan) for counter in _TEMP_COUNTERS)
+
+
 def test_the_recursive_walk_is_one_cte(
     measured: Sequence[Measurement],
 ) -> None:
+    # Both documented rows of the same walk: the open target and the pinned one. `Actual Loops`
+    # = 1 on each proves the walk runs once, never once per candidate product.
+    for name in (SHAPES[3].name, SHAPES[4].name):
+        measurement = _by_name(measured, name)
+        unions = _recursive_unions(measurement.plan)
+        assert len(unions) == 1, f"{name}: one walk, one recursive union — never one per hop"
+        # The walk is hoisted out of every row scope and matched to the target once, so the
+        # number of candidate targets never multiplies its cost: it runs once, not per row.
+        assert unions[0]["Actual Loops"] == 1, name
+
+
+def test_the_recursive_walk_neither_sorts_nor_spills(
+    measured: Sequence[Measurement],
+) -> None:
+    """`docs/performance.md`: the walk reaches its edge rows through their keys, not a sort.
+
+    The step that built a derived table over every edge row sorted a constructed key and could
+    spill it per recursion level. Both markers are read from the server's own plan, so a
+    regression that reintroduces the derived step fails here even when the SQL looks right.
+    """
     measurement = _by_name(measured, SHAPES[3].name)
-    unions = _recursive_unions(measurement.plan)
-    assert len(unions) == 1, "one walk, one recursive union — never one per hop"
-    # The walk is hoisted out of every row scope and matched to the target once, so the number
-    # of candidate targets never multiplies its cost: it runs once, never once per product row.
-    assert unions[0]["Actual Loops"] == 1
+    assert not _sorts(measurement.plan), "a sorted step is the derived-table shape returning"
+    assert _temp_blocks(measurement.plan) == 0, "the walk must not spill to a temporary file"
 
 
 def test_a_pinned_target_is_one_indexed_row_against_the_endpoint_set(
@@ -351,6 +382,14 @@ def test_an_untyped_walk_step_reaches_the_edge_table_through_its_keys(
     assert unions[0]["Actual Loops"] == 1
     assert len(unions[0]["Plans"]) == 2, "one anchor term, one recursive term"
     recursive = unions[0]["Plans"][1]
+    assert not _sorts(recursive), (
+        "the frontier step must not sort a constructed key; plan:\n"
+        + json.dumps(plan, indent=2, default=str)
+    )
+    assert _temp_blocks(plan) == 0, (
+        "the frontier step must not spill to a temporary file; plan:\n"
+        + json.dumps(plan, indent=2, default=str)
+    )
     nodes = [node for node in plan_nodes(recursive) if node.get("Relation Name") == _BIG_EDGE]
     assert nodes, f"the step must read the {_BIG_EDGE} edge table"
     assert not [node for node in nodes if node["Node Type"] == "Seq Scan"], (

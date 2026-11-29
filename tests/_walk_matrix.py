@@ -1,24 +1,93 @@
-"""The randomized differential matrix behind the walk-tier tests, and their plan-shape helpers.
+"""The randomized differential matrix behind the walk-tier tests, and its fixed plan fixture.
 
 `test_var_length_walk` generates one deterministic matrix of 220 schemas, row sets and
 variable-length queries and checks the emitted SQL's exact key set against an independent
 enumeration of the same rows. The generator lives here so that module stays under test code; this
 one is data, not tests, so pytest never collects it.
 
-This module also holds the small depth-3 fixture and EXPLAIN walker the hoisted-plan test uses:
-one statement-level `AS NOT MATERIALIZED` anchor entry and one `AS MATERIALIZED` walk, which the
-matrix's `hoisted` trait is read from.
+Every fixture is a list of `_Statement` operations applied through `tests/ddl.py`, so no case
+carries a hand-built `CREATE TABLE`: a table is an ordered column-type map, a foreign key is
+`ddl.foreign_key`, and every inserted value is a bound parameter. The matrix also holds the
+depth-3 plan fixture and the two markers of the hoisted walk shape, which the plan-shape tests
+assert against `EXPLAIN`.
 """
 
 from __future__ import annotations
 
 import random
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Final
+
+import psycopg
 
 from cypher2sql import Edge, Limits, Node, Schema
 from tests import ddl
+
+# ---------------------------------------------------------------- fixture statements
+
+
+@dataclass(frozen=True, slots=True)
+class _Drop:
+    """`DROP TABLE IF EXISTS` for the tables one case creates, so a case is re-runnable."""
+
+    tables: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Create:
+    """One `CREATE TABLE`, written by `tests.ddl.create_table` from an ordered column map."""
+
+    table: str
+    columns: Mapping[str, str]
+    primary_key: str | tuple[str, ...] | None = None
+    collation: Mapping[str, str] | None = None
+    constraints: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _Insert:
+    """Rows bound as parameters and inserted by `tests.ddl.insert_rows`."""
+
+    table: str
+    rows: tuple[tuple[object, ...], ...]
+    columns: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _Raw:
+    """One statement no table helper covers: an `ALTER`, an `UPDATE`, a unique index."""
+
+    sql: str
+    params: tuple[object, ...] = ()
+
+
+type _Statement = _Drop | _Create | _Insert | _Raw
+
+
+def apply_statements(
+    db: psycopg.Connection[tuple[object, ...]], statements: Sequence[_Statement]
+) -> None:
+    """Build one case's fixture from its statements, in the order the case names them."""
+    for statement in statements:
+        match statement:
+            case _Drop(tables):
+                quoted = ", ".join(ddl.quote(table) for table in tables)
+                db.execute(f"DROP TABLE IF EXISTS {quoted} CASCADE")  # quoted names
+            case _Create(table, columns, primary_key, collation, constraints):
+                ddl.create_table(
+                    db,
+                    table,
+                    columns,
+                    primary_key=primary_key,
+                    collation=collation,
+                    constraints=constraints,
+                )
+            case _Insert(table, rows, columns):
+                ddl.insert_rows(db, table, rows, columns=columns)
+            case _Raw(sql, params):
+                db.execute(sql, params)
+
 
 # ---------------------------------------------------------------- the hoisted plan shape
 
@@ -26,11 +95,26 @@ _PLAN_NODE: Final = Node("Node", table="node", key="id", properties={"id": int})
 
 #: A chain 1 -> 2 -> ... -> 400, plus 200 more rows pointing back at 1: a depth-3 walk from node 1
 #: reaches exactly 2, 3 and 4 while 600 candidate rows are considered.
-PLAN_DDL: Final = """
-CREATE TABLE node (id int PRIMARY KEY, next_id int REFERENCES node);
-INSERT INTO node SELECT i, CASE WHEN i < 400 THEN i + 1 END FROM generate_series(1, 400) AS i;
-INSERT INTO node SELECT i, 1 FROM generate_series(401, 600) AS i;
-"""
+PLAN_DDL: Final[tuple[_Statement, ...]] = (
+    _Create(
+        _PLAN_NODE.table,
+        {"id": "int", "next_id": "int"},
+        primary_key=_PLAN_NODE.key,
+        constraints=(ddl.foreign_key("next_id", _PLAN_NODE.table, _PLAN_NODE.key),),
+    ),
+    _Insert(
+        _PLAN_NODE.table,
+        # Parents before children: `insert_rows` executes one row per statement, so each foreign
+        # key must already exist. Row `i` points at `i + 1`, hence the descending insert order.
+        tuple((i, i + 1 if i < 400 else None) for i in range(400, 0, -1)),
+        columns=("id", "next_id"),
+    ),
+    _Insert(
+        _PLAN_NODE.table,
+        tuple((i, 1) for i in range(401, 601)),
+        columns=("id", "next_id"),
+    ),
+)
 
 #: `target_columns` puts the foreign key in the source's own row, so row `i` is the edge `i -> j`.
 PLAN_SCHEMA: Final = Schema(
@@ -39,22 +123,20 @@ PLAN_SCHEMA: Final = Schema(
     limits=Limits(open_path_length=3),
 )
 
-
-def explain_nodes(plan: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
-    """Every EXPLAIN plan node, pre-order; `EXPLAIN … FORMAT JSON` nests them under `Plans`."""
-    yield plan
-    for child in plan.get("Plans", ()):
-        yield from explain_nodes(child)
-
-
 #: The two markers of the hoisted walk shape: one non-recursive anchor entry and one materialized
-#: walk, both evaluated once per query. A planner change that stops hoisting fails the matrix.
+#: walk. A planner change that stops hoisting fails `test_var_length_walk`'s fixed plan cases.
 HOISTED_ANCHOR: Final = " AS NOT MATERIALIZED ("
 HOISTED_WALK: Final = " AS MATERIALIZED ("
 
 
 def _sql_traits(schema: Schema, cypher: str, params: Mapping[str, object]) -> set[str]:
-    """The traits the emitted SQL itself shows: one hoisted walk, one recursive CTE."""
+    """The traits the emitted SQL itself shows: one hoisted walk, one recursive CTE.
+
+    The matrix counts these against fixed floors (`HOISTED_CASES`, the typed-tier split), which is
+    a ratchet: a planner change that stops hoisting lowers the count and fails. The shape itself is
+    asserted from the server's plan on fixed cases in `test_var_length_walk`, never by re-deriving
+    these markers and calling the re-derivation an expectation.
+    """
     sql = schema.to_sql(cypher, params).sql
     traits: set[str] = set()
     if HOISTED_ANCHOR in sql and HOISTED_WALK in sql:
@@ -113,6 +195,9 @@ _MAX_PATTERN_SIZE: Final = 3
 
 _JOIN_TABLES: Final = tuple(f"j{index}" for index in range(6))
 
+#: Every table one case creates, so its first statement drops all of them.
+_CASE_TABLES: Final = tuple(kind.table for kind in _KINDS) + _JOIN_TABLES
+
 
 def _node(kind: _Kind) -> Node:
     """One generated table's declaration: its key columns are its only properties."""
@@ -127,12 +212,6 @@ def _node(kind: _Kind) -> Node:
 
 
 _NODES: Final[Mapping[str, Node]] = {kind.label: _node(kind) for kind in _KINDS}
-
-_DROP: Final = (
-    "DROP TABLE IF EXISTS "
-    + ", ".join(ddl.quote(name) for name in (*[kind.table for kind in _KINDS], *_JOIN_TABLES))
-    + " CASCADE"
-)
 
 type _Key = tuple[object, ...]
 type _Hop = tuple[_Key, _Key, tuple[object, ...]]
@@ -156,7 +235,7 @@ class _Edge:
 class Case:
     """One randomized query, the statements that build its rows, and its reference answer."""
 
-    statements: tuple[tuple[str, tuple[object, ...]], ...]
+    statements: tuple[_Statement, ...]
     schema: Schema
     cypher: str
     params: Mapping[str, object]
@@ -165,43 +244,22 @@ class Case:
     traits: frozenset[str]
 
 
-def _node_statements(kind: _Kind, collation: bool) -> list[tuple[str, tuple[object, ...]]]:
+def _node_statements(kind: _Kind, collation: bool) -> list[_Statement]:
     """Create one node table and insert its key rows; `B` carries the case-insensitive key."""
-    columns: list[str] = []
-    for column, sql_type in zip(kind.key, kind.types, strict=True):
-        declaration = f"{ddl.quote(column)} {sql_type}"
-        if collation and kind.label == "B":
-            declaration += f" COLLATE {ddl.quote(COLLATION)}"
-        columns.append(declaration)
-    statements: list[tuple[str, tuple[object, ...]]] = []
+    columns = dict(zip(kind.key, kind.types, strict=True))
+    statements: list[_Statement] = []
     if collation and kind.label == "B":
         # A nondeterministic collation cannot be a primary key: pin code points in the index.
-        statements.append((f"CREATE TABLE {ddl.quote(kind.table)} ({', '.join(columns)})", ()))
+        statements.append(_Create(kind.table, columns, collation={kind.key[0]: COLLATION}))
         statements.append(
-            (
+            _Raw(
                 f"CREATE UNIQUE INDEX {ddl.quote(kind.table + '_key')} "
-                f'ON {ddl.quote(kind.table)} (({ddl.quote(kind.key[0])} COLLATE "C"))',
-                (),
+                f'ON {ddl.quote(kind.table)} (({ddl.quote(kind.key[0])} COLLATE "C"))'
             )
         )
     else:
-        keys_clause = ", ".join(ddl.quote(column) for column in kind.key)
-        statements.append(
-            (
-                f"CREATE TABLE {ddl.quote(kind.table)} "
-                f"({', '.join(columns)}, PRIMARY KEY ({keys_clause}))",
-                (),
-            )
-        )
-    rows = _ROWS[kind.label]
-    names = ", ".join(ddl.quote(column) for column in kind.key)
-    values = ", ".join("(" + ", ".join("%s" for _ in kind.key) + ")" for _ in rows)
-    statements.append(
-        (
-            f"INSERT INTO {ddl.quote(kind.table)} ({names}) VALUES {values}",  # noqa: S608  # quoted names, bound values
-            tuple(value for row in rows for value in row),
-        )
-    )
+        statements.append(_Create(kind.table, columns, primary_key=kind.key))
+    statements.append(_Insert(kind.table, _ROWS[kind.label], columns=kind.key))
     return statements
 
 
@@ -218,20 +276,20 @@ def _key_where(kind: _Kind) -> str:
     return " AND ".join(parts)
 
 
-def _cycle_edge() -> tuple[list[tuple[str, tuple[object, ...]]], Edge, _Edge]:
+def _cycle_edge() -> tuple[list[_Statement], Edge, _Edge]:
     """A guaranteed `1 -> 2 -> 3 -> 1` cycle and a `4 -> 4` self-loop among `A`'s rows."""
-    statements: list[tuple[str, tuple[object, ...]]] = [
-        (
-            f"ALTER TABLE {ddl.quote('t_A')} ADD COLUMN {ddl.quote('cyc')} int "
-            f"REFERENCES {ddl.quote('t_A')} ({ddl.quote('id')})",
-            (),
+    table = _NODES["A"].table
+    statements: list[_Statement] = [
+        _Raw(
+            f"ALTER TABLE {ddl.quote(table)} ADD COLUMN {ddl.quote('cyc')} int "
+            f"REFERENCES {ddl.quote(table)} ({ddl.quote('id')})"
         )
     ]
     hops: list[_Hop] = []
     for source, target in ((1, 2), (2, 3), (3, 1), (4, 4)):
         statements.append(
-            (
-                f"UPDATE {ddl.quote('t_A')} SET {ddl.quote('cyc')} = %s "  # noqa: S608  # quoted names
+            _Raw(
+                f"UPDATE {ddl.quote(table)} SET {ddl.quote('cyc')} = %s "  # noqa: S608
                 f"WHERE {ddl.quote('id')} = %s",
                 (source, target),
             )
@@ -243,48 +301,31 @@ def _cycle_edge() -> tuple[list[tuple[str, tuple[object, ...]]], Edge, _Edge]:
 
 def _random_edge(
     rng: random.Random, index: int, source: _Kind, target: _Kind, layout: str
-) -> tuple[list[tuple[str, tuple[object, ...]]], Edge, _Edge]:
+) -> tuple[list[_Statement], Edge, _Edge]:
     """One edge in the layout the case drew: a join table, or a foreign key in one end's row."""
     name = f"E{index}"
     column = f"f{index}"
-    statements: list[tuple[str, tuple[object, ...]]] = []
+    statements: list[_Statement] = []
     hops: list[_Hop] = []
     if layout == "join":
         table = _JOIN_TABLES[index]
         left = tuple(f"s{position}" for position in range(len(source.key)))
         right = tuple(f"t{position}" for position in range(len(target.key)))
-        declared = [
-            f"{ddl.quote(column_name)} {sql_type}"
-            for column_name, sql_type in zip(
-                (*left, *right), (*source.types, *target.types), strict=True
-            )
-        ]
-        constraints = [
-            # No foreign-key constraints: the declaration is what the compiler reads, and a key
-            # column under a nondeterministic collation cannot be one. The primary key still
-            # makes every join row unique, which is what the trail identity compares.
-            "PRIMARY KEY ("
-            + ", ".join(ddl.quote(column_name) for column_name in (*left, *right))
-            + ")",
-        ]
-        statements.append(
-            (f"CREATE TABLE {ddl.quote(table)} ({', '.join([*declared, *constraints])})", ())
-        )
+        columns = dict(zip((*left, *right), (*source.types, *target.types), strict=True))
+        # No foreign-key constraints: the declaration is what the compiler reads, and a key
+        # column under a nondeterministic collation cannot be one. The primary key still makes
+        # every join row unique, which is what the trail identity compares.
+        statements.append(_Create(table, columns, primary_key=(*left, *right)))
         pairs = {
             (rng.choice(_ROWS[source.label]), rng.choice(_ROWS[target.label])) for _ in range(4)
         }
-        params: list[object] = []
-        rows: list[str] = []
         for source_key, target_key in sorted(pairs):
-            rows.append("(" + ", ".join("%s" for _ in (*source_key, *target_key)) + ")")
-            params.extend([*source_key, *target_key])
             hops.append((source_key, target_key, (name, *source_key, *target_key)))
-        names = ", ".join(ddl.quote(column_name) for column_name in (*left, *right))
         statements.append(
-            (
-                f"INSERT INTO {ddl.quote(table)} ({names}) "  # noqa: S608  # quoted names
-                f"VALUES {', '.join(rows)}",
-                tuple(params),
+            _Insert(
+                table,
+                tuple((*source_key, *target_key) for source_key, target_key in sorted(pairs)),
+                columns=(*left, *right),
             )
         )
         declaration = Edge(
@@ -298,10 +339,9 @@ def _random_edge(
     elif layout == "fk_target":
         # The foreign key to the source lives in the target's own row.
         statements.append(
-            (
+            _Raw(
                 f"ALTER TABLE {ddl.quote(target.table)} ADD COLUMN {ddl.quote(column)} "
-                f"{source.types[0]}",
-                (),
+                f"{source.types[0]}"
             )
         )
         where = _key_where(target)
@@ -309,8 +349,8 @@ def _random_edge(
             if rng.random() < 0.65:
                 source_key = rng.choice(_ROWS[source.label])
                 statements.append(
-                    (
-                        f"UPDATE {ddl.quote(target.table)} SET {ddl.quote(column)} = %s "  # noqa: S608  # quoted names
+                    _Raw(
+                        f"UPDATE {ddl.quote(target.table)} SET {ddl.quote(column)} = %s "  # noqa: S608
                         f"WHERE {where}",
                         (*source_key, *row),
                     )
@@ -320,10 +360,9 @@ def _random_edge(
     else:
         # The foreign key to the target lives in the source's own row.
         statements.append(
-            (
+            _Raw(
                 f"ALTER TABLE {ddl.quote(source.table)} ADD COLUMN {ddl.quote(column)} "
-                f"{target.types[0]}",
-                (),
+                f"{target.types[0]}"
             )
         )
         where = _key_where(source)
@@ -331,8 +370,8 @@ def _random_edge(
             if rng.random() < 0.65:
                 target_key = rng.choice(_ROWS[target.label])
                 statements.append(
-                    (
-                        f"UPDATE {ddl.quote(source.table)} SET {ddl.quote(column)} = %s "  # noqa: S608  # quoted names
+                    _Raw(
+                        f"UPDATE {ddl.quote(source.table)} SET {ddl.quote(column)} = %s "  # noqa: S608
                         f"WHERE {where}",
                         (*target_key, *row),
                     )
@@ -395,7 +434,7 @@ def _reachable(
 def _case(rng: random.Random, index: int) -> Case:
     """One randomized schema, row set, walk and its reference answer."""
     collation = rng.random() < 0.5
-    statements: list[tuple[str, tuple[object, ...]]] = [(_DROP, ())]
+    statements: list[_Statement] = [_Drop(_CASE_TABLES)]
     for kind in _KINDS:
         statements.extend(_node_statements(kind, collation))
     cycle_statements, cycle_declaration, cycle = _cycle_edge()
@@ -512,7 +551,9 @@ def _generate() -> tuple[Case, ...]:
 CASES: Final[tuple[Case, ...]] = _generate()
 
 #: How many of the cases emit the hoisted walk (`AS NOT MATERIALIZED` anchor + `AS MATERIALIZED`
-#: walk). Measured from this matrix; it is the floor a planner change must not fall below.
+#: walk). Measured from this matrix; it is the floor a planner change must not fall below. The
+#: shape itself is asserted from `EXPLAIN` on fixed cases in `test_var_length_walk`; this count
+#: only ratchets how many generated cases reach it.
 HOISTED_CASES: Final = 39
 
 # ---------------------------------------------------------------- the mixed-declaration cases
@@ -550,7 +591,7 @@ class _Mixed:
 
     note: str
     direction: str
-    statements: tuple[tuple[str, tuple[object, ...]], ...]
+    statements: tuple[_Statement, ...]
     nodes: tuple[Node, ...]
     edges: tuple[Edge, ...]
     hops: tuple[_Edge, ...]
@@ -591,24 +632,33 @@ def _mixed_case(mixed: _Mixed) -> Case:
 
 #: The rows the text-producer cases share: `mz` holds `'01'` and lands on the phantom `L('01')`,
 #: `lk` is the integer step out of `L(1)`, and `tx` continues the phantom by code point to `A(5)`.
-_TEXT_ROWS: Final[tuple[tuple[str, tuple[object, ...]], ...]] = (
-    (
-        "INSERT INTO \"t_A\" VALUES (1, '01', NULL, NULL), (2, NULL, 1, NULL), "
-        "(5, NULL, NULL, '01')",
-        (),
-    ),
-    ('INSERT INTO "t_L" VALUES (1), (2)', ()),
+#: The backward case names the same values `mx`, `al` and `tb`.
+_TEXT_ROWS_A: Final[tuple[tuple[object, ...], ...]] = (
+    (1, "01", None, None),
+    (2, None, 1, None),
+    (5, None, None, "01"),
 )
+_TEXT_ROWS_L: Final[tuple[tuple[object, ...], ...]] = ((1,), (2,))
+
+#: The int-producer cases keep the text comparison: the carried key is an integer rendered by an
+#: integer column, and both ends are the rendered `'7'`/`'5'` the code-point reference walks.
+_INT_ROWS_A: Final[tuple[tuple[object, ...], ...]] = ((1, 7), (5, None))
+_INT_ROWS_B: Final[tuple[tuple[object, ...], ...]] = (("7", 5), ("07", None))
 
 _MIXED_SPECS: Final[tuple[_Mixed, ...]] = (
     _Mixed(
         note="mixed:forward:text-producer",
         direction="forward",
         statements=(
-            ('DROP TABLE IF EXISTS "t_A", "t_L" CASCADE', ()),
-            ('CREATE TABLE "t_A" (id int PRIMARY KEY, mz text, lk int, tx text)', ()),
-            ('CREATE TABLE "t_L" (id int PRIMARY KEY)', ()),
-            *_TEXT_ROWS,
+            _Drop(("t_A", "t_L")),
+            _Create(
+                "t_A",
+                {"id": "int", "mz": "text", "lk": "int", "tx": "text"},
+                primary_key="id",
+            ),
+            _Create("t_L", {"id": "int"}, primary_key="id"),
+            _Insert("t_A", _TEXT_ROWS_A, columns=("id", "mz", "lk", "tx")),
+            _Insert("t_L", _TEXT_ROWS_L, columns=("id",)),
         ),
         nodes=(_A, _L_NODE),
         edges=(
@@ -628,10 +678,15 @@ _MIXED_SPECS: Final[tuple[_Mixed, ...]] = (
         note="mixed:backward:text-producer",
         direction="backward",
         statements=(
-            ('DROP TABLE IF EXISTS "t_A", "t_L" CASCADE', ()),
-            ('CREATE TABLE "t_A" (id int PRIMARY KEY, mx text, al int, tb text)', ()),
-            ('CREATE TABLE "t_L" (id int PRIMARY KEY)', ()),
-            *_TEXT_ROWS,
+            _Drop(("t_A", "t_L")),
+            _Create(
+                "t_A",
+                {"id": "int", "mx": "text", "al": "int", "tb": "text"},
+                primary_key="id",
+            ),
+            _Create("t_L", {"id": "int"}, primary_key="id"),
+            _Insert("t_A", _TEXT_ROWS_A, columns=("id", "mx", "al", "tb")),
+            _Insert("t_L", _TEXT_ROWS_L, columns=("id",)),
         ),
         nodes=(_A, _L_NODE),
         edges=(
@@ -651,11 +706,11 @@ _MIXED_SPECS: Final[tuple[_Mixed, ...]] = (
         note="mixed:forward:int-producer",
         direction="forward",
         statements=(
-            ('DROP TABLE IF EXISTS "t_A", "t_B" CASCADE', ()),
-            ('CREATE TABLE "t_A" (id int PRIMARY KEY, mz int)', ()),
-            ('CREATE TABLE "t_B" (code text PRIMARY KEY, a_id int)', ()),
-            ('INSERT INTO "t_A" VALUES (1, 7), (5, NULL)', ()),
-            ("INSERT INTO \"t_B\" VALUES ('7', 5), ('07', NULL)", ()),
+            _Drop(("t_A", "t_B")),
+            _Create("t_A", {"id": "int", "mz": "int"}, primary_key="id"),
+            _Create("t_B", {"code": "text", "a_id": "int"}, primary_key="code"),
+            _Insert("t_A", _INT_ROWS_A, columns=("id", "mz")),
+            _Insert("t_B", _INT_ROWS_B, columns=("code", "a_id")),
         ),
         nodes=(_A, _NODES["B"]),
         edges=(
@@ -673,11 +728,11 @@ _MIXED_SPECS: Final[tuple[_Mixed, ...]] = (
         note="mixed:backward:int-producer",
         direction="backward",
         statements=(
-            ('DROP TABLE IF EXISTS "t_A", "t_B" CASCADE', ()),
-            ('CREATE TABLE "t_A" (id int PRIMARY KEY, bx int)', ()),
-            ('CREATE TABLE "t_B" (code text PRIMARY KEY, a_id int)', ()),
-            ('INSERT INTO "t_A" VALUES (1, 7), (5, NULL)', ()),
-            ("INSERT INTO \"t_B\" VALUES ('7', 5), ('07', NULL)", ()),
+            _Drop(("t_A", "t_B")),
+            _Create("t_A", {"id": "int", "bx": "int"}, primary_key="id"),
+            _Create("t_B", {"code": "text", "a_id": "int"}, primary_key="code"),
+            _Insert("t_A", _INT_ROWS_A, columns=("id", "bx")),
+            _Insert("t_B", _INT_ROWS_B, columns=("code", "a_id")),
         ),
         nodes=(_A, _NODES["B"]),
         edges=(

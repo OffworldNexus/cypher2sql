@@ -26,6 +26,7 @@ from cypher2sql import (
     Limits,
     Node,
     Schema,
+    SQLQuery,
     UnsupportedCypherError,
 )
 from tests import ddl
@@ -54,10 +55,10 @@ from tests._walk_matrix import (
     PLAN_DDL,
     PLAN_SCHEMA,
     Case,
-    explain_nodes,
+    apply_statements,
 )
 from tests.conftest import PostgresCluster, fresh_database
-from tests.helpers import snapshot
+from tests.helpers import plan_nodes, snapshot
 
 # ---------------------------------------------------------------- the recursive tier
 
@@ -525,10 +526,9 @@ def test_a_depth_three_walk_is_one_materialized_cte_semi_joined_once(
     recursive CTE read the target's alias, so it could only be evaluated inside a subquery per
     row; `Actual Loops` proves PostgreSQL runs it exactly once over 600 candidate rows.
     """
-    db.execute(PLAN_DDL)
+    apply_statements(db, PLAN_DDL)
     # `open_path_length` is 3 here, so `*` is a depth-1..3 walk rather than nine joins.
     query = PLAN_SCHEMA.to_sql("MATCH (a:Node {id: 1})-[:NEXT*]->(b:Node) RETURN b")
-
     assert query.sql.count("WITH RECURSIVE") == 1
     assert query.sql.count(HOISTED_WALK) == 1, "one recursive CTE body, materialized"
     assert query.sql.count(HOISTED_ANCHOR) == 1, "one anchor entry"
@@ -543,12 +543,69 @@ def test_a_depth_three_walk_is_one_materialized_cte_semi_joined_once(
     assert row is not None
     document = cast(list[Mapping[str, Any]], row[0])[0]
     unions = [
-        node for node in explain_nodes(document["Plan"]) if node["Node Type"] == "Recursive Union"
+        node for node in plan_nodes(document["Plan"]) if node["Node Type"] == "Recursive Union"
     ]
     assert len(unions) == 1, "one walk, one recursive union"
     assert unions[0]["Actual Loops"] == 1, "the walk is evaluated once, not once per candidate"
 
     assert keys(db, query) == [(2,), (3,), (4,)]
+
+
+def _recursive_unions(
+    db: psycopg.Connection[tuple[object, ...]], query: SQLQuery
+) -> list[tuple[Mapping[str, Any], bool]]:
+    """Each `Recursive Union` in the query's plan, and whether a subplan encloses it.
+
+    `EXPLAIN` marks the node that opens an `EXISTS` body with a `SubPlan` parent relationship, so an
+    enclosed union is the correlated shape PostgreSQL runs once per candidate row; a statement-level
+    hoisted walk has no such ancestor and reports one loop.
+    """
+    row = db.execute(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + query.sql, query.params
+    ).fetchone()
+    assert row is not None
+    document = cast(list[Mapping[str, Any]], row[0])[0]
+    found: list[tuple[Mapping[str, Any], bool]] = []
+
+    def walk(node: Mapping[str, Any], enclosed: bool) -> None:
+        if node["Node Type"] == "Recursive Union":
+            found.append((node, enclosed))
+        # A CTE of its own is a `InitPlan`/`CTE …` entry; an `EXISTS` body is a `SubPlan`.
+        inside = enclosed or node.get("Parent Relationship") == "SubPlan"
+        for child in node.get("Plans", ()):
+            walk(child, inside)
+
+    walk(document["Plan"], False)
+    return found
+
+
+def test_a_hoisted_walk_runs_once_and_an_inline_one_per_candidate(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """The two fixed shapes behind the plan-IR `WalkSource`/`WalkIn` split.
+
+    A walk whose right end is the returned node hoists to the statement's `WITH RECURSIVE`: its
+    anchor is a `AS NOT MATERIALIZED` entry, and the recursive union runs once (`Actual Loops` =
+    1) with no enclosing `EXISTS`. Returning the walk's own left end leaves it inline instead: no
+    anchor entry, and the union sits under a subplan and runs once per candidate row. The anchor
+    is the one SQL-text marker; the shape is the server's plan, never a re-derivation of our SQL.
+    """
+    apply_statements(db, PLAN_DDL)
+    hoisted = PLAN_SCHEMA.to_sql("MATCH (a:Node {id: 1})-[:NEXT*]->(b:Node) RETURN b")
+    inline = PLAN_SCHEMA.to_sql("MATCH (p:Node)-[:NEXT*]->(q:Node) RETURN p")
+    assert HOISTED_ANCHOR in hoisted.sql
+    assert HOISTED_ANCHOR not in inline.sql
+    assert keys(db, hoisted) == [(2,), (3,), (4,)]
+
+    hoisted_unions = _recursive_unions(db, hoisted)
+    assert len(hoisted_unions) == 1, "one walk, one recursive union"
+    assert hoisted_unions[0][0]["Actual Loops"] == 1, "a hoisted walk runs once"
+    assert not hoisted_unions[0][1], "a hoisted walk has no enclosing EXISTS"
+
+    inline_unions = _recursive_unions(db, inline)
+    assert len(inline_unions) == 1, "one walk, one recursive union"
+    assert inline_unions[0][0]["Actual Loops"] > 1, "an inline walk runs once per candidate row"
+    assert inline_unions[0][1], "an inline walk sits inside the EXISTS testing each candidate"
 
 
 def test_a_walk_whose_start_is_bound_by_another_path_is_not_hoisted(
@@ -567,6 +624,10 @@ def test_a_walk_whose_start_is_bound_by_another_path_is_not_hoisted(
 
     assert "WITH RECURSIVE" in query.sql
     assert HOISTED_ANCHOR not in query.sql, "a predicate's walk has no anchor entry to read"
+    unions = _recursive_unions(shop, query)
+    assert len(unions) == 1, "one walk, one recursive union"
+    assert unions[0][0]["Actual Loops"] > 1, "a predicate's walk runs per candidate row"
+    assert unions[0][1], "a predicate's walk sits inside the EXISTS testing each candidate"
     assert keys(shop, query) == [("LAMP",), ("MUG",)]
 
 
@@ -595,22 +656,6 @@ def test_the_differential_covers_every_documented_hazard() -> None:
         ("hoisted", HOISTED_CASES),
     ):
         assert traits.count(trait) >= least, f"too few {trait!r} cases"
-
-
-def test_every_hoisted_case_is_what_its_emitted_sql_says() -> None:
-    """The `hoisted` trait is read off the SQL, so a planner that stops hoisting fails here.
-
-    The shape is one `AS NOT MATERIALIZED` anchor entry and one `AS MATERIALIZED` walk. This test
-    compares the trait with the SQL of every case rather than trusting the generator: a change
-    that silently drops the hoist changes one and not the other, and the case is named.
-    """
-    hoisted = 0
-    for case in CASES:
-        sql = case.schema.to_sql(case.cypher, case.params).sql
-        emitted = HOISTED_ANCHOR in sql and HOISTED_WALK in sql
-        assert ("hoisted" in case.traits) == emitted, case.note
-        hoisted += emitted
-    assert hoisted >= HOISTED_CASES
 
 
 def test_the_matrix_reaches_a_typed_walk_in_both_tiers() -> None:
@@ -648,8 +693,7 @@ def test_a_randomized_walk_matches_its_trail_enumeration(
     differential: psycopg.Connection[tuple[object, ...]], case: Case
 ) -> None:
     """The emitted query's exact key set equals the brute-force enumeration of the same rows."""
-    for statement, params in case.statements:
-        differential.execute(statement, params)
+    apply_statements(differential, case.statements)
     query = case.schema.to_sql(case.cypher, case.params)
     rows = differential.execute(query.sql, query.params).fetchall()
     assert sorted(rows) == list(case.expected), f"{case.note}: {case.cypher}"
@@ -691,8 +735,7 @@ def test_a_mixed_declaration_walk_matches_its_code_point_enumeration(
     column produced is not the node an integer column renders as `'1'`: the step out of the
     intermediate label returns only the keys that enumeration reaches.
     """
-    for statement, params in case.statements:
-        differential.execute(statement, params)
+    apply_statements(differential, case.statements)
     query = case.schema.to_sql(case.cypher, case.params)
     rows = differential.execute(query.sql, query.params).fetchall()
     assert sorted(rows) == list(case.expected), f"{case.note}: {case.cypher}"
