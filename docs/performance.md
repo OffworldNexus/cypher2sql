@@ -14,7 +14,7 @@ Six shop query shapes and a one-time load, measured on identical rows on both en
 
 All figures are milliseconds as p50 / p95 over 25 timed runs; lower is better.
 
-| Shape (rows) | PostgreSQL end-to-end (ms, p50/p95) | Neo4j end-to-end (ms, p50/p95) |
+| Shape | PostgreSQL (ms) | Neo4j (ms) |
 |---|---|---|
 | 1. Single hop (400) | 1.027 / 1.294 | 8.712 / 9.770 |
 | 2. Join-table hop (1) | 0.813 / 1.153 | 2.705 / 3.619 |

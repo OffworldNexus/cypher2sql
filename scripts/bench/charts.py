@@ -12,6 +12,14 @@ samples do not reproduce), the marker and the annotation come from the p50, and 
 clock, the environment or a hash order. The same report therefore produces byte-identical SVG,
 which `tests/test_charts.py` asserts against the committed files.
 
+The layout is phone-first. Every figure is one 380-unit viewBox drawn at roughly 330 px on a
+390 px screen, body text is 13 units (13 * 330 / 380 = 11.3 rendered pixels), and each read row
+names the shape in the left gutter and tags its boxes `PG` / `Neo4j` in the right column instead
+of printing their p50s: six rows of numbers on top of the boxes were unreadable at that width.
+The exact figures live in the performance page's table and in the per-shape charts, which keep
+their labels. `tests/test_charts.py` checks the type scale and every pairwise text gap at the
+rendered width.
+
 Boxes are Tukey's: q1/q3 are `scripts.bench.stats.percentile` at 0.25/0.75, the whiskers are the
 most extreme sample within 1.5 IQR of each quartile, and anything further out is drawn as a point.
 Three ingest samples are enough: the fences then cover the whole range, so the whiskers collapse
@@ -25,7 +33,7 @@ import math
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 from xml.sax.saxutils import escape
 
 from scripts.bench.chartdata import (
@@ -53,14 +61,24 @@ __all__ = ["box_stats", "build_svgs", "headline", "load_report", "main", "ratios
 REPO: Final = Path(__file__).resolve().parents[2]
 DEFAULT_OUT: Final = REPO / "docs" / "assets" / "charts"
 
-WIDTH: Final = 420
-PLOT_LEFT: Final = 96
-PLOT_RIGHT: Final = 404
-GUTTER_RIGHT: Final = 88
-#: The combined figure is one 390x844 first screen: 6 read rows at 30 units plus the 2 ingest
-#: rows keep the whole thing at 351 units, so the ingest panel is never below the fold.
+#: A 380-unit viewBox rendered at 330 px: every text size renders at 330/380 of its units.
+WIDTH: Final = 380
+MARGIN: Final = 6
+#: The left gutter ends the shape name; the plot starts one gap later, and the right column holds
+#: one short engine tag or p50 value per box, right-aligned so a long number never leaves the frame.
+GUTTER_RIGHT: Final = 152
+PLOT_LEFT: Final = 158
+PLOT_RIGHT: Final = 310
+
+BODY: Final = 13
+HEADING: Final = 14
+
+#: The combined figure is one 390x844 first screen: 6 read rows plus the 2 ingest rows keep the
+#: whole thing at 360 units, so the ingest panel is never below the fold.
 ROW_HEIGHT: Final = 30
 BOX_HEIGHT: Final = 10
+#: Two boxes per read row sit this far above and below the row's centre line.
+BOX_SPREAD: Final = 7.0
 #: A tight interquartile range must still read as a box, never as a single tick.
 MIN_BOX_WIDTH: Final = 6.0
 
@@ -72,6 +90,9 @@ RULE: Final = "#eef2f7"
 COLOURS: Final[Mapping[str, str]] = {"postgres": "#1d4ed8", "neo4j": "#c2410c"}
 TAGS: Final[Mapping[str, str]] = {"postgres": "PG", "neo4j": "Neo4j"}
 LABELS: Final[Mapping[str, str]] = {"postgres": "PostgreSQL", "neo4j": "Neo4j"}
+
+#: What a read row writes beside each box: its engine tag, or (in the other panels) its p50.
+LabelMode = Literal["engine", "value"]
 
 
 # --- SVG -------------------------------------------------------------------------------------
@@ -104,16 +125,16 @@ def _combined(report: Report) -> str:
     low_ingest, high_ingest, ticks_ingest = _domain(ingest_values)
 
     lines: list[str] = [
-        _text_element(8, 15, "Read queries, end-to-end", size=13, weight="600", fill=TEXT)
+        _text_element(MARGIN, 16, "Read queries, end-to-end", size=HEADING, weight="600", fill=TEXT)
     ]
     rows_top = 24.0
     rows_bottom = rows_top + len(shapes) * ROW_HEIGHT
     lines.extend(_grid(ticks, rows_top, rows_bottom, low, high))
     for index, shape in enumerate(shapes):
         centre = rows_top + index * ROW_HEIGHT + ROW_HEIGHT / 2
-        label = f"{shape.kind}. {_short_name(shape.name)}"
+        label = _left_label(f"{shape.kind}. {_short_name(shape.name)}")
         lines.append(
-            _text_element(GUTTER_RIGHT, centre + 4, label, size=11, fill=TEXT, anchor="end")
+            _text_element(GUTTER_RIGHT, centre + 4, label, size=BODY, fill=TEXT, anchor="end")
         )
         lines.extend(
             _boxes(
@@ -122,6 +143,7 @@ def _combined(report: Report) -> str:
                 low,
                 high,
                 "ms",
+                labels="engine",
             )
         )
         if index:
@@ -131,21 +153,26 @@ def _combined(report: Report) -> str:
             _axis(ticks, rows_bottom + 13, low, high),
             _text_element(
                 (PLOT_LEFT + PLOT_RIGHT) / 2,
-                rows_bottom + 27,
+                rows_bottom + 30,
                 "ms, log scale — lower is better",
-                size=11,
+                size=BODY,
                 fill=MUTED,
                 anchor="middle",
             ),
         ]
     )
-    panel_b_title = rows_bottom + 42
+    panel_b_title = rows_bottom + 48
     lines.append(
         _text_element(
-            8, panel_b_title, "One-time ingest: raw load", size=13, weight="600", fill=TEXT
+            MARGIN,
+            panel_b_title,
+            "One-time ingest: raw load",
+            size=HEADING,
+            weight="600",
+            fill=TEXT,
         )
     )
-    ingest_top = rows_bottom + 53
+    ingest_top = rows_bottom + 58
     ingest_bottom = ingest_top + 2 * ROW_HEIGHT
     lines.extend(_grid(ticks_ingest, ingest_top, ingest_bottom, low_ingest, high_ingest))
     ingest_rows = (
@@ -155,9 +182,9 @@ def _combined(report: Report) -> str:
     for index, (label, boxes) in enumerate(ingest_rows):
         centre = ingest_top + index * ROW_HEIGHT + ROW_HEIGHT / 2
         lines.append(
-            _text_element(GUTTER_RIGHT, centre + 4, label, size=11, fill=TEXT, anchor="end")
+            _text_element(GUTTER_RIGHT, centre + 4, label, size=BODY, fill=TEXT, anchor="end")
         )
-        lines.extend(_boxes(boxes, centre, low_ingest, high_ingest, "s"))
+        lines.extend(_boxes(boxes, centre, low_ingest, high_ingest, "s", labels="value"))
         if index:
             lines.append(_rule(ingest_top + index * ROW_HEIGHT))
     lines.extend(
@@ -165,23 +192,25 @@ def _combined(report: Report) -> str:
             _axis(ticks_ingest, ingest_bottom + 13, low_ingest, high_ingest),
             _text_element(
                 (PLOT_LEFT + PLOT_RIGHT) / 2,
-                ingest_bottom + 27,
+                ingest_bottom + 30,
                 "s, log scale — lower is better",
-                size=11,
+                size=BODY,
                 fill=MUTED,
                 anchor="middle",
             ),
         ]
     )
-    height = int(ingest_bottom + 34)
+    height = int(ingest_bottom + 38)
     names = "; ".join(f"{shape.kind}. {shape.name}" for shape in shapes)
     return _svg(
         height,
         "cypher2sql vs Neo4j: read queries and one-time ingest",
         "Horizontal box plots on a log scale, lower is better. Panel A times six read query "
-        "shapes end to end on both engines, in milliseconds; panel B times the raw ingest of the "
-        "same rows, in seconds. Box: middle 50% of the timed runs, thick line: p50, whiskers: "
-        f"1.5 IQR, dots: outliers. Shapes: {names}.",
+        "shapes end to end on both engines, in milliseconds, and tags each box with its engine; "
+        "panel B times the raw ingest of the same rows, in seconds, and prints each raw median. "
+        "Box: middle 50% of the timed runs, thick line: p50, whiskers: "
+        "1.5 IQR, dots: outliers. A cancelled run has no p50: its ceiling is marked at the right "
+        f"edge of its row. Shapes: {names}.",
         lines,
     )
 
@@ -209,11 +238,20 @@ def _shape_svg(shape: Shape) -> str:
         name, cancelled = _cancelled_side(shape)
         annotation = f"{name}: > {cancelled.ceiling_ms:g} ms (lower bound)"
         description = f"No ratio: {name} cancelled every run at {cancelled.ceiling_ms:g} ms."
+    short, _, subtitle = shape.name.partition(":")
     lines: list[str] = [
-        _text_element(8, 16, f"{shape.kind}. {shape.name}", size=13, weight="600", fill=TEXT),
-        _text_element(PLOT_RIGHT, 36, annotation, size=12, weight="600", fill=TEXT, anchor="end"),
+        _text_element(
+            MARGIN, 17, f"{shape.kind}. {short.strip()}", size=HEADING, weight="600", fill=TEXT
+        ),
     ]
-    rows_top = 60.0
+    if subtitle.strip():
+        lines.append(_text_element(MARGIN, 37, subtitle.strip(), size=BODY, fill=MUTED))
+    lines.append(
+        _text_element(
+            WIDTH - MARGIN, 54, annotation, size=BODY, weight="600", fill=TEXT, anchor="end"
+        )
+    )
+    rows_top = 78.0
     rows_bottom = rows_top + 2 * ROW_HEIGHT
     lines.extend(_grid(ticks, rows_top, rows_bottom, low, high))
     if theirs is not None:
@@ -228,7 +266,7 @@ def _shape_svg(shape: Shape) -> str:
                 _clamped_anchor_x(reference, "1x = Neo4j"),
                 rows_top - 8,
                 "1x = Neo4j",
-                size=11,
+                size=BODY,
                 fill=MUTED,
                 anchor=_edge_anchor(reference),
             )
@@ -242,27 +280,27 @@ def _shape_svg(shape: Shape) -> str:
                 GUTTER_RIGHT,
                 centre + 4,
                 LABELS[engine],
-                size=11,
+                size=BODY,
                 fill=TEXT,
                 anchor="end",
             )
         )
-        lines.extend(_boxes([(timing, engine)], centre, low, high, "ms"))
+        lines.extend(_boxes([(timing, engine)], centre, low, high, "ms", labels="value"))
     lines.extend(
         [
             _axis(ticks, rows_bottom + 13, low, high),
             _text_element(
                 (PLOT_LEFT + PLOT_RIGHT) / 2,
-                rows_bottom + 27,
+                rows_bottom + 30,
                 "ms, log scale — lower is better",
-                size=11,
+                size=BODY,
                 fill=MUTED,
                 anchor="middle",
             ),
         ]
     )
     return _svg(
-        int(rows_bottom + 35),
+        int(rows_bottom + 40),
         f"{shape.kind}. {shape.name}: PostgreSQL vs Neo4j",
         "Horizontal box plots of the end-to-end timed runs on a log scale, lower is better. Box: "
         "middle 50%, thick line: p50, whiskers: 1.5 IQR, dots: outliers. " + description,
@@ -286,19 +324,32 @@ def _boxes(
     low: float,
     high: float,
     unit: str,
+    *,
+    labels: LabelMode,
 ) -> list[str]:
-    """Draw a category's boxes side by side: one box centred, two offset above and below it."""
+    """Draw a category's boxes side by side: one box centred, two offset above and below it.
+
+    The right-hand column follows the boxes, one line each, stacked with equal gaps inside the
+    row so two engine tags never touch each other or the row above.
+    """
     if len(boxes) == 1:
         centres = [centre]
     else:
         # A 30-unit row holds two 10-unit boxes and two baselines 14 units apart.
-        spread = 7.0
-        step = 2 * spread / (len(boxes) - 1)
-        centres = [centre - spread + index * step for index in range(len(boxes))]
+        step = 2 * BOX_SPREAD / (len(boxes) - 1)
+        centres = [centre - BOX_SPREAD + index * step for index in range(len(boxes))]
+    offsets = _stacked_baselines(len(boxes))
     return [
-        _box_group(timing, engine, middle, low, high, unit)
-        for (timing, engine), middle in zip(boxes, centres, strict=True)
+        _box_group(timing, engine, middle, low, high, unit, labels, centre + offset)
+        for (timing, engine), middle, offset in zip(boxes, centres, offsets, strict=True)
     ]
+
+
+def _stacked_baselines(count: int) -> tuple[float, ...]:
+    """Baseline offsets from a row's centre that stack `count` body lines with equal gaps."""
+    gap = (ROW_HEIGHT - count * BODY) / (count + 1)
+    first = -ROW_HEIGHT / 2 + gap + 0.8 * BODY
+    return tuple(first + (BODY + gap) * index for index in range(count))
 
 
 def _box_group(
@@ -308,11 +359,13 @@ def _box_group(
     low: float,
     high: float,
     unit: str,
+    labels: LabelMode,
+    label_y: float,
 ) -> str:
     if isinstance(timing, Measurement):
         measurement = timing
     elif timing.finished is None:
-        return _cancelled_group(timing, engine, centre, low, high)
+        return _cancelled_group(timing, engine, centre, low, high, label_y)
     else:
         measurement = timing.finished
     samples = measurement.samples
@@ -323,8 +376,6 @@ def _box_group(
     x1 = _x(box.q1, low, high)
     x3 = _x(box.q3, low, high)
     width = max(x3 - x1, MIN_BOX_WIDTH)
-    tag = TAGS[engine]
-    tag_x = x1 - 6
     attributes = " ".join(
         [
             f'data-engine="{engine}"',
@@ -366,25 +417,34 @@ def _box_group(
             f'<circle class="outlier" cx="{_num(_x(value, low, high))}" cy="{cy}" r="2" '
             f'fill="{colour}" fill-opacity="0.85"/>'
         )
-    if tag_x - _text_width(tag) >= PLOT_LEFT:
-        parts.append(
-            _text_element(tag_x, centre + 4, tag, size=11, weight="600", fill=colour, anchor="end")
+    text, fill, weight = _right_text(measurement, engine, unit, labels)
+    parts.append(
+        _text_element(
+            WIDTH - MARGIN, label_y, text, size=BODY, fill=fill, weight=weight, anchor="end"
         )
-    else:
-        parts.append(_text_element(x1, top - 4, tag, size=11, weight="600", fill=colour))
-    label = _value_label(p50, unit)
-    label_x = max(x3, _x(box.whisker_high, low, high)) + 6
-    if label_x + _text_width(label) > WIDTH - 4:
-        parts.append(_text_element(WIDTH - 4, centre + 4, label, size=11, fill=TEXT, anchor="end"))
-    else:
-        parts.append(_text_element(label_x, centre + 4, label, size=11, fill=TEXT))
+    )
     parts.append("</g>")
     return "".join(parts)
 
 
-def _cancelled_group(timing: Cancelled, engine: str, centre: float, low: float, high: float) -> str:
+def _right_text(
+    measurement: Measurement, engine: str, unit: str, labels: LabelMode
+) -> tuple[str, str, str]:
+    """The right column's text and its style: an engine tag, or the box's p50 in axis units."""
+    if labels == "engine":
+        return TAGS[engine], COLOURS[engine], "600"
+    return _value_label(measurement.p50, unit), TEXT, "400"
+
+
+def _cancelled_group(
+    timing: Cancelled,
+    engine: str,
+    centre: float,
+    low: float,
+    high: float,
+    label_y: float,
+) -> str:
     x = min(_x(timing.ceiling_ms, low, high), PLOT_RIGHT)
-    label = f"> {timing.ceiling_ms:g} ms (lower bound)"
     attributes = " ".join(
         [
             f'data-engine="{engine}"',
@@ -399,10 +459,18 @@ def _cancelled_group(timing: Cancelled, engine: str, centre: float, low: float, 
         f'y2="{_num(centre + 6)}" stroke="{COLOURS[engine]}" stroke-width="2" '
         'stroke-dasharray="2 2"/>',
     ]
-    if x - 5 - _text_width(label) >= 2:
-        parts.append(_text_element(x - 5, centre + 4, label, size=11, fill=TEXT, anchor="end"))
-    else:
-        parts.append(_text_element(x + 5, centre + 4, label, size=11, fill=TEXT))
+    # The shape's annotation (or the panel's own title) explains the bound; in the row itself the
+    # ceiling sits on the box's line inside the plot, so it never lands on a neighbouring box.
+    parts.append(
+        _text_element(
+            PLOT_RIGHT - 2,
+            label_y,
+            f"> {timing.ceiling_ms:g} ms",
+            size=BODY,
+            fill=TEXT,
+            anchor="end",
+        )
+    )
     parts.append("</g>")
     return "".join(parts)
 
@@ -424,7 +492,7 @@ def _axis(ticks: Sequence[float], baseline: float, low: float, high: float) -> s
                 _x(tick, low, high),
                 baseline,
                 _tick_label(tick),
-                size=11,
+                size=BODY,
                 fill=MUTED,
                 anchor="middle",
             )
@@ -435,7 +503,7 @@ def _axis(ticks: Sequence[float], baseline: float, low: float, high: float) -> s
 
 def _rule(y: float) -> str:
     return (
-        f'<line class="rule" x1="8" y1="{_num(y)}" x2="{PLOT_RIGHT}" y2="{_num(y)}" '
+        f'<line class="rule" x1="{MARGIN}" y1="{_num(y)}" x2="{PLOT_RIGHT}" y2="{_num(y)}" '
         f'stroke="{RULE}" stroke-width="1"/>'
     )
 
@@ -465,7 +533,7 @@ def _text_element(
     )
 
 
-def _text_width(text: str, size: float = 11.0) -> float:
+def _text_width(text: str, size: float = BODY) -> float:
     """A deliberately generous width estimate: labels must stay inside the viewBox."""
     return len(text) * size * 0.62
 
@@ -534,6 +602,16 @@ def _num(value: float) -> str:
 def _short_name(name: str) -> str:
     """The part of a shape name before its colon: fits the gutter, the full name stays in title."""
     return name.split(":", 1)[0].strip()
+
+
+def _left_label(text: str) -> str:
+    """A row's name, shortened with an ellipsis rather than spilling out of the label gutter."""
+    limit = GUTTER_RIGHT - MARGIN
+    if _text_width(text) <= limit:
+        return text
+    while text and _text_width(f"{text}…") > limit:
+        text = text[:-1]
+    return f"{text}…"
 
 
 def _edge_anchor(x: float) -> str:

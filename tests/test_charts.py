@@ -13,9 +13,10 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import combinations
 from pathlib import Path
 from typing import Any, Final
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, unescape
 
 import pytest
 
@@ -213,7 +214,7 @@ def test_boxes_match_the_raw_samples(report_path: Path, tmp_path: Path) -> None:
             else:
                 assert group.kind == "cancelled"
                 assert group.attributes["data-ceiling-ms"] == "15000.0"
-                assert escape("> 15000 ms (lower bound)") in group.body
+                assert escape("> 15000 ms") in group.body
 
     ingest = _ingest_boxes(combined)
     _assert_box(ingest["postgres"], PG_RAW_SECONDS, "s", label="ingest PG")
@@ -315,9 +316,9 @@ def test_each_shape_has_its_own_file_and_combined_names_all_six(
     assert 'class="cancelled"' in combined
 
     # One 390x844 first screen: the ingest panel must not sit below the fold.
-    view_box = re.search(r'viewBox="0 0 420 (\d+)"', combined)
+    view_box = re.search(r'viewBox="0 0 (\d+) (\d+)"', combined)
     assert view_box is not None
-    height = int(view_box.group(1))
+    height = int(view_box.group(2))
     assert height <= 360, f"combined.svg is {height} units tall; a 390x844 first screen fits 360"
 
     # Panel A is milliseconds, panel B is seconds: each axis says which, once.
@@ -605,24 +606,43 @@ def _table_blocks(lines: Sequence[str]) -> list[list[str]]:
     return blocks
 
 
+def _cells(row: str) -> list[str]:
+    return [cell.strip() for cell in row.strip().strip("|").split("|")]
+
+
 def _column_count(row: str) -> int:
-    return len(row.strip().strip("|").split("|"))
+    return len(_cells(row))
+
+
+def _engine_columns(header: str) -> tuple[int, int] | None:
+    """A table header's PostgreSQL and Neo4j value columns, or None for any other table."""
+    cells = _cells(header)
+    postgres = next((index for index, cell in enumerate(cells) if "PostgreSQL" in cell), None)
+    neo4j = next((index for index, cell in enumerate(cells) if "Neo4j" in cell), None)
+    if postgres is None or neo4j is None:
+        return None
+    return postgres, neo4j
 
 
 def test_the_performance_table_matches_the_artifact() -> None:
     report = _require_report()
-    blocks = [
+    tables = [
         block
         for block in _table_blocks(PERFORMANCE.read_text(encoding="utf-8").splitlines())
-        if "PostgreSQL end-to-end" in block[0]
+        if _engine_columns(block[0]) is not None
     ]
-    assert len(blocks) == 1, "docs/performance.md must hold exactly one end-to-end table"
+    assert len(tables) == 1, "docs/performance.md must hold exactly one PostgreSQL vs Neo4j table"
 
+    table = tables[0]
+    columns = _engine_columns(table[0])
+    assert columns is not None
+    postgres_at, neo4j_at = columns
+    width = len(_cells(table[0]))
     rows: dict[int, tuple[str, str]] = {}
-    for line in blocks[0][2:]:
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        assert len(cells) == 3, f"unexpected row: {line}"
-        rows[int(cells[0].split(".", 1)[0])] = (cells[1], cells[2])
+    for line in table[2:]:
+        cells = _cells(line)
+        assert len(cells) == width, f"unexpected row: {line}"
+        rows[int(cells[0].split(".", 1)[0])] = (cells[postgres_at], cells[neo4j_at])
     assert sorted(rows) == [1, 2, 3, 4, 5, 6]
 
     stale: list[str] = []
@@ -698,3 +718,131 @@ def test_committed_charts_match_the_generator() -> None:
     assert [path.name for path in committed] == sorted(expected)
     for path in committed:
         assert path.read_bytes() == expected[path.name].encode("utf-8"), path.name
+
+
+# --- the phone layout: type scale, no collisions, no value labels in the read panel -------------
+
+PHONE_WIDTH: Final = 330.0
+MIN_RENDERED_FONT: Final = 10.0
+#: The generator's deterministic advance (`0.62 * font-size * characters`), applied to the real
+#: glyphs here so a label that only just fits is still caught.
+ADVANCE: Final = 0.62
+#: Boxes that merely touch are not a collision: the advance is an estimate, not a measurement.
+TOUCH: Final = 0.5
+
+_TEXT_ELEMENT: Final = re.compile(r"<text (?P<attrs>[^>]*)>(?P<content>[^<]*)</text>")
+_VIEWBOX: Final = re.compile(r'viewBox="0 0 (?P<width>[\d.]+) (?P<height>[\d.]+)"')
+
+
+@dataclass(frozen=True, slots=True)
+class TextBox:
+    """One `<text>` element as a bounding box at a rendered scale."""
+
+    content: str
+    size: float
+    left: float
+    right: float
+    top: float
+    bottom: float
+
+
+def _viewbox(svg: str) -> tuple[float, float]:
+    match = _VIEWBOX.search(svg)
+    assert match is not None, "the figure has no numeric viewBox"
+    return float(match.group("width")), float(match.group("height"))
+
+
+def _text_boxes(svg: str, scale: float) -> list[TextBox]:
+    """Every text element as a box, in viewBox units when `scale` is 1 and in pixels otherwise."""
+    boxes: list[TextBox] = []
+    for element in _TEXT_ELEMENT.finditer(svg):
+        attributes = dict(re.findall(r'([\w-]+)="([^"]*)"', element.group("attrs")))
+        content = unescape(element.group("content"))
+        size = float(attributes["font-size"])
+        width = ADVANCE * size * len(content) * scale
+        height = size * scale
+        x = float(attributes["x"]) * scale
+        y = float(attributes["y"]) * scale
+        match attributes.get("text-anchor", "start"):
+            case "start":
+                left = x
+            case "middle":
+                left = x - width / 2
+            case "end":
+                left = x - width
+            case anchor:
+                raise AssertionError(f"unknown text-anchor {anchor!r}")
+        boxes.append(
+            TextBox(
+                content=content,
+                size=size,
+                left=left,
+                right=left + width,
+                top=y - 0.8 * height,
+                bottom=y + 0.2 * height,
+            )
+        )
+    return boxes
+
+
+def test_every_committed_chart_has_phone_sized_text() -> None:
+    committed = sorted(CHARTS.glob("*.svg"))
+    assert {path.name for path in committed} == {"combined.svg", *BOX_FILES}, (
+        "expected the seven committed figures; run `python -m scripts.bench.charts`"
+    )
+    too_small: list[str] = []
+    for path in committed:
+        svg = path.read_text(encoding="utf-8")
+        width, _ = _viewbox(svg)
+        for box in _text_boxes(svg, 1.0):
+            rendered = box.size * PHONE_WIDTH / width
+            if rendered < MIN_RENDERED_FONT:
+                too_small.append(f"{path.name}: {box.content!r} renders at {rendered:.1f} px")
+    assert not too_small, (
+        f"text smaller than {MIN_RENDERED_FONT:.0f} px at a {PHONE_WIDTH:.0f} px phone width:\n  "
+        + "\n  ".join(too_small)
+    )
+
+
+@pytest.mark.parametrize("name", ["combined.svg", "shape-4.svg"])
+def test_no_two_text_boxes_collide_at_phone_width(name: str) -> None:
+    svg = (CHARTS / name).read_text(encoding="utf-8")
+    width, _ = _viewbox(svg)
+    boxes = _text_boxes(svg, PHONE_WIDTH / width)
+    collisions: list[str] = []
+    for first, second in combinations(boxes, 2):
+        across = min(first.right, second.right) - max(first.left, second.left)
+        down = min(first.bottom, second.bottom) - max(first.top, second.top)
+        if across > TOUCH and down > TOUCH:
+            collisions.append(f"{first.content!r} overlaps {second.content!r}")
+    assert not collisions, f"{name} at {PHONE_WIDTH:.0f} px:\n  " + "\n  ".join(collisions)
+
+
+def test_the_combined_read_panel_prints_no_p50_values() -> None:
+    report = _require_report()
+    svg = (CHARTS / "combined.svg").read_text(encoding="utf-8")
+    panel_a, panel_b = svg.split("One-time ingest", 1)
+    read_texts = [box.content for box in _text_boxes(panel_a, 1.0)]
+
+    leaked: list[str] = []
+    for shape in report.shapes:
+        for timing in (shape.postgres, shape.neo4j):
+            p50 = _finished_p50(timing)
+            if p50 is None:
+                continue
+            label = f"{p50 / 1_000:.3g} s" if p50 >= 1_000 else f"{p50:.3g} ms"
+            if label in read_texts:
+                leaked.append(f"shape {shape.kind}: {label}")
+    assert not leaked, (
+        "the read panel must not print p50 values at phone width; each box carries its engine "
+        f"tag instead, and the numbers live in the table: {leaked}"
+    )
+    assert not [text for text in read_texts if re.fullmatch(r"[\d.]+ ms", text)]
+    assert {"PG", "Neo4j"} <= set(read_texts), "every read box must still name its engine"
+
+    postgres, neo4j = chartdata.ingest_pair(report)
+    ingest_texts = [box.content for box in _text_boxes(panel_b, 1.0)]
+    for row in (postgres, neo4j):
+        assert f"{row.raw_seconds:.3g} s" in ingest_texts, (
+            f"the ingest panel must keep {row.engine}'s raw median; it only has two rows"
+        )
