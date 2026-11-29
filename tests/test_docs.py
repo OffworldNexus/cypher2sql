@@ -10,10 +10,10 @@ The contract (see "Executable docs" in `docs/design.md`):
 - a ```sql fence runs on the document's database through the harness connection (multi-statement
   is fine); a ```python fence `exec`s in the shared namespace with `PGHOST`/`PGUSER`/`PGDATABASE`
   pointing at that database, so the tutorial's own `psycopg.connect(autocommit=True)` is real;
-- a fence whose info string ends in `output` must equal the stdout of the preceding python fence
-  (trailing whitespace stripped); it belongs to that block's item, and an output fence that does
-  not directly follow a python fence is a harness error;
-- `python requires: py3.14` in the info string is skipped below Python 3.14 (and counted in a
+- a ```text title="output" fence must equal the stdout of the preceding python fence (trailing
+  whitespace stripped); it belongs to that block's item, and an output fence that does not
+  directly follow a python fence is a harness error;
+- `python {requires="py3.14"}` in the info string is skipped below Python 3.14 (and counted in a
   visible line, never silently) and executed like any other block on 3.14+;
 - `<!-- pending: #N -->` directly above a python fence covers that block and its output fence: it
   passes only while the block still raises or mismatches, and fails loudly the moment it starts
@@ -39,7 +39,15 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from tests._markdown import FENCE, Fence, HarnessError, fences
+from tests._markdown import (
+    FENCE,
+    Fence,
+    HarnessError,
+    Info,
+    fenced_lines,
+    fences,
+    parse_info,
+)
 
 if TYPE_CHECKING:
     from tests.conftest import DocumentDatabase
@@ -79,31 +87,31 @@ def _normalise(text: str) -> str:
     return "\n".join(line.rstrip() for line in text.splitlines()).rstrip("\n")
 
 
-def _parse_info(info: str, where: str) -> tuple[str, bool]:
-    """Split `python requires: py3.14` into the language and whether it needs 3.14."""
-    head, marker, tail = info.partition("requires:")
-    language = " ".join(head.split())
-    if not marker:
-        return language, False
-    if not language:
-        raise HarnessError(f"{where}: `requires:` needs a fence language before it")
-    requirements = [item.strip() for item in tail.split(",") if item.strip()]
+def _parse_fence_info(info: str, where: str) -> tuple[Info, bool]:
+    """The parsed info string and whether `{requires="py3.14"}` makes the block 3.14-only."""
+    parsed = parse_info(info, where)
+    requirement = parsed.value("requires")
+    if requirement is None:
+        return parsed, False
+    if not parsed.language:
+        raise HarnessError(f"{where}: `requires=` needs a fence language before it")
+    requirements = [item.strip() for item in requirement.split(",") if item.strip()]
     if not requirements:
         raise HarnessError(
-            f"{where}: `requires:` with no requirement (e.g. ```python requires: py3.14)"
+            f'{where}: `requires=` with no requirement (e.g. ```python {{requires="py3.14"}})'
         )
-    for requirement in requirements:
-        match = REQUIREMENT.match(requirement)
+    for item in requirements:
+        match = REQUIREMENT.match(item)
         if match is None or (int(match.group("major")), int(match.group("minor"))) != PYTHON_3_14:
             raise HarnessError(
-                f"{where}: unsupported fence requirement `{requirement}`; only `requires: py3.14`"
+                f'{where}: unsupported fence requirement `{item}`; only `{{requires="py3.14"}}`'
             )
-    return language, True
+    return parsed, True
 
 
 def _pending_markers(lines: Sequence[str], blocks: Sequence[Fence], path: Path) -> dict[int, int]:
     """Map the line index of each python fence to the issue of the pending marker above it."""
-    inside = {index for fence in blocks for index in range(fence.start, fence.end + 1)}
+    inside = fenced_lines(blocks)
     markers: dict[int, int] = {}
     for index, line in enumerate(lines):
         if index in inside:
@@ -120,11 +128,11 @@ def _pending_markers(lines: Sequence[str], blocks: Sequence[Fence], path: Path) 
             )
         fence = next((item for item in blocks if item.start == index + 1), None)
         info = fence.info if fence is not None else opening.group("info").strip()
-        language, _ = _parse_info(info, f"{path}:{index + 2}")
-        if language != "python":
+        parsed, _ = _parse_fence_info(info, f"{path}:{index + 2}")
+        if parsed.language != "python":
             raise HarnessError(
                 f"{where}: a pending marker must sit directly above a ```python fence, "
-                f"not ```{language}"
+                f"not ```{parsed.language}"
             )
         markers[index + 1] = int(match.group("number"))
     return markers
@@ -139,10 +147,11 @@ def parse_blocks(text: str, path: Path) -> tuple[Block, ...]:
     previous: int | None = None
     for fence in found:
         where = f"{path}:{fence.start + 1}"
-        language, requires_py314 = _parse_info(fence.info, where)
-        if language.endswith("output"):
+        parsed, requires_py314 = _parse_fence_info(fence.info, where)
+        language = parsed.language
+        if parsed.value("title") == "output":
             if requires_py314:
-                raise HarnessError(f"{where}: an output fence takes no `requires:`")
+                raise HarnessError(f'{where}: an output fence takes no `{{requires="py3.14"}}`')
             if previous is None:
                 raise HarnessError(f"{where}: output fence must follow a python fence")
             blocks[previous] = replace(blocks[previous], output=_normalise(fence.body))
@@ -150,7 +159,9 @@ def parse_blocks(text: str, path: Path) -> tuple[Block, ...]:
             continue
         previous = None  # only a python fence may carry the next output fence
         if requires_py314 and language != "python":
-            raise HarnessError(f"{where}: `requires:` is only valid on a ```python fence")
+            raise HarnessError(
+                f'{where}: `{{requires="py3.14"}}` is only valid on a ```python fence'
+            )
         if language not in ("sql", "python"):
             continue  # illustrative fence
         blocks.append(
@@ -327,7 +338,7 @@ def test_fence_info_strings_are_parsed() -> None:
     blocks = _parse(
         "```sql\nSELECT 1;\n```\n"
         "```python\nx = 1\n```\n"
-        "```python requires: py3.14\nx = 2\n```\n"
+        '```python {requires="py3.14"}\nx = 2\n```\n'
         "```text\nnot executed\n```\n"
     )
     assert [block.language for block in blocks] == ["sql", "python", "python"]
@@ -335,29 +346,82 @@ def test_fence_info_strings_are_parsed() -> None:
     assert [block.line for block in blocks] == [1, 4, 7]
 
 
+def test_a_bare_second_word_in_a_fence_info_string_is_a_harness_error() -> None:
+    """Zensical 0.1.4 silently drops such a fence and the headings after it (#48)."""
+    with pytest.raises(HarnessError, match=r"doc\.md:1: `output` is a bare word"):
+        _parse("```text output\nhi\n```\n")
+
+
+def test_an_unknown_fence_attribute_is_a_harness_error() -> None:
+    with pytest.raises(HarnessError, match=r"doc\.md:1: unknown fence attribute `provider`"):
+        _parse('```python provider="shop"\nx = 1\n```\n')
+
+
+def test_an_unsupported_fence_title_is_a_harness_error() -> None:
+    with pytest.raises(HarnessError, match=r"doc\.md:1: unsupported fence title `prose`"):
+        _parse('```text title="prose"\nhi\n```\n')
+
+
+def test_a_bare_requires_attribute_must_be_braced() -> None:
+    """The site build silently leaks a block with a bare attribute it does not know (#48)."""
+    with pytest.raises(HarnessError, match=r"doc\.md:1: `requires=\"...\"` must be braced"):
+        _parse('```python requires="py3.14"\nx = 1\n```\n')
+    with pytest.raises(HarnessError, match=r"doc\.md:1: the legacy `requires:` colon form is gone"):
+        _parse("```python requires: py3.14\nx = 1\n```\n")
+    assert _parse('```python {requires="py3.14"}\nx = 1\n```\n')[0].requires_py314
+
+
+def test_a_tilde_fence_is_a_harness_error() -> None:
+    """`~~~` is invisible to the backtick reader and leaks as raw text with exit 0 (#48)."""
+    with pytest.raises(HarnessError, match=r"doc\.md:1: tilde fences"):
+        _parse("~~~text output\nhi\n~~~\n")
+
+
+def test_tilde_lines_inside_a_backtick_fence_are_body_text() -> None:
+    """A fence body may contain `~~~` and `~~~python`; only a backtick line closes it."""
+    blocks = _parse("```python\nprint('x')\n~~~\n~~~python\n```\n")
+    assert len(blocks) == 1
+    assert blocks[0].language == "python"
+    assert "~~~\n~~~python" in blocks[0].body
+
+
+def test_every_documented_fence_info_string_is_valid() -> None:
+    """The site build silently loses a fence with a bad info string; fail by file:line (#48)."""
+    pages = [REPO / "README.md", *sorted((REPO / "docs").rglob("*.md"))]
+    for page in pages:
+        name = page.relative_to(REPO)
+        raw = page.read_text(encoding="utf-8").splitlines()
+        for fence in fences(raw, name):
+            parse_info(fence.info, f"{name}:{fence.start + 1}")
+
+
 def test_output_fence_pairs_with_the_preceding_python_block() -> None:
-    blocks = _parse("```python\nprint('hi')\n```\n```text output\nhi\n```\n")
+    blocks = _parse("```python\nprint('hi')\n```\n```text title=\"output\"\nhi\n```\n")
     assert len(blocks) == 1
     assert blocks[0].output == "hi"
 
 
 def test_output_fence_after_a_sql_fence_is_a_harness_error() -> None:
     with pytest.raises(HarnessError, match="output fence must follow a python fence"):
-        _parse("```sql\nSELECT 1;\n```\n```sql output\n1\n```\n")
+        _parse('```sql\nSELECT 1;\n```\n```sql title="output"\n1\n```\n')
 
 
 def test_output_fence_not_directly_after_python_is_a_harness_error() -> None:
     with pytest.raises(HarnessError, match="output fence must follow a python fence"):
-        _parse("```python\nprint('hi')\n```\n```text\nprose\n```\n```text output\nhi\n```\n")
+        _parse(
+            "```python\nprint('hi')\n```\n```text\nprose\n```\n```text title=\"output\"\nhi\n```\n"
+        )
 
 
 def test_output_fence_without_a_preceding_block_is_a_harness_error() -> None:
     with pytest.raises(HarnessError, match="output fence must follow a python fence"):
-        _parse("```text output\nhi\n```\n")
+        _parse('```text title="output"\nhi\n```\n')
 
 
 def test_pending_marker_covers_its_block_and_output_fence() -> None:
-    blocks = _parse("<!-- pending: #13 -->\n```python\nprint('x')\n```\n```text output\nx\n```\n")
+    blocks = _parse(
+        "<!-- pending: #13 -->\n```python\nprint('x')\n```\n```text title=\"output\"\nx\n```\n"
+    )
     assert len(blocks) == 1
     assert blocks[0].pending == 13
     assert blocks[0].output == "x"
@@ -375,7 +439,8 @@ def test_pending_marker_not_above_a_fence_is_a_harness_error() -> None:
 
 def test_pending_block_fails_loudly_once_it_passes() -> None:
     blocks = _parse(
-        "<!-- pending: #13 -->\n```python\nprint('x')\n```\n```text output\nx\n```\n"
+        "<!-- pending: #13 -->\n```python\nprint('x')\n```\n"
+        '```text title="output"\nx\n```\n'
         "<!-- pending: #14 -->\n```python\nprint('y')\n```\n"
     )
     working, silent = blocks
@@ -415,7 +480,7 @@ def test_run_block_fails_with_the_named_body_and_error() -> None:
 
 
 def test_pending_and_requires_combine_on_one_fence() -> None:
-    blocks = _parse("<!-- pending: #18 -->\n```python requires: py3.14\nx = 1\n```\n")
+    blocks = _parse('<!-- pending: #18 -->\n```python {requires="py3.14"}\nx = 1\n```\n')
     assert blocks[0].pending == 18
     assert blocks[0].requires_py314
 
@@ -427,26 +492,26 @@ def test_requires_html_comment_is_not_a_marker() -> None:
 
 
 def test_unverified_note_names_the_issue_and_the_interpreter() -> None:
-    block = _parse("<!-- pending: #18 -->\n```python requires: py3.14\nx = 1\n```\n")[0]
+    block = _parse('<!-- pending: #18 -->\n```python {requires="py3.14"}\nx = 1\n```\n')[0]
     assert unverified_note(block) == "pending #18 (requires 3.14, unverified on 3.13)"
 
 
 def test_requires_is_only_valid_on_a_python_fence() -> None:
     with pytest.raises(HarnessError, match="only valid on a ```python fence"):
-        _parse("```sql requires: py3.14\nSELECT 1;\n```\n")
+        _parse('```sql {requires="py3.14"}\nSELECT 1;\n```\n')
 
 
 def test_unknown_fence_requirement_is_a_harness_error() -> None:
     with pytest.raises(HarnessError, match="unsupported fence requirement"):
-        _parse("```python requires: py3.15\nx = 1\n```\n")
+        _parse('```python {requires="py3.15"}\nx = 1\n```\n')
 
 
 def test_requires_blocks_are_counted_for_the_skip_line() -> None:
     blocks = _parse(
         "```python\nprint('always')\n```\n"
-        "```python requires: py3.14\nx = 1\n```\n"
-        "```python requires: py3.14\ny = 2\n```\n"
-        "```text output\nnever printed\n```\n"
+        '```python {requires="py3.14"}\nx = 1\n```\n'
+        '```python {requires="py3.14"}\ny = 2\n```\n'
+        '```text title="output"\nnever printed\n```\n'
     )
     skipped = [block for block in blocks if is_skipped(block)]
     assert len(skipped) == (2 if sys.version_info < PYTHON_3_14 else 0)
@@ -457,7 +522,7 @@ def test_requires_blocks_are_counted_for_the_skip_line() -> None:
 def test_every_requires_py314_block_ran_on_python_3_14() -> None:
     """Deferred below 3.14 and executed (never skipped) on 3.14, in this same file run."""
     required = {block.id for block in BLOCKS if block.requires_py314}
-    assert required, "no ```python requires: py3.14``` block left in the documentation"
+    assert required, 'no ```python {requires="py3.14"} block left in the documentation'
     if sys.version_info < PYTHON_3_14:
         assert required & _EXECUTED == set()
         assert skip_message(len(required)).startswith(f"skipped {len(required)} ")
@@ -491,7 +556,7 @@ def test_pending_markers_scan_docs_and_readme(tmp_path: Path) -> None:
         "intro\n<!-- pending: #7 -->\n```python\nx = 1\n```\n", encoding="utf-8"
     )
     (docs / "nested" / "deep.md").write_text(
-        "<!-- pending: #9 -->\n```python requires: py3.14\ny = 2\n```\n", encoding="utf-8"
+        '<!-- pending: #9 -->\n```python {requires="py3.14"}\ny = 2\n```\n', encoding="utf-8"
     )
     (tmp_path / "README.md").write_text(
         "<!-- pending: #8 -->\n```python\nz = 3\n```\n", encoding="utf-8"
@@ -511,7 +576,7 @@ def test_pending_markers_ignore_what_the_harness_ignores(tmp_path: Path) -> None
         "prose <!-- pending: #7 --> mention\n"
         "```python\n# <!-- pending: #7 -->\n```\n"
         "<!-- pending: #7 -->\n"
-        "```text output\nx\n```\n",
+        '```text title="output"\nx\n```\n',
         encoding="utf-8",
     )
     assert tracker.pending_markers(tmp_path, 7) == []

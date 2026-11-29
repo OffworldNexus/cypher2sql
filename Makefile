@@ -1,5 +1,5 @@
 # Release steps (version bump, CHANGELOG, gates, wheel smoke) live in docs/release.md.
-.PHONY: check fmt lint types test tck check-py314
+.PHONY: check fmt lint types test tck check-py314 docs docs-check
 
 UV := uv run --frozen
 # 3.14 lives under `.cache/` (gitignored), next to the PostgreSQL cluster, not at the repo root.
@@ -24,7 +24,16 @@ test:
 tck:
 	$(UV) pytest -m tck
 
-# The docs contain `python requires: py3.14` blocks (t-strings); run them on 3.14, where the
+# The site is built from the same Markdown the harness executes. `tests/test_docs_site.py` runs
+# `zensical build --strict` itself, then proves no heading or fence was silently dropped, that
+# every link and anchor resolves, and that two consecutive builds are byte-identical.
+docs:
+	$(UV) zensical build --strict
+
+docs-check:
+	$(UV) pytest tests/test_docs_site.py
+
+# The docs contain `python {requires="py3.14"}` blocks (t-strings); run them on 3.14, where the
 # harness executes them instead of skipping them. The template tests run here too: their stdlib
 # `Template` cases are 3.14-only, and this run must never skip them. The single below-3.14-only
 # test, `test_to_template_requires_python_3_14`, is the one expected skip here. The last line

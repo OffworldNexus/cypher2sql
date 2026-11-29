@@ -95,7 +95,7 @@ q = shop.to_sql("MATCH (c:Customer) WHERE c.country < 'G' RETURN c")
 print(q.sql)
 print(q.params)
 ```
-```text output
+```text title="output"
 SELECT n1."id"
 FROM "customer" AS n1
 WHERE n1."country" COLLATE "C" < %s::text
@@ -146,7 +146,7 @@ try:
 except ParameterError as e:
     print(e)
 ```
-```text output
+```text title="output"
 parameter $skip must be non-negative (line 1, column 34)
   MATCH (c:Customer) RETURN c SKIP $skip
                                    ^^^^^
@@ -166,7 +166,7 @@ q = shop.to_sql(
 print(q.sql)
 print(q.params, q.columns)
 ```
-```text output
+```text title="output"
 SELECT n2."id"
 FROM "order" AS n2
 WHERE EXISTS (
@@ -208,7 +208,7 @@ except UnsupportedCypherError as error:
 
 print(mixed_types.to_sql("MATCH (p:Product) WHERE p.price = 900 AND p.weight = 0.9 RETURN p").sql)
 ```
-```text output
+```text title="output"
 cannot compare float property weight with int property price exactly (line 1, column 25)
   MATCH (p:Product) WHERE p.price = p.weight RETURN p
                           ^^^^^^^^^^^^^^^^^^
@@ -240,15 +240,15 @@ The structural object is accepted on every version; only the `t"..."` syntax nee
 q = shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c", {"country": "FR"})
 print(q.params, q.columns)
 ```
-```text output
+```text title="output"
 ('FR',) ('id',)
 ```
-```python requires: py3.14
+```python {requires="py3.14"}
 country = "FR"
 q = shop.to_sql(t"MATCH (c:Customer {{country: {country}}}) RETURN c")
 print(q.params, q.columns)
 ```
-```text output
+```text title="output"
 ('FR',) ('id',)
 ```
 
@@ -272,11 +272,11 @@ To embed it, best first — only `q.sql`/`to_template()` is spliced, never a val
 3. f-string splice (portable, available now): params in textual order, your own `%` as `%%`, best as a parenthesised CTE ([tutorial §7](tutorial.md#7-use-the-keys-in-a-bigger-query)).
 
 `to_template()` returns a Template built only from `sql` and `params`: each `%s` becomes one `Interpolation` carrying `params[i]` in order, so every value stays a server parameter and the same `SQLQuery` always yields the same strings and values. Today's SQL has no literal `%` at all; if the emitter ever writes one as `%%`, it becomes `%` here. It needs Python 3.14 (below it the call raises `RuntimeError` naming 3.14) and psycopg ≥ 3.3 to execute `{q.to_template():q}`; the library itself still runs on 3.12 with zero dependencies.
-```python requires: py3.14
+```python {requires="py3.14"}
 q = shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c", {"country": "FR"})
 print(q.to_template().values, q.params)
 ```
-```text output
+```text title="output"
 ('FR',) ('FR',)
 ```
 
@@ -287,7 +287,7 @@ template = "MATCH (x:$kind) RETURN x"
 for kind in ("Customer", "Order"):
     print(shop.to_sql(template, {"kind": kind}).sql)
 ```
-```text output
+```text title="output"
 SELECT n1."id"
 FROM "customer" AS n1
 SELECT n1."id"
@@ -372,7 +372,7 @@ except LimitExceededError as error:
 roomier = Schema(nodes=[customer, order], limits=Limits(max_nesting=3))
 print(roomier.to_sql(nested_query).sql)
 ```
-```text output
+```text title="output"
 nesting is deeper than max_nesting (2) (line 1, column 28)
   MATCH (c:Customer) WHERE (((c.country = 'FR'))) RETURN c
                              ^
@@ -675,7 +675,7 @@ try:
 except ParameterError as e:
     print(e)
 ```
-```text output
+```text title="output"
 missing parameter $country (line 1, column 29)
   MATCH (c:Customer {country: $country}) RETURN c
                               ^^^^^^^^
@@ -697,6 +697,6 @@ try:
 except SchemaError as e:
     print(e)
 ```
-```text output
+```text title="output"
 Edge PLACED (Customer -> Order): name source_columns (foreign key in Order's table), target_columns (foreign key in Customer's table), or both with table= (join table)
 ```

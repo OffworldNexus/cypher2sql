@@ -361,12 +361,17 @@ declared and an optional pattern merely *used* is fine.
 Python namespace per document, one pytest item per block in order.
 - ` ```sql ` blocks run on the document's database via the harness's own autocommit connection;
   ` ```python ` blocks `exec` in the namespace, and `PG*` variables make the tutorial's connect real.
-- A block whose info string ends in `output` (`sql output`, `text output`) must equal the stdout of the
-  preceding Python block (trailing whitespace stripped). Other languages are illustrative.
-- A fence's info string may carry `requires: py3.14` (language line `python requires: py3.14`), parsed not
-  decoration, combinable with `<!-- pending: #N -->`. On < 3.14 the harness skips the block and its output fence but prints a
-  visible count line (`skipped N blocks requiring python 3.14 (running X)`); on ≥ 3.14 it executes it like any
-  block, so a wrong block fails loudly. `make check-py314` runs `tests/test_docs.py` on 3.14 (the target is added by #10; #6/CI wires it in).
+- A block whose info string carries `title="output"` (`text title="output"`) must equal the stdout
+  of the preceding Python block (trailing whitespace stripped). Other languages are illustrative.
+- A fence's info string is one language plus attributes: a bare `title="output"`, and any other
+  attribute in a braced group (`python {requires="py3.14"}`). A bare second word, or a bare
+  attribute the site build does not know, is a harness error, because the site build silently
+  leaks such a fence and the lines after it as raw text.
+- A fence's info string may carry `{requires="py3.14"}` (language line
+  `python {requires="py3.14"}`), parsed not decoration, combinable with `<!-- pending: #N -->`.
+  On < 3.14 the harness skips the block and its output fence but prints a visible count line
+  (`skipped N blocks requiring python 3.14 (running X)`); on ≥ 3.14 it executes it like any block,
+  so a wrong block fails loudly. `make check-py314` runs `tests/test_docs.py` on 3.14.
 - `<!-- pending: #N -->` directly above a Python fence marks it and its output unbuilt: it must still fail
   ("remove the marker" otherwise), and `tracker.py set N done` refuses while any remain.
 
@@ -565,7 +570,7 @@ can never be mistaken for the expected error and promoted early.
    use a label-level BFS distance plus a deterministic layered-DAG walk; symmetry no longer arises
    structurally (the DAG fixes each label's layer, and the old reversal dedupe is gone), so pks-only output
    makes OR-of-`EXISTS` safe; rejected: requiring every pattern to name an edge type.
-6. **Docs harness:** pending markers plus fence-level `requires:`, never a silent skip.
+6. **Docs harness:** pending markers plus fence-level `{requires="py3.14"}`, never a silent skip.
 7. **TCK:** per-scenario derived schema; rejected a generic `jsonb` schema (a path no user has).
 8. **Strings:** every comparison and ordering of a declared-text operand is code-point order (`COLLATE "C"`), never the
    column's or the database's default collation. Cypher defines string order over code points, and the

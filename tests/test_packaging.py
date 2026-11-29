@@ -34,14 +34,23 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from tests._markdown import fences  # noqa: E402  # repo checkout, also for the direct-run smoke
+from tests._markdown import Info, fences, headings, parse_info  # noqa: E402  # repo, smoke
 
 PYPROJECT = REPO / "pyproject.toml"
 CHANGELOG = REPO / "CHANGELOG.md"
 README = REPO / "README.md"
 TUTORIAL = REPO / "docs" / "tutorial.md"
 PUBLISH_WORKFLOW = REPO / ".github" / "workflows" / "publish.yml"
-STEP = re.compile(r"^## (?P<number>\d+)\.")
+# PyPI's pending trusted publisher is registered externally against these bindings; a rename here
+# fails at publish time, so the test fails at review time instead.
+TRUSTED_WORKFLOW = ".github/workflows/publish.yml"
+TRUSTED_ENVIRONMENT = "release"
+TRUSTED_PROJECT = "cypher2sql"
+TRUSTED_REPOSITORY = "https://github.com/OffworldNexus/cypher2sql"
+PERMISSIONS_ID_TOKEN = re.compile(
+    r"^[ \t]*permissions:\n(?:[ \t]+[^\n]*\n)*?[ \t]+id-token: write$", re.MULTILINE
+)
+STEP = re.compile(r"^(?P<number>\d+)\.")
 DATED_ENTRY = re.compile(r"^## (?P<version>\S+) — (?P<date>\d{4}-\d{2}-\d{2})$", re.MULTILINE)
 LINK = re.compile(r"\]\((?P<target>[^)]+)\)")
 DOC_BASE = "https://github.com/OffworldNexus/cypher2sql/blob/develop/"
@@ -71,37 +80,44 @@ METADATA_PATH = f"{DIST_INFO}/METADATA"
 WHEEL_METADATA_PATH = f"{DIST_INFO}/WHEEL"
 
 
-def _step_fences(number: int) -> list[tuple[str, str]]:
-    """`(info, body)` for every fence of numbered tutorial section `number`, in order."""
+def _step_sections(lines: list[str]) -> list[tuple[int, int]]:
+    """`(line index, number)` for the tutorial's numbered `## N.` headings, outside fences."""
+    sections: list[tuple[int, int]] = []
+    for heading in headings(lines, TUTORIAL):
+        match = STEP.match(heading.text)
+        if heading.level == 2 and match is not None:
+            sections.append((heading.line, int(match.group("number"))))
+    return sections
+
+
+def _step_fences(number: int) -> list[tuple[Info, str]]:
+    """`(parsed info, body)` for every fence of numbered tutorial section `number`, in order."""
     lines = TUTORIAL.read_text(encoding="utf-8").splitlines()
-    headings = [
-        (index, int(match.group("number")))
-        for index, line in enumerate(lines)
-        if (match := STEP.match(line)) is not None
-    ]
-    selected: list[tuple[str, str]] = []
+    sections = _step_sections(lines)
+    selected: list[tuple[Info, str]] = []
     for fence in fences(lines, TUTORIAL):
         owner = None
-        for index, heading_number in headings:
+        for index, heading_number in sections:
             if index < fence.start:
                 owner = heading_number
         if owner == number:
-            selected.append((fence.info, fence.body))
+            info = parse_info(fence.info, f"{TUTORIAL}:{fence.start + 1}")
+            selected.append((info, fence.body))
     return selected
 
 
 def _python_block(number: int) -> str:
     for info, body in _step_fences(number):
-        if info == "python":
+        if info.language == "python":
             return body
     raise AssertionError(f"{TUTORIAL}: §{number} has no ```python fence")
 
 
 def _documented_output(number: int) -> str:
     for info, body in _step_fences(number):
-        if info.endswith("output"):
+        if info.value("title") == "output":
             return body
-    raise AssertionError(f"{TUTORIAL}: §{number} has no ```text output fence")
+    raise AssertionError(f'{TUTORIAL}: §{number} has no ```text title="output" fence')
 
 
 def tutorial_first_query() -> tuple[str, str, tuple[object, ...]]:
@@ -204,6 +220,12 @@ def test_readme_states_the_stable_install_line() -> None:
 
 
 def test_publish_workflow_is_dispatch_only_and_pins_every_action() -> None:
+    assert PUBLISH_WORKFLOW.relative_to(REPO).as_posix() == TRUSTED_WORKFLOW
+    assert PUBLISH_WORKFLOW.is_file(), (
+        f"the PyPI trusted publisher is bound to {TRUSTED_WORKFLOW} in environment "
+        f"`{TRUSTED_ENVIRONMENT}`; {TRUSTED_WORKFLOW} is missing — update the publisher "
+        "before renaming the workflow"
+    )
     text = PUBLISH_WORKFLOW.read_text(encoding="utf-8")
     lines = text.splitlines()
     start = lines.index("on:")
@@ -217,7 +239,9 @@ def test_publish_workflow_is_dispatch_only_and_pins_every_action() -> None:
     for automatic in ("push:", "pull_request:", "schedule:", "tags:", "branches:"):
         assert automatic not in block, f"{PUBLISH_WORKFLOW}: {automatic} is an automatic trigger"
     assert "environment: release" in text
-    assert "id-token: write" in text
+    assert PERMISSIONS_ID_TOKEN.search(text), (
+        f"{PUBLISH_WORKFLOW}: `id-token: write` must be under a `permissions:` block"
+    )
     uses = re.compile(
         r"^\s*(?:-\s*)?uses:\s*(?P<action>[^@\s]+)@(?P<sha>[0-9a-f]{40})\s+#\s+v\d", re.M
     )
@@ -227,6 +251,15 @@ def test_publish_workflow_is_dispatch_only_and_pins_every_action() -> None:
     assert len(matches) == action_lines, (
         f"{PUBLISH_WORKFLOW}: every action must be a full commit SHA with a version comment"
     )
+    project = _project()
+    urls = cast("dict[str, Any]", project["urls"])
+    bound = f"{project['name']}/{urls['Repository']}"
+    binding = (
+        f"the PyPI trusted publisher is bound to {TRUSTED_PROJECT}/{TRUSTED_REPOSITORY}; "
+        f"update it before renaming (pyproject.toml says {bound})"
+    )
+    assert project["name"] == TRUSTED_PROJECT, binding
+    assert urls["Repository"] == TRUSTED_REPOSITORY, binding
 
 
 def test_readme_links_are_absolute_for_pypi() -> None:

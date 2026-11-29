@@ -4,10 +4,9 @@
 once as nodes and edges, write a Cypher pattern, and get back one plain SQL query that selects
 the primary keys of the nodes you asked for.
 
-> **Install:** `uv pip install .` from a checkout (`uv pip install psycopg` to execute the SQL
-> below) — Python ≥ 3.12, PostgreSQL ≥ 15, no runtime dependencies. 0.1.0 is not on
-> PyPI yet; `pip install cypher2sql` starts working on release day. Every example below runs in
-> CI against a real PostgreSQL.
+> **Install:** `pip install cypher2sql` (or `uv add cypher2sql`); bring a driver to execute the
+> SQL — `pip install psycopg`. Python ≥ 3.12, PostgreSQL ≥ 15, no runtime dependencies. Every
+> example below runs in CI against a real PostgreSQL.
 
 ```python
 from cypher2sql import Edge, Node, Schema
@@ -26,7 +25,7 @@ q = shop.to_sql(
 print(q.sql)
 print(q.params)
 ```
-```text output
+```text title="output"
 SELECT n1."id"
 FROM "customer" AS n1
 WHERE n1."country" COLLATE "C" = %s::text

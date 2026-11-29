@@ -1,5 +1,8 @@
 # Tutorial: graph questions over your PostgreSQL schema
-In ten minutes you will describe a shop database as nodes and edges, ask it Cypher questions, and get back one plain SQL query selecting primary keys. You need Python ≥ 3.12, PostgreSQL ≥ 15 and a scratch database (`createdb shop_tutorial`). 0.1.0 is not on PyPI yet: install from a checkout with `uv pip install .` and `uv pip install psycopg` (`pip install cypher2sql psycopg` takes over on release day). Section 3 shows your first query and its one-row answer.
+In ten minutes you will describe a shop database as nodes and edges, ask it Cypher questions, and get back one plain SQL query selecting primary keys. Install with `pip install cypher2sql` (or `uv add cypher2sql`), and `pip install psycopg` only to execute the SQL.
+
+You need Python ≥ 3.12, PostgreSQL ≥ 15 and a scratch database (`createdb shop_tutorial`); the library has no runtime dependencies. Section 3 shows your first query and its one-row answer.
+
 **Status: 0.1.0 (pre-1.0)** — the API may still change; every example below runs in the test suite, except the four t-string blocks across these docs, which run in CI on Python 3.14 (on 3.13 they are skipped with a visible count, never silently).
 ## 1. The database you already have
 Customers, orders, products (via a join table) and reviews; load it with `psql -d shop_tutorial`:
@@ -45,7 +48,7 @@ q = shop.to_sql("MATCH (c:Customer {country: 'FR'}) RETURN c")
 print(q.sql)
 print(q.params, keys(q))
 ```
-```text output
+```text title="output"
 SELECT n1."id"
 FROM "customer" AS n1
 WHERE n1."country" COLLATE "C" = %s::text
@@ -58,7 +61,7 @@ top = shop.to_sql("MATCH (r:Review {stars: 5}) RETURN r")
 print(top.sql)
 print(top.columns, keys(top))
 ```
-```text output
+```text title="output"
 SELECT n1."customer_id", n1."product_sku"
 FROM "review" AS n1
 WHERE n1."stars" = %s::bigint
@@ -72,7 +75,7 @@ via = shop.to_sql("MATCH (c:Customer {country: 'FR'})--(p:Product {sku: 'MUG'}) 
 print(via.sql)
 print(via.params, keys(via))
 ```
-```text output
+```text title="output"
 SELECT n3."sku"
 FROM "product" AS n3
 WHERE n3."sku" COLLATE "C" = %s::text
@@ -94,7 +97,7 @@ buyers = shop.to_sql("MATCH (c:Customer)-[:PLACED]->(:Order)-[:CONTAINS]->(:Prod
 print(buyers.sql)
 print(keys(buyers))
 ```
-```text output
+```text title="output"
 SELECT n1."id"
 FROM "customer" AS n1
 WHERE EXISTS (
@@ -115,7 +118,7 @@ bulk = shop.to_sql("MATCH (c:Customer)-[:PLACED]->(:Order)-[line:CONTAINS]->(p:P
 print(bulk.sql)
 print(bulk.params, keys(bulk))
 ```
-```text output
+```text title="output"
 SELECT n3."sku"
 FROM "product" AS n3
 WHERE EXISTS (
@@ -135,24 +138,24 @@ Missing values behave as in Cypher: Alan has no country, and comparing with a mi
 print(keys(shop.to_sql("MATCH (c:Customer) WHERE c.country <> 'FR' RETURN c")))
 print(keys(shop.to_sql("MATCH (c:Customer) WHERE c.country <> 'FR' OR c.country IS NULL RETURN c")))
 ```
-```text output
+```text title="output"
 [(2,)]
 [(2,), (3,)]
 ```
 On Python ≥ 3.14, `{country}` binds the value with no params dict; on < 3.14 use `str` + `$params`.
-```python requires: py3.14
+```python {requires="py3.14"}
 country = "FR"
 fr = shop.to_sql(t"MATCH (c:Customer) WHERE c.country = {country} RETURN c")
 print(fr.params, keys(fr))
 ```
-```text output
+```text title="output"
 ('FR',) [(1,)]
 ```
 ## 7. Use the keys in a bigger query
 Three ways; only `q.sql`/`to_template()` is ever spliced, never a value. 1. t-string (Python ≥ 3.14, psycopg ≥ 3.3 to execute it): a nested Template is the only value-carrying channel, and a `%s` string can never enter a t-string.
 2. `psycopg.sql` composition: splices `q.sql` unchanged, but the final statement still doubles your own literal `%` as `%%`; params in textual order.
 3. f-string splice (portable, available now): params in textual order, your own `%` as `%%`, best as a parenthesised CTE.
-```python requires: py3.14
+```python {requires="py3.14"}
 name = "Grace"
 rows = conn.execute(t"WITH b AS ({buyers.to_template():q}) SELECT name FROM customer JOIN b USING (id) WHERE name <> {name}").fetchall()
 print(rows)
@@ -162,7 +165,7 @@ That prints `[('Ada',)]`. The portable form works on every version: splice `buye
 sql = f"WITH b AS ({buyers.sql}) SELECT name FROM customer JOIN b USING (id) WHERE name <> %s"
 print(conn.execute(sql, (*buyers.params, "Grace")).fetchall())
 ```
-```text output
+```text title="output"
 [('Ada',)]
 ```
 Django, single-column key: `filter(pk__in=RawSQL(q.sql, q.params))`; composite keys: join a CTE.
@@ -174,7 +177,7 @@ orders = shop.to_sql(template, {"name": "Ada", "rel": "PLACED", "kind": "Order"}
 print(orders.sql)
 print(keys(orders))
 ```
-```text output
+```text title="output"
 SELECT n2."id"
 FROM "order" AS n2
 WHERE EXISTS (
@@ -191,7 +194,7 @@ reviews = shop.to_sql(template, {"name": "Ada", "rel": "WROTE", "kind": "Review"
 print(reviews.sql)
 print(keys(reviews))
 ```
-```text output
+```text title="output"
 SELECT n2."customer_id", n2."product_sku"
 FROM "review" AS n2
 WHERE EXISTS (
@@ -212,7 +215,7 @@ try:
 except QueryError as e:
     print(e)
 ```
-```text output
+```text title="output"
 unknown label :Custmer (line 1, column 10)
   MATCH (c:Custmer) RETURN c
            ^^^^^^^
@@ -227,7 +230,7 @@ try:
 except ParameterError as e:
     print(e)
 ```
-```text output
+```text title="output"
 parameter $price is not a valid int (line 1, column 35)
   MATCH (p:Product) WHERE p.price = $price RETURN p
                                     ^^^^^^
@@ -256,7 +259,7 @@ subs = shelf.to_sql("MATCH (p:Product {sku: 'MUG'})-[:SUBSTITUTE*1..2]->(alt:Pro
 print(subs.sql)
 print(keys(subs))
 ```
-```text output
+```text title="output"
 SELECT n2."sku"
 FROM "product" AS n2
 WHERE EXISTS (
@@ -308,7 +311,7 @@ reaches = shelf.to_sql("MATCH (p:Product {sku: 'MUG'})-[:SUBSTITUTE*]->(alt:Prod
 print(reaches.sql)
 print(keys(reaches))
 ```
-```text output
+```text title="output"
 SELECT n2."sku"
 FROM "product" AS n2
 WHERE EXISTS (
@@ -345,7 +348,7 @@ any_path = shop.to_sql("MATCH (c:Customer {country: 'FR'})-[*1..2]-(p:Product) R
 print(any_path.sql)
 print(any_path.params, keys(any_path))
 ```
-```text output
+```text title="output"
 SELECT n2."sku"
 FROM "product" AS n2
 WHERE EXISTS (
@@ -396,7 +399,7 @@ not_twelve = shop.to_sql(
 print(not_twelve.sql)
 print(not_twelve.params, keys(not_twelve))
 ```
-```text output
+```text title="output"
 SELECT n1."id"
 FROM "customer" AS n1
 LEFT JOIN LATERAL (
@@ -423,7 +426,7 @@ never = shop.to_sql(
 print(never.sql)
 print(never.params, keys(never))
 ```
-```text output
+```text title="output"
 SELECT n1."id"
 FROM "customer" AS n1
 LEFT JOIN LATERAL (
@@ -449,7 +452,7 @@ lamp = shop.to_sql(
 print(lamp.sql)
 print(lamp.params, keys(lamp))
 ```
-```text output
+```text title="output"
 SELECT n1."id"
 FROM "customer" AS n1
 WHERE EXISTS (
@@ -475,7 +478,7 @@ not_book = shop.to_sql(
 print(placed.sql)
 print(keys(placed), keys(never), keys(not_book))
 ```
-```text output
+```text title="output"
 SELECT n1."id"
 FROM "customer" AS n1
 WHERE EXISTS (
@@ -494,7 +497,7 @@ reachable = shelf.to_sql(
 print(reachable.sql)
 print(reachable.params, keys(reachable))
 ```
-```text output
+```text title="output"
 SELECT n1."sku"
 FROM "product" AS n1
 WHERE EXISTS (
@@ -535,7 +538,7 @@ book_or_missing = shop.to_sql(
 )
 print(keys(book), keys(book_or_missing))
 ```
-```text output
+```text title="output"
 [(3,)] [(3,), (4,)]
 ```
 `EXISTS` is two-valued instead: it is false, never NULL, when the optional side matched nothing, so it drops the row without the `CASE` guard the pattern predicate needs.
@@ -548,7 +551,7 @@ by_sku = shop.to_sql("MATCH (p:Product) WHERE p.sku IN $skus RETURN p", {"skus":
 print(by_sku.sql)
 print(by_sku.params, keys(by_sku))
 ```
-```text output
+```text title="output"
 SELECT n1."sku"
 FROM "product" AS n1
 WHERE n1."sku" COLLATE "C" = ANY(%s::text[])
@@ -568,7 +571,7 @@ print(prefix.params, keys(prefix))
 print(search.sql)
 print(search.params, keys(search))
 ```
-```text output
+```text title="output"
 SELECT n1."id"
 FROM "customer" AS n1
 WHERE starts_with((n1."name" COLLATE "C"), %s::text)
@@ -595,7 +598,7 @@ page = shop.to_sql(
 print(page.sql)
 print(page.params, conn.execute(page.sql, page.params).fetchall())
 ```
-```text output
+```text title="output"
 SELECT n2."id"
 FROM "order" AS n2
 WHERE EXISTS (
@@ -618,7 +621,7 @@ reviews = shop.to_sql("MATCH (r:Review) RETURN r ORDER BY r DESC")
 print(reviews.sql)
 print(conn.execute(reviews.sql, reviews.params).fetchall())
 ```
-```text output
+```text title="output"
 SELECT n1."customer_id", n1."product_sku"
 FROM "review" AS n1
 ORDER BY n1."customer_id" DESC, n1."product_sku" DESC
@@ -630,7 +633,7 @@ products = shop.to_sql("MATCH (p:Product) RETURN p ORDER BY p")
 print(products.sql)
 print(conn.execute(products.sql, products.params).fetchall())
 ```
-```text output
+```text title="output"
 SELECT n1."sku"
 FROM "product" AS n1
 ORDER BY n1."sku" COLLATE "C"

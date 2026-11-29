@@ -15,7 +15,8 @@ force-pushed, tagged or merged by an agent.
    fence of the tutorial, the API reference and the README runs: `make check` (the four t-string
    blocks run under `make check-py314`; below 3.14 `make check` reports them as skipped). Docs that
    describe an unbuilt API use the harness's `pending: #N` marker, and no such marker may survive a
-   release.
+   release. The PyPI publish job (#47, dispatch-only, human-run) must run before that install line
+   is true.
 4. **TCK.** `make tck` is green and its first line records the live split. The in-scope count is
    a ratchet: copy `in-scope passing: N / N` into the PR body and never lower
    `tests/tck/scope.toml`'s `in_scope_floor` for a release. Record `planned: P` in the PR body
@@ -32,6 +33,7 @@ force-pushed, tagged or merged by an agent.
 make check        # ruff format --check + ruff check + mypy --strict + pytest on real PostgreSQL
 make tck          # openCypher TCK; prints the live in-scope/planned/out-of-scope split
 make check-py314  # the 3.14-only doc blocks and template tests; must print `skipped 0 blocks ...`
+make docs-check   # the published site: strict build, heading inventory, links, determinism
 uv lock --check   # the lock agrees with pyproject.toml
 uv build          # dist/cypher2sql-<version>-py3-none-any.whl and dist/cypher2sql-<version>.tar.gz
 ```
@@ -99,3 +101,32 @@ hand with the exact fallback:
 ```bash
 uv publish dist/*
 ```
+
+## The documentation site
+
+`https://offworldnexus.github.io/cypher2sql/` serves the same Markdown this repository's tests
+execute. `.github/workflows/docs.yml` builds and publishes it on a push to `develop` (or by hand
+with **Run workflow**), never from a release branch: the site publishes what is on `develop` — a
+release merge makes the released version current. The deploy job also carries
+`if: github.ref_name == 'develop'`, so a hand-run dispatch from a release or feature branch cannot
+publish. It runs in the `github-pages` environment with `contents: read`, `pages: write` and
+`id-token: write`; it runs `make docs-check` (the strict build plus the content guard), uploads
+`site/` and deploys it with GitHub Pages. Every action is a full commit SHA, as in `ci.yml`. No
+agent pushes or deploys; the site updates itself when a human merges the release PR.
+
+Preview locally:
+
+```bash
+make docs                                   # zensical build --strict -> site/
+make docs-check                             # strict build plus tests/test_docs_site.py
+uv run python -m http.server -d site 8000   # serve site/ on http://localhost:8000
+```
+
+The build is deterministic — two consecutive builds are byte-identical, which
+`tests/test_docs_site.py` asserts — and it does not use the network: a build with `HTTPS_PROXY`
+pointed at a closed port succeeds, so `make check` still needs no network. Exit 0 alone is not
+success: Zensical 0.1.4 exits 0 after silently dropping a fence it does not understand, so
+`make docs-check` inventories every heading and code block in the built HTML and fails, naming the
+page, if one vanished. The fence-info contract, and why a bare attribute is a harness error, is in
+[Executable docs](design.md#executable-docs).
+

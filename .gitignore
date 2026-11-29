@@ -6,6 +6,8 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 dist/
+# The built documentation site (`make docs`); the Markdown under docs/ is the source.
+site/
 .worktrees/
 # Local harness runtime state (autopilot flag, journal, budget report)
 .harness/state/

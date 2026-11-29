@@ -16,7 +16,7 @@ conn = psycopg.connect(autocommit=True)
 build_fixture(conn)
 print(", ".join(f"{table} {count:,}" for table, count in SIZES.items()))
 ```
-```text output
+```text title="output"
 customer 10,000, order 50,000, order_line 100,000, product 10,000, review 20,000, substitute 20,000
 ```
 `build_fixture` creates the tutorial's tables through `tests/_shop.py` and `tests/ddl.py`, loads deterministic rows with `generate_series`, creates the indexes the shapes need, and runs `ANALYZE`, so the planner works from real statistics rather than guesses.
@@ -30,7 +30,7 @@ simple = SHAPES[0]
 q = simple.schema.to_sql(simple.cypher, simple.params)
 print(q.sql)
 ```
-```text output
+```text title="output"
 SELECT n1."id"
 FROM "customer" AS n1
 WHERE n1."country" COLLATE "C" = %s::text

@@ -1,0 +1,47 @@
+# The documentation site (Zensical 0.1.4, pinned in pyproject.toml) — `make docs` builds it.
+# Every page listed in `nav` is a real file under `docs/`; tests/test_docs_site.py fails if a
+# page is missing from the nav, a link does not resolve, or a heading disappears from the build.
+[project]
+site_name = "cypher2sql"
+site_description = "Ask graph questions of the existing PostgreSQL schema you already have."
+site_url = "https://offworldnexus.github.io/cypher2sql/"
+docs_dir = "docs"
+site_dir = "site"
+# Working notes for maintainers (LESSONS, research) never become a public page.
+exclude_docs = "notes/*"
+copyright = "Copyright &copy; 2026 OffworldNexus"
+
+nav = [
+  { "Home" = "index.md" },
+  { "Tutorial" = "tutorial.md" },
+  { "API reference" = "api.md" },
+  { "Design" = "design.md" },
+  { "Performance" = "performance.md" },
+  { "Releasing (maintainers)" = "release.md" },
+  { "Vision" = "VISION.md" },
+]
+
+[project.theme]
+language = "en"
+features = [
+  "content.code.copy",
+  "navigation.footer",
+  "navigation.indexes",
+  "navigation.path",
+  "navigation.top",
+  "navigation.tracking",
+  "search.highlight",
+]
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+def_list = {}
+footnotes = {}
+tables = {}
+pymdownx.highlight.anchor_linenums = true
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.superfences = {}
+pymdownx.tabbed.alternate_style = true
+pymdownx.tasklist.custom_checkbox = true
+
