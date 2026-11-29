@@ -1,6 +1,6 @@
 ---
 name: dx-first
-description: cypher2sql's #1 law - the developer experience is designed first (tutorial + public API), docs are executable, and implementation exists to make the tutorial true. Mandatory for planner, writer, implementer, architect, review-dx, lead, conductor.
+description: "cypher2sql's first law - the developer experience is designed first (tutorial + public API), docs are executable, and implementation exists to make the tutorial true. Mandatory for planner, writer, implementer, architect, review-dx, lead, conductor."
 ---
 
 # DX first

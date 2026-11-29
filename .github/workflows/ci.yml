@@ -10,11 +10,75 @@ permissions:
 
 jobs:
   check:
+    name: check (lint, types, tests on real PostgreSQL)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       - name: Locate PostgreSQL server binaries
         run: echo "PG_BINDIR=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)" >> "$GITHUB_ENV"
       - run: uv sync --frozen
       - run: make check
+
+  tck:
+    name: tck (openCypher conformance)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: Locate PostgreSQL server binaries
+        run: echo "PG_BINDIR=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)" >> "$GITHUB_ENV"
+      - run: uv sync --frozen
+      - run: make tck
+
+  docs-py314:
+    name: docs-py314 (mandatory Python 3.14)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: Locate PostgreSQL server binaries
+        run: echo "PG_BINDIR=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)" >> "$GITHUB_ENV"
+      - name: Install Python 3.14
+        run: uv python install 3.14
+      - name: Run the 3.14-only documentation and template tests
+        run: |
+          set -o pipefail
+          make check-py314 2>&1 | tee /tmp/check-py314.log
+      - name: Assert no block requiring Python 3.14 was skipped
+        run: |
+          cat /tmp/check-py314.log
+          grep -F 'skipped 0 blocks requiring python 3.14' /tmp/check-py314.log
+
+  build:
+    name: build (sdist, wheel, clean-venv smoke)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: Build the source distribution and the wheel
+        run: uv build
+      - name: Verify the artifacts
+        run: |
+          ls -l dist/
+          test -n "$(ls dist/cypher2sql-*.whl)"
+          test -n "$(ls dist/cypher2sql-*.tar.gz)"
+      - name: Install the wheel into a clean virtual environment
+        run: |
+          uv venv /tmp/c2s-wheel
+          uv pip install --python /tmp/c2s-wheel/bin/python dist/cypher2sql-*.whl
+      - name: Assert the installed wheel requires nothing
+        run: |
+          uv pip show --python /tmp/c2s-wheel/bin/python cypher2sql
+          if uv pip show --python /tmp/c2s-wheel/bin/python cypher2sql | grep -E '^Requires: .+'; then
+            echo "the installed wheel declares runtime dependencies" >&2
+            exit 1
+          fi
+      - name: Smoke the tutorial's first query from the installed wheel
+        run: |
+          cd /tmp
+          /tmp/c2s-wheel/bin/python "$GITHUB_WORKSPACE/tests/test_packaging.py"

@@ -1,0 +1,35 @@
+name: publish
+
+# PyPI trusted publishing (OIDC). A human runs this from Actions after the release PR has
+# merged into develop; nothing publishes on a push, a tag or a schedule, because agents never
+# publish. Configure the PyPI trusted publisher for this repository, workflow and the `release`
+# environment before the first run.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: build and publish to PyPI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: Build the source distribution and the wheel
+        run: uv build
+      - name: Verify the artifacts
+        run: |
+          ls -l dist/
+          test -n "$(ls dist/cypher2sql-*.whl)"
+          test -n "$(ls dist/cypher2sql-*.tar.gz)"
+      - name: Publish to PyPI with trusted publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/

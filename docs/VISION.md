@@ -44,29 +44,39 @@ a permission system ("which documents can this user reach?"), a recommendation q
 
 ## Correctness bar: the openCypher TCK
 
-`vendor/opencypher-tck/` is the official openCypher Technology Compatibility Kit (1617 scenarios).
-It is our regression suite. Because the TCK assumes a schemaless graph and full result
-projections, while we compile against a static relational schema and return primary keys, a
-**TCK adapter** is required (design owned by the architect, issue-tracked):
+`vendor/opencypher-tck/` holds the official openCypher Technology Compatibility Kit and is our
+regression suite: 220 features, 3,897 scenario instances (1,615 declarations; outlines expand to 3,897).
+Because the TCK assumes a schemaless graph and full result projections, while we compile against a
+static relational schema and return primary keys, a **TCK adapter** is required (design owned by the
+architect, issue-tracked):
 
 - For each scenario, the adapter derives a static schema + PostgreSQL fixture data from the
   scenario's setup (`having executed: CREATE ...`), compiles the scenario query, runs it, and
   compares the returned node identities with the expected result.
-- `tests/tck/scope.toml` accounts for **every** scenario: either `in-scope` (must pass) or
-  `out-of-scope` with a named reason category (e.g. `write-clause`, `projection`, `aggregation`,
-  `schemaless-only`). Silent skips and `xfail` on in-scope scenarios are forbidden.
-- The in-scope pass count is a ratchet: it may only go up. Moving a scenario out of scope needs a
-  reason a reviewer accepts.
+- `tests/tck/scope.toml` accounts for **every** scenario: `in` (must pass), `planned` (runs and
+  must not pass until promoted), or `out-of-scope` with a named reason category (e.g. `write-query`,
+  `projection`, `aggregation`, `schemaless-only`). Silent skips and `xfail` on in-scope scenarios
+  are forbidden. The live split is 56 `in`, 31 `planned` and 3,810 out of scope, and `make tck`
+  prints it.
+- The in-scope pass count is a ratchet: it may only go up. It has moved down once, as a reviewed
+  correction (172 → 12, see
+  [compile-error expectations](design.md#compile-error-expectations)), never silently; moving a
+  scenario out of scope needs a reason a reviewer accepts.
 
-## Milestones
+## Releases
 
-| Milestone | Outcome |
-|---|---|
-| **0.1.0 — The tutorial works** | Tutorial + API designed first; schema protocol + reference impl; MATCH patterns (labels, directions, multi-hop, property maps), WHERE (comparisons, boolean logic, null semantics, params), RETURN of one node; real-PG tests; TCK adapter + scope manifest. |
-| **0.2.0 — Real-world Cypher** | Multiple MATCH, OPTIONAL MATCH, WITH chaining, variable-length paths (recursive CTEs, bounded), pattern predicates / EXISTS subqueries, IN / lists / string predicates. TCK in-scope count grows. |
-| **0.3.0 — Ship it** | PyPI release workflow, published docs site, explicit resource limits, error-message polish, performance notes (indexes the generated SQL wants). |
+There is one release target at a time, and it must be genuinely usable: no demo or "foundation"
+releases. **0.1.0** is the working library: schema protocol, `MATCH`/`WHERE`/`RETURN`,
+query-level `ORDER BY`/`SKIP`/`LIMIT`, `OPTIONAL MATCH`, `WITH`, bounded and unbounded
+variable-length paths, pattern predicates / `EXISTS`, lists/`IN`, string predicates and POSIX
+`=~`, TCK adapter with every scenario accounted for, hardening and limits, and PyPI packaging.
+Anything after that is driven by real usage and human-filed issues.
 
 ## Out of scope (for now)
 
 Writes (CREATE/MERGE/SET/DELETE as user queries), returning anything other than one node's
 primary keys, other SQL dialects, runtime schema introspection, a query-execution layer.
+Inside 0.1.0 the compiler also refuses valid Cypher it does not compile, always with
+`UnsupportedCypherError` and a teaching hint. The canonical list — every construct, its reason and
+its alternative — is the [API reference's Not supported in 0.1.0 table](api.md#not-supported-in-010),
+whose every row also carries the hint the refusal attaches; the vision does not keep a second copy.

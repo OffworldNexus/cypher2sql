@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -243,6 +244,85 @@ def comments_of(number: int) -> list[dict[str, Any]]:
     return list(data.get("comments", []))
 
 
+# ---------------------------------------------------------------- docs pending markers
+
+FENCE_LINE = re.compile(r"^[ \t]*```")
+PENDING_LINE = re.compile(r"^[ \t]*<!--[ \t]*pending:[ \t]*#(?P<number>\d+)[ \t]*-->[ \t]*$")
+PYTHON_FENCE = re.compile(r"^[ \t]*```[ \t]*python(?:[ \t]|$)")
+
+
+def _shown(path: Path, root: Path) -> str:
+    try:
+        return str(path.relative_to(root))
+    except ValueError:
+        return str(path)
+
+
+def _markdown_files(root: Path, problems: list[str]) -> list[Path]:
+    """Every markdown file under docs/ (symlinks followed, each directory once) plus README.md."""
+
+    def record(error: OSError) -> None:
+        where = _shown(Path(error.filename), root) if error.filename else str(root / "docs")
+        problems.append(f"{where}: {error.strerror or error}")
+
+    files: list[Path] = []
+    visited: set[Path] = set()
+    for directory, dirnames, filenames in os.walk(root / "docs", followlinks=True, onerror=record):
+        resolved = Path(directory).resolve()
+        if resolved in visited:
+            dirnames[:] = []  # symlink cycle: that tree is already being scanned
+            continue
+        visited.add(resolved)
+        dirnames.sort()
+        files.extend(Path(directory) / name for name in sorted(filenames) if name.endswith(".md"))
+    readme = root / "README.md"
+    if readme.is_file():
+        files.append(readme)
+    return files
+
+
+def _pending_marker_lines(text: str, number: int) -> list[int]:
+    """1-based lines the docs harness honours as `pending: #<number>` for a python fence."""
+    lines = text.splitlines()
+    markers: list[int] = []
+    in_fence = False
+    for index, line in enumerate(lines):
+        if FENCE_LINE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        match = PENDING_LINE.match(line)
+        if match is None or int(match.group("number")) != number:
+            continue
+        following = lines[index + 1] if index + 1 < len(lines) else ""
+        if PYTHON_FENCE.match(following):
+            markers.append(index + 1)
+    return markers
+
+
+def pending_markers(root: Path, number: int) -> list[str]:
+    """`file:line` of every pending marker `#<number>` that the executable-docs harness honours.
+
+    A marker holds an issue open only when the harness would treat it as pending: a whole line
+    `<!-- pending: #N -->` outside a fenced block, directly above a ```python fence. Prose
+    mentions, markers inside code blocks and markers above other fences do not count.
+    """
+    problems: list[str] = []
+    found: list[str] = []
+    for path in _markdown_files(root, problems):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as error:
+            problems.append(f"{_shown(path, root)}: {error.strerror or error}")
+            continue
+        found.extend(f"{_shown(path, root)}:{line}" for line in _pending_marker_lines(text, number))
+    if problems:
+        listing = "\n".join(f"  {problem}" for problem in problems)
+        raise TrackerError(f"cannot scan the documentation for pending markers:\n{listing}")
+    return found
+
+
 # ---------------------------------------------------------------- commands
 
 
@@ -296,6 +376,14 @@ def cmd_set(args: argparse.Namespace) -> None:
             issue.number, [f"status:{target}"], [r for r in remove if r != f"status:{target}"]
         )
     elif target == "done":
+        pending = pending_markers(ROOT, issue.number)
+        if pending:
+            listing = "\n".join(f"  {where}" for where in pending)
+            raise TrackerError(
+                f"#{issue.number} still has pending documentation blocks:\n{listing}\n"
+                "next: make those blocks pass, delete their `<!-- pending: #N -->` markers, "
+                "then close the issue"
+            )
         set_labels(issue.number, [], remove)
         gh("issue", "close", str(issue.number), "--reason", "completed")
         if m := re.search(r"Origin: #(\d+)", issue.body):
