@@ -11,7 +11,7 @@ a terminal and the carets stay under the token.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 type Span = tuple[int, int]
 
@@ -111,6 +111,16 @@ class LimitExceededError(QueryError):
     """A `Limits` field was exceeded."""
 
 
+def _limit_hint(name: str, action: str) -> str:
+    """The one-line fix for an exceeded `Limits` field: raise it, or write less.
+
+    `name` and `action` are static at every call site, so the query text can never choose a hint's
+    content or length. The value is left out: the reason already names it, and a hint points at
+    the declaration to change instead of repeating a number.
+    """
+    return f"raise Limits({name}=...) or {action}"
+
+
 def _position(query: str, start: int) -> tuple[int, int]:
     """The 1-based line and column of a 0-based offset."""
     offset = min(start, len(query))
@@ -201,6 +211,16 @@ def bounded_text(text: str, *, budget: int = _MAX_SUGGESTION_BYTES) -> str:
     The echo is marked with an ellipsis, so a rejected label/type selector can name itself in a
     message without letting a caller-sized value decide the message's length.
     """
+    return _bounded_echo(text, budget=budget, escape=_escape_char)
+
+
+def _bounded_echo(text: str, *, budget: int, escape: Callable[[str], str]) -> str:
+    """`text` escaped one character at a time and cut to a UTF-8 byte budget.
+
+    A cut marks the echo with an ellipsis, and whole characters are popped until the ellipsis fits
+    too, so the result never exceeds `budget` bytes and never ends mid-character. `escape` keeps
+    the caller's own quoting rules (plain controls, or quotes and backslashes as well).
+    """
     ellipsis = len(_ELLIPSIS.encode("utf-8"))
     if budget <= ellipsis:
         return ""
@@ -208,7 +228,7 @@ def bounded_text(text: str, *, budget: int = _MAX_SUGGESTION_BYTES) -> str:
     size = 0
     truncated = False
     for char in text:
-        piece = _escape_char(char)
+        piece = escape(char)
         width = len(piece.encode("utf-8", errors="ignore"))
         if size + width > budget:
             truncated = True
@@ -220,6 +240,26 @@ def bounded_text(text: str, *, budget: int = _MAX_SUGGESTION_BYTES) -> str:
     while escaped and size + ellipsis > budget:
         size -= len(escaped.pop().encode("utf-8", errors="ignore"))
     return f"{''.join(escaped)}{_ELLIPSIS}"
+
+
+def _quoted_value(value: str) -> str:
+    """A query-supplied value as one bounded, quoted echo.
+
+    Controls, separators, bidi controls and lone surrogates are escaped so they cannot forge or
+    reorder a line, and `'`/`\\` are escaped too so the surrounding quotes stay unambiguous. The
+    whole echo, quotes included, stays inside the 63-byte suggestion budget.
+    """
+    body = _bounded_echo(value, budget=_MAX_SUGGESTION_BYTES - 2, escape=_quote_escape)
+    return f"'{body}'"
+
+
+def _quote_escape(char: str) -> str:
+    """One character escaped for a single-quoted echo: quotes and backslashes first."""
+    if char == "'":
+        return "\\'"
+    if char == "\\":
+        return "\\\\"
+    return _escape_char(char)
 
 
 def _joined(items: list[str], *, lead: str, separator: str, last_separator: str | None) -> str:

@@ -27,6 +27,7 @@ from cypher2sql._errors import (
     ParameterError,
     Span,
     UnsupportedCypherError,
+    _quoted_value,
     bounded_names,
     bounded_text,
 )
@@ -287,7 +288,7 @@ class _Patterns(_Values):
                 if value not in declared:
                     raise ParameterError(
                         f"parameter {bounded_text(ref.text)} names no declared {kind}: "
-                        f"'{bounded_text(value)}'",
+                        f"{_quoted_value(value)}",
                         query=self._text,
                         span=span,
                         hint=_name_hint(value, kind, declared),

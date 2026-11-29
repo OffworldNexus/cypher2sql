@@ -294,6 +294,7 @@ def test_query_length_error_names_both_counts() -> None:
 
     assert type(error) is LimitExceededError
     assert error.reason == "query is 27 characters; max_query_length is 10"
+    assert error.hint == "raise Limits(max_query_length=...) or send a shorter query"
 
 
 def test_nesting_error_names_the_limit() -> None:
@@ -304,6 +305,44 @@ def test_nesting_error_names_the_limit() -> None:
 
     assert type(error) is LimitExceededError
     assert error.reason == "nesting is deeper than max_nesting (2)"
+    assert error.hint == "raise Limits(max_nesting=...) or simplify the parentheses"
+
+
+LIMIT_LABEL = "z" * 5_000
+
+
+@pytest.mark.parametrize(
+    ("text", "schema"),
+    [
+        pytest.param(
+            f"MATCH (c:{LIMIT_LABEL}) RETURN c",
+            Schema(nodes=[CUSTOMER, ORDER], limits=Limits(max_query_length=10)),
+            id="query-length",
+        ),
+        pytest.param(
+            f"MATCH (c:{LIMIT_LABEL}) WHERE (((c.name = 'x'))) RETURN c",
+            Schema(nodes=[CUSTOMER, ORDER], limits=Limits(max_nesting=2)),
+            id="nesting",
+        ),
+        pytest.param(
+            f"MATCH (c:{LIMIT_LABEL})-[:PLACED]->(o:Order) RETURN c",
+            Schema(nodes=[CUSTOMER, ORDER], limits=Limits(max_pattern_size=1)),
+            id="pattern-size",
+        ),
+    ],
+)
+def test_every_limit_hint_teaches_in_one_bounded_line(text: str, schema: Schema) -> None:
+    error = error_of(text, schema=schema)
+
+    assert type(error) is LimitExceededError
+    assert len(str(error).splitlines()) == 4
+    hint = error.hint
+    assert hint is not None
+    assert "\n" not in hint
+    assert len(hint.encode("utf-8")) <= 200
+    # A hint is static text naming the declaration, never the configured value or the query.
+    assert LIMIT_LABEL not in hint
+    assert "z" * 64 not in hint
 
 
 # ---------------------------------------------------------------- bounded name echoes

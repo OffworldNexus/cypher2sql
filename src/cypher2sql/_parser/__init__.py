@@ -36,7 +36,7 @@ from cypher2sql._ast import (
     With,
     Xor,
 )
-from cypher2sql._errors import LimitExceededError
+from cypher2sql._errors import LimitExceededError, _limit_hint
 from cypher2sql._lexer import Token
 from cypher2sql._limits import Limits
 
@@ -56,6 +56,7 @@ def parse(tokens: tuple[Token, ...], query: str, limits: Limits) -> Query:
                 f"nesting is deeper than max_nesting ({limits.max_nesting})",
                 query=query,
                 span=clause.where.span,
+                hint=_limit_hint("max_nesting", "simplify the parentheses"),
             )
     return parsed
 

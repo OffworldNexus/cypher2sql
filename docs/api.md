@@ -1,6 +1,6 @@
 # API reference
 Everything public is importable from `cypher2sql`; anything else is private and may change.
-**Status: 0.1.0 (pre-1.0)** — the API may still change; every example below runs in `make check`, except the four t-string blocks across these docs, which run in `make check-py314` (on 3.13 they are skipped with a visible count, never silently).
+**Status: 0.1.0 (pre-1.0)** — the API may still change; every example below runs in the test suite, except the four t-string blocks across these docs, which run in CI on Python 3.14 (on 3.13 they are skipped with a visible count, never silently).
 
 | Name | Kind | Purpose |
 |---|---|---|
@@ -69,12 +69,26 @@ and `ORDER BY` on a declared `str` key.
 | `CONTAINS` | substring search, `position($x in (col COLLATE "C")) > 0` | yes |
 | `STARTS WITH` | prefix matching, `starts_with((col COLLATE "C"), $x)` | yes |
 | `=~` | regular expression, `(col COLLATE "C") ~ ('^(?:' \|\| $x \|\| ')$')` | yes |
+| `(o:Order)-[:CONTAINS]->(p:Product)` (a pattern link) | join equality on the link: when either key column is declared `str`, code point — a declared node key pins both sides, a declared edge column pins its own side; with neither declared, the columns' own collations decide. With `Product.sku` declared (as in the tutorial's shop), `r1."product_sku" COLLATE "C" = n2."sku" COLLATE "C"` though the edge declares nothing | when declared |
+| `-[:SUBSTITUTE*1..3]->` (a variable-length walk) | the walk's state, endpoint and trail identity, `(<key> COLLATE "C")` on every declared-text key column | yes |
 
-So a column declared with a plain case-insensitive collation, an ICU collation, or a
-nondeterministic one cannot change which rows match or the order the keys come back in:
+A pattern link compares by code point when either of its two key columns — the edge row's
+column or the node's key — is declared as a `str` property: one declared side pins the
+comparison, and a node key declared `str` pins both sides of it. A key column you do not declare
+has no declared type, so when nothing else pins the comparison its own column collation decides;
+declare the key column as a `str` property to pin it. With `Product.sku` declared a `str`
+property (as in the tutorial's shop), `(o:Order)-[:CONTAINS]->(p:Product)` emits `r1."product_sku"
+COLLATE "C" = n2."sku" COLLATE "C"` even though the edge declares no `product_sku` property. A
+variable-length walk pins its state, its endpoint comparison and its trail (the rows it has
+already read) for every declared-text key column, so a nondeterministic collation can neither add
+a node to a walk nor merge or drop two edge rows.
+
+So a `str` property declared in a plain case-insensitive collation, an ICU collation, or a
+nondeterministic one cannot change which rows match, which rows a link pairs, or the order the
+keys come back in:
 `c.country = 'FR'` matches `FR` and never `fr`, and `ENDS WITH 'FR'` matches `ABC-FR` and never
 `abc-fr`. The pin applies to a nondeterministic collation (an ICU collation with
-`deterministic = false`) exactly as to any other: the column, not the collation, decides.
+`deterministic = false`) exactly as to any other: the declared type, not the collation, decides.
 
 ```python
 q = shop.to_sql("MATCH (c:Customer) WHERE c.country < 'G' RETURN c")
@@ -93,10 +107,17 @@ on a declared `str` key uses the same code-point order, so one query never mixes
 
 **Index consequence.** A column declared with a non-`C` collation (most text columns: `en_US.utf8`,
 `ICU`, …) is compared through `COLLATE "C"` by every pinned comparison (`=`, `<>`, `<`, `<=`, `>`,
-`>=`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` and `ORDER BY`), which PostgreSQL does not
-match against a plain btree index on the column. Keep those index-served with a matching expression
-index — `CREATE INDEX customer_country_code_point ON customer (country COLLATE "C")` — or declare
-the column `COLLATE "C"` in the first place (`country text COLLATE "C"`).
+`>=`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~`, and `ORDER BY` on a declared `str` key),
+which PostgreSQL does not match against a plain btree index on the column. Keep those index-served
+with a matching expression index — `CREATE INDEX customer_country_code_point ON customer (country
+COLLATE "C")` — or declare the column `COLLATE "C"` in the first place (`country text COLLATE
+"C"`). A pattern link needs an expression index only for a side that is pinned. When the node key
+is declared `str`, both sides are: the edge's foreign-key or join-table column is compared through
+`COLLATE "C"` even when the edge does not declare it — the declared side decides — so give it
+`CREATE INDEX order_line_product_sku_c ON order_line (product_sku COLLATE "C")` or declare it
+`COLLATE "C"`. When the edge column alone is declared `str`, only that side needs the index. When
+neither side is declared, the link compares with no pin and the plain foreign-key index still
+serves it.
 
 ### Ordering and paging
 `ORDER BY v` orders the returned variable's key columns, in key order; a bare item is ascending and `DESC`
@@ -110,7 +131,21 @@ because the result is a key set, not a projection.
 text. Both are allowed without `ORDER BY`; the rows PostgreSQL then picks (and drops) are not deterministic.
 `LIMIT 0` returns no row. A negative or out-of-`bigint` literal is a `CypherSyntaxError` naming
 `SKIP`/`LIMIT`; a negative, out-of-`bigint` or non-`int` `$param` is a `ParameterError` naming the
-parameter and never its value.
+parameter and never its value. A negative page value says so before any SQL is written:
+```python
+from cypher2sql import ParameterError
+
+try:
+    shop.to_sql("MATCH (c:Customer) RETURN c SKIP $skip", {"skip": -1})
+except ParameterError as e:
+    print(e)
+```
+```text output
+parameter $skip must be non-negative (line 1, column 34)
+  MATCH (c:Customer) RETURN c SKIP $skip
+                                   ^^^^^
+hint: a page value is zero or more
+```
 
 `DISTINCT` dedupes the key list first, then the order applies to the final keys, and `SKIP`/`LIMIT` page
 that ordered, deduplicated list. A key column declared as a `str` property orders by code point
@@ -316,6 +351,30 @@ Frozen, keyword-only: `Schema(..., limits=Limits(max_pattern_size=8))`; see `Lim
 | `max_inferred_paths` | `32` | shortest relationship paths inferred for one untyped relationship (either arrow; a typed relationship never infers); more raise `LimitExceededError` naming this limit and the count — a `10**N` bound once CPython's int-to-string cap is reached (declare an `Edge` instead) |
 | `max_edge_branches` | `32` | the declared-edge branches one untyped `[*a..b]` walk may union, where a branch is one declared edge traversed one way, emitted as one `SELECT`: its first hops leaving the left node plus the hops each following step may take, pruned to the hops that can still reach the target within the remaining depth. An edge that can leave both the left label and an intermediate label contributes to both, and forward and backward of one undirected edge are two. More raise `LimitExceededError` naming this limit and the count; name a relationship type or raise it. A walk needing fewer emits fewer |
 | `open_path_length` | `None` | the depth an open-ended `*`/`*a..` resolves to before anything else is planned, typed or untyped; it has no default — unset, an open-ended path raises `LimitExceededError` naming this field, because a path that never stops is not a query — and it must be a positive integer no larger than `max_path_length` (else `SchemaError`). An open-ended `*a..` whose lower end exceeds the resolved depth raises `LimitExceededError` too, naming the depth, rather than returning no rows. Truncation at this depth is silent — a rewrite would change results — and a chain longer than N is cut there: keys beyond N hops are not returned |
+
+The hint names the field to raise; raise it on the same `Schema` and the same query compiles:
+```python
+from cypher2sql import LimitExceededError, Limits
+
+nested_query = "MATCH (c:Customer) WHERE (((c.country = 'FR'))) RETURN c"
+tight = Schema(nodes=[customer, order], limits=Limits(max_nesting=2))
+try:
+    tight.to_sql(nested_query)
+except LimitExceededError as error:
+    print(error)
+
+roomier = Schema(nodes=[customer, order], limits=Limits(max_nesting=3))
+print(roomier.to_sql(nested_query).sql)
+```
+```text output
+nesting is deeper than max_nesting (2) (line 1, column 28)
+  MATCH (c:Customer) WHERE (((c.country = 'FR'))) RETURN c
+                             ^
+hint: raise Limits(max_nesting=...) or simplify the parentheses
+SELECT n1."id"
+FROM "customer" AS n1
+WHERE n1."country" COLLATE "C" = %s::text
+```
 
 Measured compile, planning and execution numbers for representative shapes, the plans they produce, and the index a non-`C` collation needs are in [Performance](performance.md).
 
@@ -528,7 +587,7 @@ escaped, so the carets stay under the token.
 ### Error catalog
 Every message below is pinned by `tests/test_error_catalog.py`: the type, a stable case id (its
 pytest id), the hint shape (`none`, or a regular expression), and an example that also runs in
-`make check`. The examples share the schema declared at the top of this page.
+the test suite. The examples share the schema declared at the top of this page.
 <!-- error-catalog -->
 | Type | Case | Hint | Example |
 |---|---|---|---|
@@ -544,8 +603,9 @@ pytest id), the hint shape (`none`, or a regular expression), and an example tha
 | `ParameterError` | `missing-parameter` | `^pass it in params: to_sql` | `shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c")` |
 | `ParameterError` | `parameter-type` | `^pass a str with no NUL or surrogate$` | `shop.to_sql("MATCH (c:Customer {country: $country}) RETURN c", {"country": b"SECRET"})` |
 | `ParameterError` | `selector-unknown-label` | `^labels: :Customer, :Order$` | `shop.to_sql("MATCH (c:$kind) RETURN c", {"kind": "Xyzzy"})` |
-| `LimitExceededError` | `query-too-long` | none | `limited.to_sql("MATCH (c:Customer) RETURN c")` |
-| `LimitExceededError` | `nesting-too-deep` | none | `nested.to_sql("MATCH (c:Customer) WHERE (((c.name = 'x'))) RETURN c")` |
+| `LimitExceededError` | `query-too-long` | `^raise Limits\(max_query_length=\.\.\.\) or send a shorter query$` | `limited.to_sql("MATCH (c:Customer) RETURN c")` |
+| `LimitExceededError` | `nesting-too-deep` | `^raise Limits\(max_nesting=\.\.\.\) or simplify the parentheses$` | `nested.to_sql("MATCH (c:Customer) WHERE (((c.name = 'x'))) RETURN c")` |
+| `LimitExceededError` | `pattern-too-large` | `^raise Limits\(max_pattern_size=\.\.\.\) or write a shorter pattern$` | `limited_pattern.to_sql("MATCH (c:Customer)-[:PLACED]->(o:Order) RETURN c")` |
 | `SchemaError` | `edge-no-side` | none | `Edge("PLACED", customer, order)` |
 | `SchemaError` | `invalid-identifier` | none | `Node("a" * 4096, table="t", key="id")` |
 | `SchemaError` | `duplicate-label` | none | `Schema(nodes=[customer, customer])` |
@@ -591,8 +651,10 @@ show_error(lambda: shop.to_sql("MATCH (c:$kind) RETURN c", {"kind": "Xyzzy"}))
 
 limited = Schema(nodes=[customer, order], limits=Limits(max_query_length=10))
 nested = Schema(nodes=[customer, order], limits=Limits(max_nesting=2))
+limited_pattern = Schema(nodes=[customer, order], limits=Limits(max_pattern_size=1))
 show_error(lambda: limited.to_sql("MATCH (c:Customer) RETURN c"))
 show_error(lambda: nested.to_sql("MATCH (c:Customer) WHERE (((c.name = 'x'))) RETURN c"))
+show_error(lambda: limited_pattern.to_sql("MATCH (c:Customer)-[:PLACED]->(o:Order) RETURN c"))
 
 show_error(lambda: Edge("PLACED", customer, order))
 show_error(lambda: Node("a" * 4096, table="t", key="id"))

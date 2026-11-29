@@ -26,6 +26,7 @@ from cypher2sql._errors import (
     LimitExceededError,
     Span,
     UnsupportedCypherError,
+    _limit_hint,
 )
 from cypher2sql._lexer import (
     Token,
@@ -220,6 +221,7 @@ class _ParserBase:
                     f"nesting is deeper than max_nesting ({self._limits.max_nesting})",
                     query=self._query,
                     span=span,
+                    hint=_limit_hint("max_nesting", "simplify the parentheses"),
                 )
             yield
         finally:

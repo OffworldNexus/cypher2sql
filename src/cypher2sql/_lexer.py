@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
 
-from ._errors import CypherSyntaxError, LimitExceededError, Span, bounded_text
+from ._errors import CypherSyntaxError, LimitExceededError, Span, _limit_hint, bounded_text
 from ._limits import Limits
 from ._template import Interpolation, TemplateLike
 
@@ -191,6 +191,7 @@ def tokenize(text: str, limits: Limits) -> tuple[Token, ...]:
             f"query is {len(text)} characters; max_query_length is {limits.max_query_length}",
             query=text,
             span=(limits.max_query_length, min(len(text), limits.max_query_length + 1)),
+            hint=_limit_hint("max_query_length", "send a shorter query"),
         )
     return (*_Scanner(text).scan(), _end_token(len(text)))
 
@@ -331,6 +332,7 @@ def _check_length(
         f"query is {counted} characters; max_query_length is {limits.max_query_length}",
         query=text,
         span=(offset, min(len(text), offset + 1)),
+        hint=_limit_hint("max_query_length", "send a shorter query"),
     )
 
 

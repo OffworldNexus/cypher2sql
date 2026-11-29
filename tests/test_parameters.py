@@ -10,7 +10,6 @@ snapshots, so per-label SQL and determinism stay visible.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 
 import psycopg
 import pytest
@@ -28,9 +27,8 @@ from cypher2sql import (
     SQLQuery,
     UnsupportedCypherError,
 )
-
-REPO = Path(__file__).resolve().parent.parent
-SNAPSHOTS = REPO / "tests" / "snapshots"
+from tests import ddl
+from tests.helpers import snapshot
 
 CUSTOMER = Node("Customer", table="customer", key="id", properties={"name": str, "country": str})
 PRODUCT = Node(
@@ -85,21 +83,7 @@ class _NameTemplate:
     interpolations: tuple[()] = ()
 
 
-DDL = """
-CREATE TABLE customer (id int PRIMARY KEY, name text NOT NULL, country text);
-CREATE TABLE product (sku text PRIMARY KEY, price_cents int NOT NULL);
-CREATE TABLE "order" (id int PRIMARY KEY, customer_id int REFERENCES customer);
-CREATE TABLE order_line (
-    order_id int REFERENCES "order",
-    product_sku text REFERENCES product,
-    PRIMARY KEY (order_id, product_sku)
-);
-CREATE TABLE review (
-    customer_id int REFERENCES customer,
-    product_sku text REFERENCES product,
-    stars int NOT NULL,
-    PRIMARY KEY (customer_id, product_sku)
-);
+SHOP_ROWS = """
 INSERT INTO customer VALUES (1, 'Ada', 'FR'), (2, 'Grace', 'US'), (3, 'Alan', NULL);
 INSERT INTO product VALUES ('MUG', 900), ('LAMP', 4500), ('BOOK', 1500);
 INSERT INTO "order" VALUES (10, 1), (11, 2), (12, 3);
@@ -110,16 +94,13 @@ INSERT INTO review VALUES (1, 'LAMP', 5), (2, 'MUG', 2), (3, 'BOOK', 4);
 
 @pytest.fixture
 def shop(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
-    db.execute(DDL)
+    ddl.create_shop_tables(db, order_line={"order_id": "int", "product_sku": "text"})
+    db.execute(SHOP_ROWS)
     return db
 
 
 def keys(conn: psycopg.Connection[tuple[object, ...]], query: SQLQuery) -> list[tuple[object, ...]]:
     return sorted(conn.execute(query.sql, query.params).fetchall())
-
-
-def snapshot(name: str) -> str:
-    return (SNAPSHOTS / name).read_text(encoding="utf-8").rstrip("\n")
 
 
 # ---------------------------------------------------------------- one template, many types
@@ -310,6 +291,31 @@ def test_a_selector_value_cannot_forge_a_message_line(value: str) -> None:
     assert len(lines) == 4
     assert lines[0].startswith("parameter $kind names no declared label:")
     assert lines[3].startswith("hint: ")
+
+
+def test_a_quoted_selector_echo_escapes_quotes_and_controls() -> None:
+    value = "'\x00\u202e" + "a" * 10_000
+    with pytest.raises(ParameterError) as caught:
+        SHOP.to_sql(TEMPLATE, {"kind": value})
+
+    error = caught.value
+    assert len(str(error).splitlines()) == 4
+    prefix = "parameter $kind names no declared label: "
+    assert error.reason.startswith(prefix)
+    echo = error.reason[len(prefix) :]
+    assert echo.startswith("'")
+    assert echo.endswith("'")
+    assert len(echo.encode("utf-8")) <= 63
+    body = echo[1:-1]
+    assert "\x00" not in body
+    assert "\u202e" not in body
+    assert "\\x00" in body
+    assert "\\u202e" in body
+    # Every inner quote is escaped, so the enclosing pair is the only unescaped quoting.
+    assert body.replace("\\'", "").count("'") == 0
+    hint = error.hint or ""
+    assert len(hint.encode("utf-8")) <= 63
+    assert "a" * 64 not in hint
 
 
 def test_a_list_or_tuple_of_labels_is_not_supported() -> None:

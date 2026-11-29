@@ -25,6 +25,7 @@ from cypher2sql._errors import (
     LimitExceededError,
     Span,
     UnsupportedCypherError,
+    _limit_hint,
     bounded_text,
 )
 from cypher2sql._ir import (
@@ -39,6 +40,8 @@ from cypher2sql._ir import (
     BUntypedRecursive,
     Orientation,
     carrier,
+    edge_identity,
+    walk_identities,
 )
 from cypher2sql._schema import (
     EdgeType,
@@ -56,7 +59,7 @@ from ._base import (
     _RelSlot,
     _UntypedResolution,
 )
-from ._edges import _as_chain, _deepest, _edge_identity, _hop, _walk_identities, _zero_left_key
+from ._edges import _as_chain, _deepest, _hop, _zero_left_key
 from ._patterns import _Patterns
 
 
@@ -105,6 +108,7 @@ class _Build(_Patterns):
                 f"pattern has {self._used} elements; max_pattern_size is {limit}",
                 query=self._text,
                 span=span,
+                hint=_limit_hint("max_pattern_size", "write a shorter pattern"),
             )
         constraints = () if where is None else _constraint_groups(where.expr)
         self._flatten(paths, constraints)
@@ -338,6 +342,7 @@ class _Build(_Patterns):
                 f"pattern has {total} elements; max_pattern_size is {limit}",
                 query=self._text,
                 span=span,
+                hint=_limit_hint("max_pattern_size", "write a shorter pattern"),
             )
         self._used = total
         nodes.sort(key=lambda node: node.id)
@@ -374,7 +379,7 @@ class _Build(_Patterns):
                         self._inferred_slot[index],
                         tuple(
                             dict.fromkeys(
-                                _edge_identity(rel.edge_type)
+                                edge_identity(rel.edge_type)
                                 for path in inferred[index].alternatives
                                 for rel in path.rels
                             )
@@ -387,7 +392,7 @@ class _Build(_Patterns):
                 occurrences.append(
                     (
                         self._recursive_slot[index],
-                        _walk_identities(walk),
+                        walk_identities(walk),
                         "untyped" if isinstance(walk, BUntypedRecursive) else "recursive",
                     )
                 )

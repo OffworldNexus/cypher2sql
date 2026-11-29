@@ -132,6 +132,12 @@ _TRIGGERS: dict[str, tuple[str | None, Callable[[], object]]] = {
             "MATCH (c:Customer) WHERE (((c.name = 'x'))) RETURN c"
         ),
     ),
+    "pattern-too-large": (
+        "MATCH (c:Customer)-[:PLACED]->(o:Order) RETURN c",
+        lambda: Schema(nodes=[CUSTOMER, ORDER], limits=Limits(max_pattern_size=1)).to_sql(
+            "MATCH (c:Customer)-[:PLACED]->(o:Order) RETURN c"
+        ),
+    ),
     "edge-no-side": (None, lambda: Edge("PLACED", CUSTOMER, ORDER)),
     "invalid-identifier": (None, lambda: Node("a" * 4096, table="t", key="id")),
     "duplicate-label": (None, lambda: Schema(nodes=[CUSTOMER, CUSTOMER])),
