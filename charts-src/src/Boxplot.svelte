@@ -7,6 +7,7 @@
   import { milliseconds } from "./lib/format.js";
   import { logScale } from "./lib/logScale.js";
   import { palette, surfaceVars } from "./lib/theme.svelte.js";
+  import { boxProblem } from "./lib/validate.js";
 
   let width = $state(0);
   let height = $state(0);
@@ -14,7 +15,10 @@
   // One row per (shape, engine): two boxes per shape, PostgreSQL above Neo4j. The build computed
   // min/q1/median/q3/max/outliers from the artifact's raw `samples_ms`, so the drawn five numbers
   // are the published ones, not a second estimate.
-  const rows = bench.box;
+  const rows = Array.isArray(bench?.box) ? bench.box : [];
+  const problem = boxProblem(bench?.box);
+  if (problem) console.error(`c2s-boxplot: ${problem}`);
+
   const categories = rows.map((row) => row.category);
   const bandPadding = 0.2;
   const labels = new Map(
@@ -58,106 +62,112 @@
       <span class="legend__swatch" style={`background:${colours.neo4j}`}></span>Neo4j
     </span>
   </p>
-  <div class="chart" bind:clientWidth={width} bind:clientHeight={height}>
-    {#if width > 40 && height > 40}
-      <Chart
-        data={rows}
-        x="median"
-        y="category"
-        valueAxis="x"
-        xScale={axis}
-        xDomain={xDomain}
-        yDomain={categories}
-        width={width}
-        height={height}
-        padding={padding}
-        bandPadding={bandPadding}
-        axis={false}
-        grid={false}
-        rule={false}
-        labels={false}
-        points={false}
-        highlight={false}
-      >
-        <Layer>
-          <Grid x={{ stroke: colours.grid, strokeWidth: 1 }} />
-          {#each rows as row (row.category)}
-            <BoxPlot
-              data={row}
-              min="min"
-              q1="q1"
-              median="median"
-              q3="q3"
-              max="max"
-              outliers="outliers"
-              capWidth={0.5}
-              radius={2}
-              outlierRadius={compact ? 2 : 2.5}
-              fill={row.engineKey === "postgres" ? colours.postgres : colours.neo4j}
-              fillOpacity={0.9}
-              stroke={row.engineKey === "postgres" ? colours.postgres : colours.neo4j}
-              strokeWidth={1.1}
-              tooltip
+  {#if problem}
+    <p class="c2s-error" role="alert">Chart failed to render: {problem}.</p>
+  {:else}
+    <div class="chart" bind:clientWidth={width} bind:clientHeight={height}>
+      {#if width > 0 && height > 0}
+        <Chart
+          data={rows}
+          x="median"
+          y="category"
+          valueAxis="x"
+          xScale={axis}
+          xDomain={xDomain}
+          yDomain={categories}
+          width={width}
+          height={height}
+          padding={padding}
+          bandPadding={bandPadding}
+          axis={false}
+          grid={false}
+          rule={false}
+          labels={false}
+          points={false}
+          highlight={false}
+        >
+          <Layer>
+            <Grid x={{ stroke: colours.grid, strokeWidth: 1 }} />
+            {#each rows as row (row.category)}
+              <BoxPlot
+                data={row}
+                min="min"
+                q1="q1"
+                median="median"
+                q3="q3"
+                max="max"
+                outliers="outliers"
+                capWidth={0.5}
+                radius={2}
+                outlierRadius={compact ? 2 : 2.5}
+                fill={row.engineKey === "postgres" ? colours.postgres : colours.neo4j}
+                fillOpacity={0.9}
+                stroke={row.engineKey === "postgres" ? colours.postgres : colours.neo4j}
+                strokeWidth={1.1}
+                tooltip
+              />
+            {/each}
+            <Axis
+              placement="right"
+              tickLength={0}
+              tickMarks={false}
+              format={medianLabel}
+              tickLabelProps={{ fontSize: compact ? 9 : 10, fill: colours.text, dx: 2 }}
             />
-          {/each}
-          <Axis
-            placement="right"
-            tickLength={0}
-            tickMarks={false}
-            format={medianLabel}
-            tickLabelProps={{ fontSize: compact ? 9 : 10, fill: colours.text, dx: 2 }}
-          />
-          <Axis
-            placement="left"
-            tickLength={0}
-            tickMarks={false}
-            format={tickLabel}
-            tickLabelProps={{ fontSize, fill: colours.text, dy: halfStep }}
-          />
-          <Axis
-            placement="bottom"
-            label="ms, log scale · lower is better"
-            labelProps={{ fontSize: compact ? 9.5 : 10.5, fill: colours.muted }}
-            tickLabelProps={{ fontSize, fill: colours.text }}
-            tickLength={3}
-          />
-        </Layer>
-        <Tooltip.Root portal={false} variant="none" classes={{ content: "c2s-tip" }}>
-          {#snippet children({ data })}
-            <p class="c2s-tip__title">{data.label}</p>
-            <div class="c2s-tip__row">
-              <span>Engine</span>
-              <strong>{data.engine}</strong>
-            </div>
-            <div class="c2s-tip__row">
-              <span>Median</span>
-              <strong>{data.median.toFixed(3)} ms</strong>
-            </div>
-            <div class="c2s-tip__row c2s-tip__muted">
-              <span>Quartiles</span>
-              <span>
-                {data.q1.toFixed(3)} – {data.q3.toFixed(3)} ms
-              </span>
-            </div>
-            <div class="c2s-tip__row c2s-tip__muted">
-              <span>Whiskers</span>
-              <span>
-                {data.min.toFixed(3)} – {data.max.toFixed(3)} ms
-              </span>
-            </div>
-            <div class="c2s-tip__row c2s-tip__muted">
-              <span>Outliers</span>
-              <span>{data.outliers.length} of {data.samples} runs</span>
-            </div>
-            <div class="c2s-tip__row c2s-tip__muted">
-              <span>Rows returned</span>
-              <span>{data.rows}</span>
-            </div>
-          {/snippet}
-        </Tooltip.Root>
-      </Chart>
-    {/if}
-  </div>
+            <Axis
+              placement="left"
+              tickLength={0}
+              tickMarks={false}
+              format={tickLabel}
+              tickLabelProps={{ fontSize, fill: colours.text, dy: halfStep }}
+            />
+            <Axis
+              placement="bottom"
+              label="ms, log scale · lower is better"
+              labelProps={{ fontSize: compact ? 9.5 : 10.5, fill: colours.muted }}
+              tickLabelProps={{ fontSize, fill: colours.text }}
+              tickLength={3}
+            />
+          </Layer>
+          <Tooltip.Root portal={false} variant="none" classes={{ content: "c2s-tip" }}>
+            {#snippet children({ data })}
+              <p class="c2s-tip__title">{data.label}</p>
+              <div class="c2s-tip__row">
+                <span>Engine</span>
+                <strong>{data.engine}</strong>
+              </div>
+              <div class="c2s-tip__row">
+                <span>Median</span>
+                <strong>{data.median.toFixed(3)} ms</strong>
+              </div>
+              <div class="c2s-tip__row c2s-tip__muted">
+                <span>Quartiles</span>
+                <span>
+                  {data.q1.toFixed(3)} – {data.q3.toFixed(3)} ms
+                </span>
+              </div>
+              <div class="c2s-tip__row c2s-tip__muted">
+                <span>Whiskers</span>
+                <span>
+                  {data.min.toFixed(3)} – {data.max.toFixed(3)} ms
+                </span>
+              </div>
+              <div class="c2s-tip__row c2s-tip__muted">
+                <span>Outliers</span>
+                <span>{data.outliers.length} of {data.samples} runs</span>
+              </div>
+              <div class="c2s-tip__row c2s-tip__muted">
+                <span>Rows returned</span>
+                <span>{data.rows}</span>
+              </div>
+            {/snippet}
+          </Tooltip.Root>
+        </Chart>
+      {:else}
+        <p class="c2s-placeholder" role="status">Chart has no size yet; it will draw as soon as the page gives it one.</p>
+      {/if}
+    </div>
+  {/if}
 </div>
 
 <style>

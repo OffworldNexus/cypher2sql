@@ -1,6 +1,10 @@
 /* Published chrome for the two custom elements. This file is extracted from the bundle and loaded
    by the docs page through `extra_css`; each component's own scoped styles are injected by the
-   Svelte runtime when the element is defined. */
+   Svelte runtime when the element is defined.
+
+   The host does NOT carry a height: the `.chart` wrapper in
+   `docs/assets/stylesheets/extra.css` owns the box, so the element is already 460/500 px tall on
+   the very first layout pass even if this file arrives late. The element only fills it. */
 
 c2s-speedup,
 c2s-boxplot {
@@ -8,26 +12,28 @@ c2s-boxplot {
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
-  margin: 1.25rem 0;
+  margin: 0;
   font-family: inherit;
 }
 
-c2s-speedup {
-  height: 460px;
+/* Both are rendered into the light DOM by the page, so this chrome is not scoped. */
+
+.c2s-error {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  color: var(--c2s-error, #b91c1c);
+  font-size: 12px;
+  line-height: 1.35;
 }
 
-c2s-boxplot {
-  height: 500px;
-}
-
-@media (max-width: 600px) {
-  c2s-speedup {
-    height: 440px;
-  }
-
-  c2s-boxplot {
-    height: 540px;
-  }
+.c2s-placeholder {
+  margin: 0;
+  color: var(--c2s-muted);
+  font-size: 11px;
+  line-height: 1.35;
 }
 
 .c2s-tip {

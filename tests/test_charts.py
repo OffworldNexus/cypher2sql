@@ -127,11 +127,15 @@ def test_the_stylesheet_carries_the_element_contract() -> None:
     assert STYLESHEET.is_file(), f"{STYLESHEET.relative_to(REPO)} is the committed stylesheet"
     css = STYLESHEET.read_text(encoding="utf-8")
     for tag in ELEMENTS:
-        assert tag in css, f"no host rule sizes <{tag}>"
-    assert re.search(r"c2s-speedup\s*\{[^}]*height:\s*\d+px", css), "no fixed, responsive height"
+        assert tag in css, f"no host rule lays out <{tag}>"
+    assert not re.search(r"c2s-(?:speedup|boxplot)\s*\{[^}]*\bheight\s*:", css), (
+        "the host must not carry a height: the `.chart` wrapper in extra.css owns the box, so the "
+        "element is already sized before this sheet arrives"
+    )
     assert "width:100%" in css.replace(" ", ""), "the elements are not full width"
     assert "prefers-color-scheme" not in css, "the palettes are passed from the module, not CSS"
     assert ".c2s-tip" in css, "the tooltip chrome is missing from the published stylesheet"
+    assert ".c2s-error" in css, "the visible failure surface is missing from the stylesheet"
 
 
 def test_the_published_data_is_the_artifact() -> None:
@@ -184,6 +188,13 @@ def test_the_box_plot_has_two_boxes_per_shape_from_the_raw_samples() -> None:
     assert [row["kind"] for row in rows] == [kind for kind in range(1, 7) for _ in (0, 1)]
     assert [row["engine"] for row in rows] == ["PostgreSQL", "Neo4j"] * 6
     assert len({row["category"] for row in rows}) == 12, "two boxes share one band"
+    for row in rows:
+        for key in ("min", "q1", "median", "q3", "max"):
+            value = row[key]
+            assert isinstance(value, (int, float)), f"{row['category']} has no numeric {key}"
+            assert math.isfinite(value), f"{row['category']} has no finite {key}"
+        assert isinstance(row["outliers"], list)
+        assert row["samples"] == 25, f"{row['category']} must carry the 25 raw runs"
 
     by_category = {row["category"]: row for row in rows}
     for shape in report.shapes:
@@ -259,6 +270,49 @@ def test_the_performance_page_mounts_both_elements(built_site: Path) -> None:
     for caption in ("Each bar is how many times faster", "One box per engine and shape"):
         assert caption in source, f"the caption for a chart is missing: {caption!r}"
     assert "lower is better" in source, "the chart captions no longer say which direction wins"
+
+
+def test_each_element_sits_in_a_sized_chart_wrapper(built_site: Path) -> None:
+    """A custom element is a block box: inside a Markdown `<p>` it inherits the paragraph, and with
+    no wrapper height a late or failed bundle collapses it to nothing. The wrapper owns the box."""
+    page = built_site.read_text(encoding="utf-8")
+    assert not re.search(r"<p>\s*<c2s-", page), (
+        "an element is paragraph-nested; it belongs in a div"
+    )
+    source = PERFORMANCE.read_text(encoding="utf-8")
+    for tag, kind in (("c2s-speedup", "speedup"), ("c2s-boxplot", "boxplot")):
+        pattern = rf'<div class="chart chart--{kind}">\s*<{tag}\b[^>]*>\s*</{tag}>\s*</div>'
+        assert re.search(pattern, source), (
+            f"docs/performance.md must wrap <{tag}> in "
+            f'<div class="chart chart--{kind}">…</div> exactly'
+        )
+        assert re.search(pattern, page), f"the built page lost the .chart--{kind} wrapper"
+
+
+def test_the_chart_wrapper_owns_the_height() -> None:
+    css = EXTRA_CSS.read_text(encoding="utf-8")
+    block = re.search(r"\.chart\s*\{([^}]*)\}", css)
+    assert block, "extra.css has no shared .chart block"
+    body = block.group(1)
+    assert "display: block" in body, "the chart wrapper is not a block box"
+    assert "width: 100%" in body, "the chart wrapper is not full width"
+    for kind, height in (("speedup", 460), ("boxplot", 500)):
+        rule = re.search(rf"\.chart--{kind}\s*\{{([^}}]*)\}}", css)
+        assert rule, f"extra.css has no .chart--{kind} height"
+        assert f"height: {height}px" in rule.group(1), (
+            f".chart--{kind} must be {height}px tall; found {rule.group(1).strip()!r}"
+        )
+    assert re.search(r"\.chart > c2s-speedup,\s*\.chart > c2s-boxplot\s*\{([^}]*)\}", css), (
+        "the element must fill its wrapper (display/width/height/margin)"
+    )
+    mobile = re.search(
+        r"@media \(max-width: 600px\)\s*\{.*?\.chart--boxplot\s*\{([^}]*)\}", css, re.DOTALL
+    )
+    assert mobile, "the mobile chart heights are missing"
+    assert "height: 540px" in mobile.group(1), "the mobile box plot height is missing"
+    assert re.search(r"\.chart--speedup:not\(:has\(c2s-speedup:defined\)\)::after", css), (
+        "an undefined element would leave a silent hole"
+    )
 
 
 def test_the_chart_frame_style_is_gone() -> None:

@@ -6,7 +6,7 @@ Six shop query shapes and a one-time load, measured on identical rows on both en
 
 **One-time load of the same 603,500 rows: 8.781 s in PostgreSQL against 26.786 s for Neo4j (3.1×), and no migration at all for PostgreSQL.**
 
-<c2s-speedup role="img" aria-label="Bar chart: PostgreSQL is 1.6× to 17.1× faster than Neo4j on all six query shapes, median 6.1×. Higher is better."></c2s-speedup>
+<div class="chart chart--speedup"><c2s-speedup role="img" aria-label="Bar chart: PostgreSQL is 1.6× to 17.1× faster than Neo4j on all six query shapes, median 6.1×. Higher is better."></c2s-speedup></div>
 
 *Each bar is how many times faster PostgreSQL answered that shape. All six clear the 1× line, which is "same as Neo4j", so higher is better here. Both figures are end-to-end, and every Neo4j number includes its HTTP round trip. [Method and caveats](#methodology).*
 
@@ -23,7 +23,7 @@ All figures are milliseconds as p50 / p95 over 25 timed runs; lower is better.
 | 5. Property filter (95) | 0.532 / 0.583 | 2.857 / 3.447 |
 | 6. Paging (20) | 0.377 / 0.473 | 2.542 / 3.252 |
 
-<c2s-boxplot role="img" aria-label="Box plot of end-to-end latency per query shape: two boxes per shape, PostgreSQL and Neo4j, on a log millisecond axis. PostgreSQL is lower on every shape."></c2s-boxplot>
+<div class="chart chart--boxplot"><c2s-boxplot role="img" aria-label="Box plot of end-to-end latency per query shape: two boxes per shape, PostgreSQL and Neo4j, on a log millisecond axis. PostgreSQL is lower on every shape."></c2s-boxplot></div>
 
 *One box per engine and shape over the same 25 timed runs: the box spans the quartiles, the whiskers 1.5×IQR, dots are outliers, and the number is the median. Log millisecond axis; lower is better. Every Neo4j figure includes its HTTP round trip.*
 

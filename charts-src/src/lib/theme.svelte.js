@@ -17,6 +17,7 @@ const LIGHT = Object.freeze({
   muted: "#4b5563",
   postgres: "#4f46e5",
   neo4j: "#ea580c",
+  error: "#b91c1c",
   tipBackground: "#ffffff",
   tipBorder: "#e5e7eb",
 });
@@ -28,6 +29,7 @@ const DARK = Object.freeze({
   muted: "#94a3b8",
   postgres: "#818cf8",
   neo4j: "#fb923c",
+  error: "#fca5a5",
   tipBackground: "#0f172a",
   tipBorder: "#334155",
 });
@@ -135,6 +137,7 @@ export function surfaceVars(colours) {
     `--c2s-text:${colours.text}`,
     `--c2s-muted:${colours.muted}`,
     `--c2s-grid:${colours.grid}`,
+    `--c2s-error:${colours.error}`,
     `--c2s-tip-background:${colours.tipBackground}`,
     `--c2s-tip-border:${colours.tipBorder}`,
   ].join(";");

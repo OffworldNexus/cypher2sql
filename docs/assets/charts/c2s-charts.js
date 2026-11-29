@@ -31390,6 +31390,7 @@ var $j = Object.freeze({
 	muted: "#4b5563",
 	postgres: "#4f46e5",
 	neo4j: "#ea580c",
+	error: "#b91c1c",
 	tipBackground: "#ffffff",
 	tipBorder: "#e5e7eb"
 }), eM = Object.freeze({
@@ -31399,6 +31400,7 @@ var $j = Object.freeze({
 	muted: "#94a3b8",
 	postgres: "#818cf8",
 	neo4j: "#fb923c",
+	error: "#fca5a5",
 	tipBackground: "#0f172a",
 	tipBorder: "#334155"
 }), tM = typeof window < "u" && typeof window.matchMedia == "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null, nM = tM?.matches ?? !1, rM = null;
@@ -31455,241 +31457,88 @@ function dM(e) {
 		`--c2s-text:${e.text}`,
 		`--c2s-muted:${e.muted}`,
 		`--c2s-grid:${e.grid}`,
+		`--c2s-error:${e.error}`,
 		`--c2s-tip-background:${e.tipBackground}`,
 		`--c2s-tip-border:${e.tipBorder}`
 	].join(";");
 }
+// src/lib/validate.js
+var fM = [
+	"min",
+	"q1",
+	"median",
+	"q3",
+	"max"
+];
+function pM(e) {
+	return typeof e == "number" && Number.isFinite(e);
+}
+function mM(e) {
+	if (!Array.isArray(e)) return "the published box data is missing";
+	if (e.length !== 12) return `expected 12 boxes (two per shape), found ${e.length}`;
+	for (let t of e) {
+		let e = `box ${t?.category ?? "(no category)"}`;
+		if (!t || typeof t != "object") return `${e} is not an object`;
+		for (let n of fM) if (!pM(t[n])) return `${e} has no finite ${n}`;
+		if (!(t.min <= t.q1 && t.q1 <= t.median && t.median <= t.q3 && t.q3 <= t.max)) return `${e} is not ordered min <= q1 <= median <= q3 <= max`;
+		if (!Array.isArray(t.outliers)) return `${e} has no outlier list`;
+	}
+	return null;
+}
+function hM(e, t) {
+	if (!Array.isArray(e)) return "the published hero data is missing";
+	if (e.length !== 6) return `expected 6 bars (one per shape), found ${e.length}`;
+	for (let t of e) {
+		let e = `bar ${t?.label ?? "(no label)"}`;
+		if (!t || typeof t != "object") return `${e} is not an object`;
+		if (!pM(t.ratio) || t.ratio <= 0) return `${e} has no positive ratio`;
+		if (typeof t.label != "string" || t.label.length === 0) return `${e} has no label`;
+		if (!pM(t.pg_p50) || !pM(t.neo_p50)) return `${e} has no finite p50 pair`;
+	}
+	return !pM(t?.max) || !pM(t?.median) ? "the headline has no finite maximum and median" : null;
+}
 R(), z(), Y(), FS();
-var fM = /* @__PURE__ */ To("<!> <!> <!> <!> <!>", 1), pM = /* @__PURE__ */ To("<p class=\"c2s-tip__title\"> </p> <div class=\"c2s-tip__row\"><span>Engine</span> <strong> </strong></div> <div class=\"c2s-tip__row\"><span>Median</span> <strong> </strong></div> <div class=\"c2s-tip__row c2s-tip__muted\"><span>Quartiles</span> <span> </span></div> <div class=\"c2s-tip__row c2s-tip__muted\"><span>Whiskers</span> <span> </span></div> <div class=\"c2s-tip__row c2s-tip__muted\"><span>Outliers</span> <span> </span></div> <div class=\"c2s-tip__row c2s-tip__muted\"><span>Rows returned</span> <span> </span></div>", 1), mM = /* @__PURE__ */ To("<!> <!>", 1), hM = /* @__PURE__ */ To("<div class=\"frame svelte-1nsn20p\"><p class=\"title svelte-1nsn20p\">End-to-end latency by query shape</p> <p class=\"subtitle svelte-1nsn20p\">25 timed runs per box · box = quartiles, whisker = 1.5×IQR, dot = outlier · log ms, lower is\n    better · number = median</p> <p class=\"legend svelte-1nsn20p\"><span class=\"legend__item svelte-1nsn20p\"><span class=\"legend__swatch svelte-1nsn20p\"></span>PostgreSQL</span> <span class=\"legend__item svelte-1nsn20p\"><span class=\"legend__swatch svelte-1nsn20p\"></span>Neo4j</span></p> <div class=\"chart svelte-1nsn20p\"><!></div></div>"), gM = {
+var gM = /* @__PURE__ */ To("<p class=\"c2s-error\" role=\"alert\"> </p>"), _M = /* @__PURE__ */ To("<!> <!> <!> <!> <!>", 1), vM = /* @__PURE__ */ To("<p class=\"c2s-tip__title\"> </p> <div class=\"c2s-tip__row\"><span>Engine</span> <strong> </strong></div> <div class=\"c2s-tip__row\"><span>Median</span> <strong> </strong></div> <div class=\"c2s-tip__row c2s-tip__muted\"><span>Quartiles</span> <span> </span></div> <div class=\"c2s-tip__row c2s-tip__muted\"><span>Whiskers</span> <span> </span></div> <div class=\"c2s-tip__row c2s-tip__muted\"><span>Outliers</span> <span> </span></div> <div class=\"c2s-tip__row c2s-tip__muted\"><span>Rows returned</span> <span> </span></div>", 1), yM = /* @__PURE__ */ To("<!> <!>", 1), bM = /* @__PURE__ */ To("<p class=\"c2s-placeholder\" role=\"status\">Chart has no size yet; it will draw as soon as the page gives it one.</p>"), xM = /* @__PURE__ */ To("<div class=\"chart svelte-1nsn20p\"><!></div>"), SM = /* @__PURE__ */ To("<div class=\"frame svelte-1nsn20p\"><p class=\"title svelte-1nsn20p\">End-to-end latency by query shape</p> <p class=\"subtitle svelte-1nsn20p\">25 timed runs per box · box = quartiles, whisker = 1.5×IQR, dot = outlier · log ms, lower is\n    better · number = median</p> <p class=\"legend svelte-1nsn20p\"><span class=\"legend__item svelte-1nsn20p\"><span class=\"legend__swatch svelte-1nsn20p\"></span>PostgreSQL</span> <span class=\"legend__item svelte-1nsn20p\"><span class=\"legend__swatch svelte-1nsn20p\"></span>Neo4j</span></p> <!></div>"), CM = {
 	hash: "svelte-1nsn20p",
 	code: ".frame.svelte-1nsn20p {box-sizing:border-box;display:flex;flex-direction:column;gap:2px;width:100%;height:100%;padding:10px 12px 8px;background:var(--c2s-surface);color:var(--c2s-text);border-radius:8px;overflow:hidden;}.title.svelte-1nsn20p {margin:0;font-size:15px;font-weight:650;line-height:1.25;letter-spacing:-0.01em;}.subtitle.svelte-1nsn20p {margin:0;font-size:11px;line-height:1.3;color:var(--c2s-muted);}.legend.svelte-1nsn20p {display:flex;flex-wrap:wrap;align-items:center;gap:0 12px;margin:0 0 2px;font-size:10.5px;line-height:1.3;color:var(--c2s-muted);}.legend__item.svelte-1nsn20p {display:inline-flex;align-items:center;gap:4px;white-space:nowrap;}.legend__swatch.svelte-1nsn20p {width:10px;height:10px;border-radius:2px;flex:none;}.chart.svelte-1nsn20p {position:relative;flex:1 1 auto;min-width:0;min-height:0;width:100%;}.chart.svelte-1nsn20p .lc-root-container {width:100%;}"
 };
-function _M(e, t) {
-	k(t, !0), cc(e, gM);
-	let n = /* @__PURE__ */ N(0), r = /* @__PURE__ */ N(0), i = qj.box, a = i.map((e) => e.category), o = .2, s = new Map(i.map((e) => [e.category, e.engineKey === "postgres" ? e.label : ""])), c = Qj(), l = [.25, 200], u = /* @__PURE__ */ M(uM), d = /* @__PURE__ */ M(() => F(n) > 0 && F(n) < 430), f = /* @__PURE__ */ M(() => F(d) ? 9.5 : 10.5), p = /* @__PURE__ */ M(() => ({
+function wM(e, t) {
+	k(t, !0), cc(e, CM);
+	let n = /* @__PURE__ */ N(0), r = /* @__PURE__ */ N(0), i = Array.isArray(qj?.box) ? qj.box : [], a = mM(qj?.box);
+	a && console.error(`c2s-boxplot: ${a}`);
+	let o = i.map((e) => e.category), s = .2, c = new Map(i.map((e) => [e.category, e.engineKey === "postgres" ? e.label : ""])), l = Qj(), u = [.25, 200], d = /* @__PURE__ */ M(uM), f = /* @__PURE__ */ M(() => F(n) > 0 && F(n) < 430), p = /* @__PURE__ */ M(() => F(f) ? 9.5 : 10.5), m = /* @__PURE__ */ M(() => ({
 		top: 6,
-		right: F(d) ? 36 : 48,
+		right: F(f) ? 36 : 48,
 		bottom: 32,
-		left: F(d) ? 78 : 112
-	})), m = /* @__PURE__ */ M(() => Math.max(0, F(r) - F(p).top - F(p).bottom) / (2 * (a.length + o))), h = (e) => s.get(String(e)) ?? "", g = (e) => {
+		left: F(f) ? 78 : 112
+	})), h = /* @__PURE__ */ M(() => Math.max(0, F(r) - F(m).top - F(m).bottom) / (2 * (o.length + s))), g = (e) => c.get(String(e)) ?? "", _ = (e) => {
 		let t = i.find((t) => t.category === String(e));
 		return t ? Yj(t.median) : "";
 	};
-	var _ = hM(), v = L(na(_), 4), y = na(v), b = na(y);
-	ye(), ve(y);
-	var x = L(y, 2), S = na(x);
-	ye(), ve(x), ve(v);
-	var C = L(v, 2), w = na(C), T = (e) => {
-		Dj(e, {
-			get data() {
-				return i;
-			},
-			x: "median",
-			y: "category",
-			valueAxis: "x",
-			get xScale() {
-				return c;
-			},
-			get xDomain() {
-				return l;
-			},
-			get yDomain() {
-				return a;
-			},
-			get width() {
-				return F(n);
-			},
-			get height() {
-				return F(r);
-			},
-			get padding() {
-				return F(p);
-			},
-			bandPadding: o,
-			axis: !1,
-			grid: !1,
-			rule: !1,
-			labels: !1,
-			points: !1,
-			highlight: !1,
-			children: (e, t) => {
-				var n = mM(), r = I(n);
-				gA(r, {
-					children: (e, t) => {
-						var n = fM(), r = I(n);
-						{
-							let e = /* @__PURE__ */ M(() => ({
-								stroke: F(u).grid,
-								strokeWidth: 1
-							}));
-							GA(r, { get x() {
-								return F(e);
-							} });
-						}
-						var a = L(r, 2);
-						Fs(a, 17, () => i, (e) => e.category, (e, t) => {
-							{
-								let n = /* @__PURE__ */ M(() => F(d) ? 2 : 2.5), r = /* @__PURE__ */ M(() => F(t).engineKey === "postgres" ? F(u).postgres : F(u).neo4j), i = /* @__PURE__ */ M(() => F(t).engineKey === "postgres" ? F(u).postgres : F(u).neo4j);
-								Kj(e, {
-									get data() {
-										return F(t);
-									},
-									min: "min",
-									q1: "q1",
-									median: "median",
-									q3: "q3",
-									max: "max",
-									outliers: "outliers",
-									capWidth: .5,
-									radius: 2,
-									get outlierRadius() {
-										return F(n);
-									},
-									get fill() {
-										return F(r);
-									},
-									fillOpacity: .9,
-									get stroke() {
-										return F(i);
-									},
-									strokeWidth: 1.1,
-									tooltip: !0
-								});
-							}
-						});
-						var o = L(a, 2);
-						{
-							let e = /* @__PURE__ */ M(() => ({
-								fontSize: F(d) ? 9 : 10,
-								fill: F(u).text,
-								dx: 2
-							}));
-							$T(o, {
-								placement: "right",
-								tickLength: 0,
-								tickMarks: !1,
-								format: g,
-								get tickLabelProps() {
-									return F(e);
-								}
-							});
-						}
-						var s = L(o, 2);
-						{
-							let e = /* @__PURE__ */ M(() => ({
-								fontSize: F(f),
-								fill: F(u).text,
-								dy: F(m)
-							}));
-							$T(s, {
-								placement: "left",
-								tickLength: 0,
-								tickMarks: !1,
-								format: h,
-								get tickLabelProps() {
-									return F(e);
-								}
-							});
-						}
-						var c = L(s, 2);
-						{
-							let e = /* @__PURE__ */ M(() => ({
-								fontSize: F(d) ? 9.5 : 10.5,
-								fill: F(u).muted
-							})), t = /* @__PURE__ */ M(() => ({
-								fontSize: F(f),
-								fill: F(u).text
-							}));
-							$T(c, {
-								placement: "bottom",
-								label: "ms, log scale · lower is better",
-								get labelProps() {
-									return F(e);
-								},
-								get tickLabelProps() {
-									return F(t);
-								},
-								tickLength: 3
-							});
-						}
-						V(e, n);
-					},
-					$$slots: { default: !0 }
-				});
-				var a = L(r, 2);
-				{
-					let e = (e, t) => {
-						let n = () => (t?.()).data;
-						var r = pM(), i = I(r), a = ra(i, !0), o = L(i, 2), s = ra(L(na(o), 2), !0);
-						ve(o);
-						var c = L(o, 2), l = ra(L(na(c), 2));
-						ve(c);
-						var u = L(c, 2), d = ra(L(na(u), 2));
-						ve(u);
-						var f = L(u, 2), p = ra(L(na(f), 2));
-						ve(f);
-						var m = L(f, 2), h = ra(L(na(m), 2));
-						ve(m);
-						var g = L(m, 2), _ = ra(L(na(g), 2), !0);
-						ve(g), _r((e, t, r, i, o) => {
-							Lo(a, n().label), Lo(s, n().engine), Lo(l, `${e ?? ""} ms`), Lo(d, `${t ?? ""} – ${r ?? ""} ms`), Lo(p, `${i ?? ""} – ${o ?? ""} ms`), Lo(h, `${n().outliers.length ?? ""} of ${n().samples ?? ""} runs`), Lo(_, n().rows);
-						}, [
-							() => n().median.toFixed(3),
-							() => n().q1.toFixed(3),
-							() => n().q3.toFixed(3),
-							() => n().min.toFixed(3),
-							() => n().max.toFixed(3)
-						]), V(e, r);
-					};
-					G(a, () => MS, (t, n) => {
-						n(t, {
-							portal: !1,
-							variant: "none",
-							classes: { content: "c2s-tip" },
-							children: e,
-							$$slots: { default: !0 }
-						});
-					});
-				}
-				V(e, n);
-			},
-			$$slots: { default: !0 }
-		});
-	};
-	U(w, (e) => {
-		F(n) > 40 && F(r) > 40 && e(T);
-	}), ve(C), ve(_), _r((e) => {
-		_c(_, e), _c(b, `background:${F(u).postgres}`), _c(S, `background:${F(u).neo4j}`);
-	}, [() => dM(F(u))]), Zc(C, "clientWidth", (e) => P(n, e)), Zc(C, "clientHeight", (e) => P(r, e)), V(e, _), A();
-}
-customElements.define("c2s-boxplot", Cl(_M, {}, [], [])), R(), z(), Y(), gE(), Sk(), FS();
-var vM = /* @__PURE__ */ To("<!> <!> <!> <!> <!> <!>", 1), yM = /* @__PURE__ */ To("<p class=\"c2s-tip__title\"> </p> <div class=\"c2s-tip__row\"><span>Faster</span> <strong> </strong></div> <div class=\"c2s-tip__row c2s-tip__muted\"><span>PostgreSQL p50</span> <span> </span></div> <div class=\"c2s-tip__row c2s-tip__muted\"><span>Neo4j p50</span> <span> </span></div> <div class=\"c2s-tip__row c2s-tip__muted\"><span>Rows returned</span> <span> </span></div>", 1), bM = /* @__PURE__ */ To("<!> <!>", 1), xM = /* @__PURE__ */ To("<div class=\"frame svelte-1xkw4xl\"><p class=\"title svelte-1xkw4xl\">Faster than Neo4j on every shape</p> <p class=\"subtitle svelte-1xkw4xl\"> </p> <div class=\"chart svelte-1xkw4xl\"><!></div></div>"), SM = {
-	hash: "svelte-1xkw4xl",
-	code: ".frame.svelte-1xkw4xl {box-sizing:border-box;display:flex;flex-direction:column;gap:2px;width:100%;height:100%;padding:10px 12px 8px;background:var(--c2s-surface);color:var(--c2s-text);border-radius:8px;overflow:hidden;}.title.svelte-1xkw4xl {margin:0;font-size:15px;font-weight:650;line-height:1.25;letter-spacing:-0.01em;}.subtitle.svelte-1xkw4xl {margin:0 0 2px;font-size:11.5px;line-height:1.3;color:var(--c2s-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}.chart.svelte-1xkw4xl {position:relative;flex:1 1 auto;min-width:0;min-height:0;width:100%;}.chart.svelte-1xkw4xl .lc-root-container {width:100%;}"
-};
-function CM(e, t) {
-	k(t, !0), cc(e, SM);
-	let n = /* @__PURE__ */ N(0), r = /* @__PURE__ */ N(0), i = qj.hero, a = qj.hero.map((e) => e.label), o = qj.hero[0]?.ratio ?? 1, s = Math.max(5, Math.ceil(o / 5) * 5), c = `up to ${Jj(qj.headline.max)} · median ${Jj(qj.headline.median)}`, l = /* @__PURE__ */ M(uM), u = /* @__PURE__ */ M(() => F(n) > 0 && F(n) < 430), d = /* @__PURE__ */ M(() => F(u) ? 10 : 11), f = /* @__PURE__ */ M(() => F(u) ? 92 : 124);
-	var p = xM(), m = L(na(p), 2), h = ra(m), g = L(m, 2), _ = na(g), v = (e) => {
-		{
-			let t = /* @__PURE__ */ M(() => [0, s]), o = /* @__PURE__ */ M(() => ({
-				top: 16,
-				right: F(u) ? 38 : 50,
-				bottom: 30,
-				left: F(f)
-			}));
+	var v = SM(), y = L(na(v), 4), b = na(y), x = na(b);
+	ye(), ve(b);
+	var S = L(b, 2), C = na(S);
+	ye(), ve(S), ve(y);
+	var w = L(y, 2), T = (e) => {
+		var t = gM(), n = ra(t);
+		_r(() => Lo(n, `Chart failed to render: ${a ?? ""}.`)), V(e, t);
+	}, ee = (e) => {
+		var t = xM(), a = na(t), c = (e) => {
 			Dj(e, {
 				get data() {
 					return i;
 				},
-				x: "ratio",
-				y: "label",
+				x: "median",
+				y: "category",
 				valueAxis: "x",
+				get xScale() {
+					return l;
+				},
 				get xDomain() {
-					return F(t);
+					return u;
 				},
 				get yDomain() {
-					return a;
+					return o;
 				},
 				get width() {
 					return F(n);
@@ -31698,9 +31547,9 @@ function CM(e, t) {
 					return F(r);
 				},
 				get padding() {
-					return F(o);
+					return F(m);
 				},
-				bandPadding: .22,
+				bandPadding: s,
 				axis: !1,
 				grid: !1,
 				rule: !1,
@@ -31708,82 +31557,79 @@ function CM(e, t) {
 				points: !1,
 				highlight: !1,
 				children: (e, t) => {
-					var n = bM(), r = I(n);
+					var n = yM(), r = I(n);
 					gA(r, {
 						children: (e, t) => {
-							var n = vM(), r = I(n);
+							var n = _M(), r = I(n);
 							{
 								let e = /* @__PURE__ */ M(() => ({
-									stroke: F(l).grid,
+									stroke: F(d).grid,
 									strokeWidth: 1
 								}));
 								GA(r, { get x() {
 									return F(e);
 								} });
 							}
-							var i = L(r, 2);
-							{
-								let e = /* @__PURE__ */ M(() => F(u) ? 2 : 3);
-								Rj(i, {
-									get fill() {
-										return F(l).postgres;
-									},
-									get radius() {
-										return F(e);
-									}
-								});
-							}
-							var a = L(i, 2);
-							{
-								let e = /* @__PURE__ */ M(() => ({
-									line: {
-										stroke: F(l).muted,
-										opacity: .7,
-										strokeWidth: 1,
-										dashArray: "3 3"
-									},
-									label: {
-										fill: F(l).muted,
-										fontSize: F(u) ? 8.5 : 9.5
-									}
-								}));
-								mE(a, {
-									x: 1,
-									label: "same as Neo4j",
-									labelPlacement: "bottom-right",
-									labelXOffset: 4,
-									get props() {
-										return F(e);
-									}
-								});
-							}
+							var a = L(r, 2);
+							Fs(a, 17, () => i, (e) => e.category, (e, t) => {
+								{
+									let n = /* @__PURE__ */ M(() => F(f) ? 2 : 2.5), r = /* @__PURE__ */ M(() => F(t).engineKey === "postgres" ? F(d).postgres : F(d).neo4j), i = /* @__PURE__ */ M(() => F(t).engineKey === "postgres" ? F(d).postgres : F(d).neo4j);
+									Kj(e, {
+										get data() {
+											return F(t);
+										},
+										min: "min",
+										q1: "q1",
+										median: "median",
+										q3: "q3",
+										max: "max",
+										outliers: "outliers",
+										capWidth: .5,
+										radius: 2,
+										get outlierRadius() {
+											return F(n);
+										},
+										get fill() {
+											return F(r);
+										},
+										fillOpacity: .9,
+										get stroke() {
+											return F(i);
+										},
+										strokeWidth: 1.1,
+										tooltip: !0
+									});
+								}
+							});
 							var o = L(a, 2);
 							{
-								let e = /* @__PURE__ */ M(() => F(u) ? 9.5 : 10.5);
-								bk(o, {
-									get format() {
-										return Jj;
-									},
-									placement: "outside",
-									offset: 4,
-									get fontSize() {
+								let e = /* @__PURE__ */ M(() => ({
+									fontSize: F(f) ? 9 : 10,
+									fill: F(d).text,
+									dx: 2
+								}));
+								$T(o, {
+									placement: "right",
+									tickLength: 0,
+									tickMarks: !1,
+									format: _,
+									get tickLabelProps() {
 										return F(e);
-									},
-									get fill() {
-										return F(l).text;
 									}
 								});
 							}
 							var s = L(o, 2);
 							{
 								let e = /* @__PURE__ */ M(() => ({
-									fontSize: F(d),
-									fill: F(l).text,
-									dx: -6
+									fontSize: F(p),
+									fill: F(d).text,
+									dy: F(h)
 								}));
 								$T(s, {
 									placement: "left",
 									tickLength: 0,
+									tickMarks: !1,
+									format: g,
 									get tickLabelProps() {
 										return F(e);
 									}
@@ -31792,49 +31638,54 @@ function CM(e, t) {
 							var c = L(s, 2);
 							{
 								let e = /* @__PURE__ */ M(() => ({
-									fontSize: F(u) ? 9.5 : 10.5,
-									fill: F(l).muted
+									fontSize: F(f) ? 9.5 : 10.5,
+									fill: F(d).muted
 								})), t = /* @__PURE__ */ M(() => ({
-									fontSize: F(d),
-									fill: F(l).text
+									fontSize: F(p),
+									fill: F(d).text
 								}));
 								$T(c, {
 									placement: "bottom",
-									label: "× faster than Neo4j",
+									label: "ms, log scale · lower is better",
 									get labelProps() {
 										return F(e);
 									},
 									get tickLabelProps() {
 										return F(t);
 									},
-									tickLength: 3,
-									format: (e) => `${e}×`
+									tickLength: 3
 								});
 							}
 							V(e, n);
 						},
 						$$slots: { default: !0 }
 					});
-					var i = L(r, 2);
+					var a = L(r, 2);
 					{
 						let e = (e, t) => {
 							let n = () => (t?.()).data;
-							var r = yM(), i = I(r), a = ra(i, !0), o = L(i, 2), s = ra(L(na(o), 2), !0);
+							var r = vM(), i = I(r), a = ra(i, !0), o = L(i, 2), s = ra(L(na(o), 2), !0);
 							ve(o);
 							var c = L(o, 2), l = ra(L(na(c), 2));
 							ve(c);
 							var u = L(c, 2), d = ra(L(na(u), 2));
 							ve(u);
-							var f = L(u, 2), p = ra(L(na(f), 2), !0);
-							ve(f), _r((e, t, r) => {
-								Lo(a, n().name), Lo(s, e), Lo(l, `${t ?? ""} ms`), Lo(d, `${r ?? ""} ms`), Lo(p, n().rows);
+							var f = L(u, 2), p = ra(L(na(f), 2));
+							ve(f);
+							var m = L(f, 2), h = ra(L(na(m), 2));
+							ve(m);
+							var g = L(m, 2), _ = ra(L(na(g), 2), !0);
+							ve(g), _r((e, t, r, i, o) => {
+								Lo(a, n().label), Lo(s, n().engine), Lo(l, `${e ?? ""} ms`), Lo(d, `${t ?? ""} – ${r ?? ""} ms`), Lo(p, `${i ?? ""} – ${o ?? ""} ms`), Lo(h, `${n().outliers.length ?? ""} of ${n().samples ?? ""} runs`), Lo(_, n().rows);
 							}, [
-								() => Jj(n().ratio),
-								() => n().pg_p50.toFixed(3),
-								() => n().neo_p50.toFixed(3)
+								() => n().median.toFixed(3),
+								() => n().q1.toFixed(3),
+								() => n().q3.toFixed(3),
+								() => n().min.toFixed(3),
+								() => n().max.toFixed(3)
 							]), V(e, r);
 						};
-						G(i, () => MS, (t, n) => {
+						G(a, () => MS, (t, n) => {
 							n(t, {
 								portal: !1,
 								variant: "none",
@@ -31848,13 +31699,260 @@ function CM(e, t) {
 				},
 				$$slots: { default: !0 }
 			});
-		}
+		}, v = (e) => {
+			V(e, bM());
+		};
+		U(a, (e) => {
+			F(n) > 0 && F(r) > 0 ? e(c) : e(v, -1);
+		}), ve(t), Zc(t, "clientWidth", (e) => P(n, e)), Zc(t, "clientHeight", (e) => P(r, e)), V(e, t);
+	};
+	U(w, (e) => {
+		a ? e(T) : e(ee, -1);
+	}), ve(v), _r((e) => {
+		_c(v, e), _c(x, `background:${F(d).postgres}`), _c(C, `background:${F(d).neo4j}`);
+	}, [() => dM(F(d))]), V(e, v), A();
+}
+customElements.define("c2s-boxplot", Cl(wM, {}, [], [])), R(), z(), Y(), gE(), Sk(), FS();
+var TM = /* @__PURE__ */ To("<p class=\"subtitle svelte-1xkw4xl\"> </p>"), EM = /* @__PURE__ */ To("<p class=\"c2s-error\" role=\"alert\"> </p>"), DM = /* @__PURE__ */ To("<!> <!> <!> <!> <!> <!>", 1), OM = /* @__PURE__ */ To("<p class=\"c2s-tip__title\"> </p> <div class=\"c2s-tip__row\"><span>Faster</span> <strong> </strong></div> <div class=\"c2s-tip__row c2s-tip__muted\"><span>PostgreSQL p50</span> <span> </span></div> <div class=\"c2s-tip__row c2s-tip__muted\"><span>Neo4j p50</span> <span> </span></div> <div class=\"c2s-tip__row c2s-tip__muted\"><span>Rows returned</span> <span> </span></div>", 1), kM = /* @__PURE__ */ To("<!> <!>", 1), AM = /* @__PURE__ */ To("<p class=\"c2s-placeholder\" role=\"status\">Chart has no size yet; it will draw as soon as the page gives it one.</p>"), jM = /* @__PURE__ */ To("<div class=\"chart svelte-1xkw4xl\"><!></div>"), MM = /* @__PURE__ */ To("<div class=\"frame svelte-1xkw4xl\"><p class=\"title svelte-1xkw4xl\">Faster than Neo4j on every shape</p> <!> <!></div>"), NM = {
+	hash: "svelte-1xkw4xl",
+	code: ".frame.svelte-1xkw4xl {box-sizing:border-box;display:flex;flex-direction:column;gap:2px;width:100%;height:100%;padding:10px 12px 8px;background:var(--c2s-surface);color:var(--c2s-text);border-radius:8px;overflow:hidden;}.title.svelte-1xkw4xl {margin:0;font-size:15px;font-weight:650;line-height:1.25;letter-spacing:-0.01em;}.subtitle.svelte-1xkw4xl {margin:0 0 2px;font-size:11.5px;line-height:1.3;color:var(--c2s-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}.chart.svelte-1xkw4xl {position:relative;flex:1 1 auto;min-width:0;min-height:0;width:100%;}.chart.svelte-1xkw4xl .lc-root-container {width:100%;}"
+};
+function PM(e, t) {
+	k(t, !0), cc(e, NM);
+	let n = /* @__PURE__ */ N(0), r = /* @__PURE__ */ N(0), i = Array.isArray(qj?.hero) ? qj.hero : [], a = hM(qj?.hero, qj?.headline);
+	a && console.error(`c2s-speedup: ${a}`);
+	let o = i.map((e) => e.label), s = i[0]?.ratio ?? 1, c = Math.max(5, Math.ceil(s / 5) * 5), l = a ? "" : `up to ${Jj(qj.headline.max)} · median ${Jj(qj.headline.median)}`, u = /* @__PURE__ */ M(uM), d = /* @__PURE__ */ M(() => F(n) > 0 && F(n) < 430), f = /* @__PURE__ */ M(() => F(d) ? 10 : 11), p = /* @__PURE__ */ M(() => F(d) ? 92 : 124);
+	var m = MM(), h = L(na(m), 2), g = (e) => {
+		var t = TM(), n = ra(t);
+		_r(() => Lo(n, `${l} · higher is better`)), V(e, t);
+	};
+	U(h, (e) => {
+		l && e(g);
+	});
+	var _ = L(h, 2), v = (e) => {
+		var t = EM(), n = ra(t);
+		_r(() => Lo(n, `Chart failed to render: ${a ?? ""}.`)), V(e, t);
+	}, y = (e) => {
+		var t = jM(), a = na(t), s = (e) => {
+			{
+				let t = /* @__PURE__ */ M(() => [0, c]), a = /* @__PURE__ */ M(() => ({
+					top: 16,
+					right: F(d) ? 38 : 50,
+					bottom: 30,
+					left: F(p)
+				}));
+				Dj(e, {
+					get data() {
+						return i;
+					},
+					x: "ratio",
+					y: "label",
+					valueAxis: "x",
+					get xDomain() {
+						return F(t);
+					},
+					get yDomain() {
+						return o;
+					},
+					get width() {
+						return F(n);
+					},
+					get height() {
+						return F(r);
+					},
+					get padding() {
+						return F(a);
+					},
+					bandPadding: .22,
+					axis: !1,
+					grid: !1,
+					rule: !1,
+					labels: !1,
+					points: !1,
+					highlight: !1,
+					children: (e, t) => {
+						var n = kM(), r = I(n);
+						gA(r, {
+							children: (e, t) => {
+								var n = DM(), r = I(n);
+								{
+									let e = /* @__PURE__ */ M(() => ({
+										stroke: F(u).grid,
+										strokeWidth: 1
+									}));
+									GA(r, { get x() {
+										return F(e);
+									} });
+								}
+								var i = L(r, 2);
+								{
+									let e = /* @__PURE__ */ M(() => F(d) ? 2 : 3);
+									Rj(i, {
+										get fill() {
+											return F(u).postgres;
+										},
+										get radius() {
+											return F(e);
+										}
+									});
+								}
+								var a = L(i, 2);
+								{
+									let e = /* @__PURE__ */ M(() => ({
+										line: {
+											stroke: F(u).muted,
+											opacity: .7,
+											strokeWidth: 1,
+											dashArray: "3 3"
+										},
+										label: {
+											fill: F(u).muted,
+											fontSize: F(d) ? 8.5 : 9.5
+										}
+									}));
+									mE(a, {
+										x: 1,
+										label: "same as Neo4j",
+										labelPlacement: "bottom-right",
+										labelXOffset: 4,
+										get props() {
+											return F(e);
+										}
+									});
+								}
+								var o = L(a, 2);
+								{
+									let e = /* @__PURE__ */ M(() => F(d) ? 9.5 : 10.5);
+									bk(o, {
+										get format() {
+											return Jj;
+										},
+										placement: "outside",
+										offset: 4,
+										get fontSize() {
+											return F(e);
+										},
+										get fill() {
+											return F(u).text;
+										}
+									});
+								}
+								var s = L(o, 2);
+								{
+									let e = /* @__PURE__ */ M(() => ({
+										fontSize: F(f),
+										fill: F(u).text,
+										dx: -6
+									}));
+									$T(s, {
+										placement: "left",
+										tickLength: 0,
+										get tickLabelProps() {
+											return F(e);
+										}
+									});
+								}
+								var c = L(s, 2);
+								{
+									let e = /* @__PURE__ */ M(() => ({
+										fontSize: F(d) ? 9.5 : 10.5,
+										fill: F(u).muted
+									})), t = /* @__PURE__ */ M(() => ({
+										fontSize: F(f),
+										fill: F(u).text
+									}));
+									$T(c, {
+										placement: "bottom",
+										label: "× faster than Neo4j",
+										get labelProps() {
+											return F(e);
+										},
+										get tickLabelProps() {
+											return F(t);
+										},
+										tickLength: 3,
+										format: (e) => `${e}×`
+									});
+								}
+								V(e, n);
+							},
+							$$slots: { default: !0 }
+						});
+						var i = L(r, 2);
+						{
+							let e = (e, t) => {
+								let n = () => (t?.()).data;
+								var r = OM(), i = I(r), a = ra(i, !0), o = L(i, 2), s = ra(L(na(o), 2), !0);
+								ve(o);
+								var c = L(o, 2), l = ra(L(na(c), 2));
+								ve(c);
+								var u = L(c, 2), d = ra(L(na(u), 2));
+								ve(u);
+								var f = L(u, 2), p = ra(L(na(f), 2), !0);
+								ve(f), _r((e, t, r) => {
+									Lo(a, n().name), Lo(s, e), Lo(l, `${t ?? ""} ms`), Lo(d, `${r ?? ""} ms`), Lo(p, n().rows);
+								}, [
+									() => Jj(n().ratio),
+									() => n().pg_p50.toFixed(3),
+									() => n().neo_p50.toFixed(3)
+								]), V(e, r);
+							};
+							G(i, () => MS, (t, n) => {
+								n(t, {
+									portal: !1,
+									variant: "none",
+									classes: { content: "c2s-tip" },
+									children: e,
+									$$slots: { default: !0 }
+								});
+							});
+						}
+						V(e, n);
+					},
+					$$slots: { default: !0 }
+				});
+			}
+		}, l = (e) => {
+			V(e, AM());
+		};
+		U(a, (e) => {
+			F(n) > 0 && F(r) > 0 ? e(s) : e(l, -1);
+		}), ve(t), Zc(t, "clientWidth", (e) => P(n, e)), Zc(t, "clientHeight", (e) => P(r, e)), V(e, t);
 	};
 	U(_, (e) => {
-		F(n) > 40 && F(r) > 40 && e(v);
-	}), ve(g), ve(p), _r((e) => {
-		_c(p, e), Lo(h, `${c} · higher is better`);
-	}, [() => dM(F(l))]), Zc(g, "clientWidth", (e) => P(n, e)), Zc(g, "clientHeight", (e) => P(r, e)), V(e, p), A();
+		a ? e(v) : e(y, -1);
+	}), ve(m), _r((e) => _c(m, e), [() => dM(F(u))]), V(e, m), A();
 }
-customElements.define("c2s-speedup", Cl(CM, {}, [], []));
-export { _M as C2sBoxplot, CM as C2sSpeedup };
+customElements.define("c2s-speedup", Cl(PM, {}, [], []));
+// src/elements.js
+var FM = "c2s-speedup, c2s-boxplot";
+function IM(e) {
+	return e instanceof Element ? e.closest(FM) ?? e.querySelector(FM) : null;
+}
+function LM(e) {
+	return IM(e.target) ?? IM(e.currentTarget) ?? document.querySelector("c2s-boxplot") ?? document.querySelector("c2s-speedup");
+}
+function RM(e, t) {
+	let n = `Chart failed to render: ${t}`;
+	if (e?.querySelector(":scope > .c2s-error")?.textContent !== n && e) {
+		let t = document.createElement("p");
+		t.className = "c2s-error", t.setAttribute("role", "alert"), t.textContent = n, e.append(t);
+	}
+}
+function zM(e) {
+	if (e instanceof Error) return e.message || e.name;
+	if (typeof e == "string") return e;
+	try {
+		return JSON.stringify(e) ?? String(e);
+	} catch {
+		return String(e);
+	}
+}
+window.addEventListener("error", (e) => {
+	let t = zM(e.error ?? e.message ?? "unknown error");
+	console.error("c2s-charts:", t), RM(LM(e), t);
+}), window.addEventListener("unhandledrejection", (e) => {
+	let t = zM(e.reason ?? "unhandled rejection");
+	console.error("c2s-charts:", t), RM(LM(e), t);
+});
+export { wM as C2sBoxplot, PM as C2sSpeedup };
