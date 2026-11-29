@@ -12,7 +12,9 @@ path.
 
 Shape 4 is the untyped depth-3 walk. Our `-[*1..3]-` walks every declared edge; Neo4j walks every
 relationship type. The Neo4j graph holds exactly the declared edges, so the two searches reach the
-same nodes, and the equality check proves it on the small dataset.
+same nodes, and the equality check proves it on the small dataset. Every shape shares the harness's
+15-second ceiling: the compiled walk is one materialized CTE evaluated once per query, so shape 4
+is timed like the rest instead of needing a ceiling of its own.
 
 The shop declarations below name the columns `dataset.py` loads. `Product.price` is a `Column`
 over `price_cents`; the Neo4j statement stores the same property as an integer cent count, so
@@ -81,8 +83,9 @@ class Shape:
 
     `keys` is the key column list both queries return; `ordered` marks the paging shape, whose
     rows are compared as an ordered list because the page itself is the answer. `budget_s` is a
-    wall-clock ceiling for a shape whose cost at benchmark size is far above the others: runs that
-    hit it are counted, never silently dropped.
+    wall-clock ceiling for a shape whose plan is far slower than the rest: runs that hit it are
+    counted, never silently dropped. No shape needs one now; every shape is timed under the
+    harness's shared 15-second ceiling.
     """
 
     kind: int
@@ -142,10 +145,6 @@ SHAPES: Final[tuple[Shape, ...]] = (
         ),
         params={"customer": 7},
         keys=("sku",),
-        # The emitted SQL evaluates the recursive walk once per candidate product (2,000 rows)
-        # and each evaluation scans order_line (400,000 rows at the large size): well over two
-        # minutes here. The harness counts runs that hit this ceiling instead of dropping them.
-        budget_s=15.0,
     ),
     Shape(
         kind=5,

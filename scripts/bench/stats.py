@@ -61,6 +61,11 @@ class Budget:
         return self.finished is None
 
 
+def median(values: Sequence[float]) -> float:
+    """The middle of a sample: its 50th percentile, interpolated for an even count."""
+    return percentile(values, 0.50)
+
+
 def summarize(values: Sequence[float]) -> Summary:
     """p50/p95 of a sample of wall-clock seconds, in milliseconds, over every run."""
     if not values:

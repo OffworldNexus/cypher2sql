@@ -225,10 +225,18 @@ def test_parameter_values_never_enter_either_statement() -> None:
             assert value in query.params, "every shape value must be a bound parameter"
 
 
-def test_only_the_unpinned_walk_carries_a_ceiling() -> None:
-    budgeted = {shape.kind: shape.budget_s for shape in SHAPES}
-
-    assert budgeted == {1: None, 2: None, 3: None, 4: 15.0, 5: None, 6: None}
+def test_no_shape_needs_a_ceiling_of_its_own() -> None:
+    # Every shape is timed under the harness's shared 15-second ceiling. The unpinned walk used to
+    # carry its own because its plan re-ran the recursive CTE once per candidate target (#50); the
+    # emitted statement now evaluates it once, so the override is gone with the defect.
+    assert {shape.kind: shape.budget_s for shape in SHAPES} == {
+        1: None,
+        2: None,
+        3: None,
+        4: None,
+        5: None,
+        6: None,
+    }
 
 
 def test_the_paging_shape_is_the_only_ordered_one() -> None:
@@ -274,6 +282,7 @@ def _example_report() -> Report:
             postgres={"server": "PostgreSQL 18.7", "database_collation": "en_US.UTF-8"},
             neo4j_image="neo4j:5-community@sha256:0",
             neo4j_digest="neo4j@sha256:0",
+            neo4j_memory="heap 2G, pagecache 1G",
         ),
         size="large",
         seed=dataset.SEED,

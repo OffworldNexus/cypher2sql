@@ -76,21 +76,48 @@ def database(*, prefix: str = "bench_") -> Iterator[psycopg.Connection[tuple[obj
         cluster.stop()
 
 
-def load(conn: psycopg.Connection[tuple[object, ...]], size: str, seed: int) -> None:
-    """Drop and recreate the shop, bulk-load every row, create the indexes and `ANALYZE`."""
+@dataclass(frozen=True, slots=True)
+class LoadPhases:
+    """The wall clock of one shop load's phases, in seconds.
+
+    Only `copy` and `index` are ingest figures the report compares; `ddl` (the drop and recreate
+    that resets the database) and `analyze` are timed too, so the report can name what it leaves
+    out of a timed region instead of hiding it.
+    """
+
+    ddl: float
+    copy: float
+    index: float
+    analyze: float
+
+
+def load(conn: psycopg.Connection[tuple[object, ...]], size: str, seed: int) -> LoadPhases:
+    """Drop and recreate the shop, bulk-load every row, create the indexes and `ANALYZE`.
+
+    Each surviving phase is timed on its own: `COPY … FROM STDIN` is the raw load and the index
+    statements are the index build. The reset and `ANALYZE` are returned rather than counted.
+    """
     apply_timeouts(conn, _LOAD_TIMEOUT_SECONDS)
     names = ", ".join(ddl.quote(table.name) for table in dataset.TABLES)
+    started = time.perf_counter()
     conn.execute(f"DROP TABLE IF EXISTS {names} CASCADE")
     ddl.create_shop_tables(conn, product=_PRODUCT_COLUMNS)
+    ddl_seconds = time.perf_counter() - started
+    started = time.perf_counter()
     for table in dataset.TABLES:
         columns = ", ".join(ddl.quote(column) for column in table.columns)
         statement = f"COPY {ddl.quote(table.name)} ({columns}) FROM STDIN"
         with conn.cursor().copy(statement) as copy:
             for row in table.rows(seed, size):
                 copy.write_row(row)
+    copy_seconds = time.perf_counter() - started
+    started = time.perf_counter()
     for statement in INDEX_STATEMENTS:
         conn.execute(statement)
+    index_seconds = time.perf_counter() - started
+    started = time.perf_counter()
     conn.execute("ANALYZE")
+    return LoadPhases(ddl_seconds, copy_seconds, index_seconds, time.perf_counter() - started)
 
 
 def apply_timeouts(

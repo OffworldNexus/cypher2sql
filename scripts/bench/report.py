@@ -33,6 +33,9 @@ class Environment:
     postgres: Mapping[str, str]
     neo4j_image: str
     neo4j_digest: str
+    #: The container's memory budget, e.g. `heap 2G, pagecache 1G`: the reset of the large graph
+    #: does not commit at a smaller heap, so it belongs next to the image digest.
+    neo4j_memory: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +67,39 @@ class ShapeResult:
 
 
 @dataclass(frozen=True, slots=True)
+class Ingest:
+    """One engine's one-time load at the timed size: its two timed phases and what is excluded.
+
+    `rows` is the benchmark's own source rows, which both loaders consume, so the two `rows/s`
+    figures divide the same numerator by the same phase. `relationships` is the relationship
+    count Neo4j creates from those rows — PostgreSQL has none, its foreign keys are columns — and
+    `requests` is how many batched HTTP requests Neo4j's load makes. `excluded` holds the phases
+    that were measured outside the timed regions (the reset, `ANALYZE`), so the report can name
+    them rather than leave a reader to wonder what the figure did not include.
+    """
+
+    engine: str
+    rows: int
+    relationships: int | None
+    requests: int | None
+    raw_seconds: float
+    index_seconds: float
+    excluded: Mapping[str, float]
+
+    @property
+    def rows_per_second(self) -> float:
+        """The source rows the raw load ingested per second."""
+        return self.rows / self.raw_seconds
+
+    @property
+    def relationships_per_second(self) -> float | None:
+        """The relationships created per second of raw load; `None` for an engine without any."""
+        if self.relationships is None:
+            return None
+        return self.relationships / self.raw_seconds
+
+
+@dataclass(frozen=True, slots=True)
 class Report:
     """Everything the Markdown table and the JSON artifact carry."""
 
@@ -78,6 +114,9 @@ class Report:
     equality: tuple[Equality, ...]
     postgres_indexes: tuple[str, ...]
     neo4j_indexes: tuple[str, ...]
+    #: One row per engine from `make bench`; a partial caller may render a report without them,
+    #: and the table then says the ingest was not measured instead of showing a zero.
+    ingest: tuple[Ingest, ...] = ()
 
 
 def host_description() -> str:
@@ -123,7 +162,7 @@ def render(report: Report) -> str:
         f"host: {environment.host}",
         f"python: {environment.python}; {environment.postgres['server']}; "
         f"database collation: {environment.postgres['database_collation']}",
-        f"neo4j: {environment.neo4j_image}",
+        f"neo4j: {environment.neo4j_image} ({environment.neo4j_memory})",
         f"neo4j resolved digest: {environment.neo4j_digest}",
         f"dataset: seed {report.seed}, size {report.size}: "
         + ", ".join(f"{table} {count:,}" for table, count in report.row_counts.items()),
@@ -160,6 +199,11 @@ def render(report: Report) -> str:
             "",
             "The compile-only column is the pure-Python compile; it is not execution and is not "
             "compared with either execution column.",
+        ]
+    )
+    lines.extend(_ingest_section(report))
+    lines.extend(
+        [
             "",
             "Equality on the small dataset:",
         ]
@@ -195,6 +239,71 @@ def _execution(value: Summary | Budget) -> str:
     if value.finished is None:
         return f"> {value.ceiling_ms:,.0f} ({value.cancelled}/{value.runs} cancelled)"
     return f"{_ms(value.finished)} ({value.cancelled}/{value.runs} cancelled)"
+
+
+def _ingest_section(report: Report) -> list[str]:
+    """The one-time ingest table and the conditions that make its figures readable.
+
+    A report built without ingest rows says so in one line: the full run always measures both
+    engines, so an absent table is a partial report, never a load that took zero seconds.
+    """
+    if not report.ingest:
+        return ["", "Ingest: not measured in this report."]
+    lines = [
+        "",
+        "Ingest (one-time): the benchmark dataset loaded from empty, 3 loads per engine, the raw "
+        "and index phases timed on their own",
+        "",
+        "| Engine | Rows | Raw load (s, median of 3) | Rows/s | Relationships/s "
+        "| Indexes/constraints (s, median of 3) |",
+        "|---|---|---|---|---|---|",
+    ]
+    for row in report.ingest:
+        rate = row.relationships_per_second
+        lines.append(
+            f"| {row.engine} "
+            f"| {row.rows:,} "
+            f"| {row.raw_seconds:.3f} "
+            f"| {row.rows_per_second:,.0f} "
+            f"| {'—' if rate is None else format(rate, ',.0f')} "
+            f"| {row.index_seconds:.3f} |"
+        )
+    excluded = ", ".join(f"{row.engine}: {_exclusions(row)}" for row in report.ingest)
+    requests = next((row.requests for row in report.ingest if row.requests is not None), None)
+    lines.extend(
+        [
+            "",
+            f"- Excluded from the timed regions and measured separately — {excluded}. Each "
+            "engine's first of the three loads starts from an empty store, so those figures are "
+            "medians that include the cheaper first reset.",
+            "- Neo4j's raw load is the harness's batched HTTP `UNWIND` path"
+            + (
+                f": {requests:,} requests of 1,000 rows, so a request round trip — not the "
+                "storage engine — is the floor in its figure."
+                if requests is not None
+                else "."
+            ),
+            "- Neo4j creates its constraints and indexes on the empty graph before loading, while "
+            "PostgreSQL builds its indexes over the loaded rows: the two index figures are not "
+            "the same work.",
+            f"- The figures cover the benchmark dataset at size {report.size} only"
+            f" ({report.ingest[0].rows:,} source rows, the same rows both loaders consume); no "
+            "ongoing sync from a system of record is measured.",
+        ]
+    )
+    return lines
+
+
+def _exclusions(row: Ingest) -> str:
+    """One engine's excluded phases as a clause, in milliseconds below a second."""
+    return ", ".join(f"{phase} {_elapsed(seconds)}" for phase, seconds in row.excluded.items())
+
+
+def _elapsed(seconds: float) -> str:
+    """A phase shorter than a second in milliseconds; a longer one in seconds."""
+    if seconds < 1.0:
+        return f"{seconds * 1_000:,.0f} ms"
+    return f"{seconds:.2f} s"
 
 
 def write_json(report: Report, path: Path = RESULTS / "bench.json") -> Path:

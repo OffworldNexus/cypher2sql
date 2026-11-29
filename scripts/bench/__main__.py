@@ -1,9 +1,10 @@
 """Entry point: `make bench` writes the full report, `make bench-check` only the equality gate.
 
-Both paths load the small dataset into both engines and compare the six key sets; the full run
-then reloads the large dataset on both sides and times every shape. Compilation happens on the
-cypher2sql side only, so the compile-only figure is reported separately and never compared with
-an execution column.
+Both paths load the small dataset into both engines and compare the six key sets. The full run
+then loads the large dataset from empty three times per engine to time the one-time ingest, leaves
+the last load in place and times every shape on both. Compilation happens on the cypher2sql side
+only, so the compile-only figure is reported separately and never compared with an execution
+column.
 
 Progress goes to stderr, so stdout is exactly the report a reader pastes into
 `docs/performance.md`.
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import psycopg
 
-from scripts.bench import dataset, neo4j, postgres, report
+from scripts.bench import dataset, ingest, neo4j, postgres, report
 from scripts.bench.shapes import SHAPES, Shape
 from scripts.bench.stats import TIMED_RUNS, summarize
 
@@ -65,10 +66,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.check:
             return _print_check(equality)
 
-        _progress(f"loading PostgreSQL, large ({dataset.SIZES['large']:,} orders)")
-        postgres.load(conn, "large", args.seed)
-        _progress(f"loading Neo4j, large ({neo4j.batch_count('large')} batched requests)")
-        neo4j.load(server.client, "large", args.seed)
+        _progress(
+            f"timing ingest, large ({dataset.SIZES['large']:,} orders): "
+            f"{ingest.INGEST_RUNS} PostgreSQL loads via COPY"
+        )
+        postgres_ingest = ingest.measure_postgres(conn, "large", args.seed)
+        _progress(
+            f"timing ingest, large: {ingest.INGEST_RUNS} Neo4j loads via "
+            f"{neo4j.batch_count('large'):,} batched UNWIND requests"
+        )
+        neo4j_ingest = ingest.measure_neo4j(server.client, "large", args.seed)
+        # The last ingest load is the state both engines are timed against.
         verify(conn, server.client, "large")
 
         # Cheap and failure-prone: collect the inventories before the timed loop.
@@ -82,6 +90,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             postgres=postgres.server_meta(conn),
             neo4j_image=server.image,
             neo4j_digest=server.digest,
+            neo4j_memory=server.memory,
         )
         full = report.Report(
             environment=environment,
@@ -98,6 +107,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             equality=equality,
             postgres_indexes=postgres_indexes,
             neo4j_indexes=neo4j_indexes,
+            ingest=(postgres_ingest, neo4j_ingest),
         )
         print(report.render(full))
         path = report.write_json(full, args.json)
