@@ -1,0 +1,64 @@
+/* Published chrome for the two custom elements. This file is extracted from the bundle and loaded
+   by the docs page through `extra_css`; each component's own scoped styles are injected by the
+   Svelte runtime when the element is defined. */
+
+c2s-speedup,
+c2s-boxplot {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin: 1.25rem 0;
+  font-family: inherit;
+}
+
+c2s-speedup {
+  height: 460px;
+}
+
+c2s-boxplot {
+  height: 500px;
+}
+
+@media (max-width: 600px) {
+  c2s-speedup {
+    height: 440px;
+  }
+
+  c2s-boxplot {
+    height: 540px;
+  }
+}
+
+.c2s-tip {
+  box-sizing: border-box;
+  min-width: 132px;
+  max-width: 230px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--c2s-tip-border);
+  background: var(--c2s-tip-background);
+  box-shadow: 0 2px 10px rgb(15 23 42 / 0.18);
+  color: var(--c2s-text);
+  font-size: 11px;
+  line-height: 1.35;
+  pointer-events: none;
+}
+
+.c2s-tip .c2s-tip__title {
+  margin: 0 0 3px;
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.c2s-tip .c2s-tip__row {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0;
+  white-space: nowrap;
+}
+
+.c2s-tip .c2s-tip__muted {
+  color: var(--c2s-muted);
+}

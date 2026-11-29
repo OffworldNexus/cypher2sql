@@ -1,0 +1,375 @@
+{
+  "schema_version": 2,
+  "headline": {
+    "max": 17.115335096064296,
+    "median": 6.052517440873697,
+    "geomean": 5.507404741052248
+  },
+  "shapes": [
+    {
+      "kind": 1,
+      "name": "single hop: one customer's orders",
+      "label": "Single hop",
+      "rows": 400,
+      "pg_p50": 1.027022022753954,
+      "pg_p95": 1.2942927889525886,
+      "neo_p50": 8.711985021363944,
+      "neo_p95": 9.770433010999113,
+      "ratio": 8.482763590602277
+    },
+    {
+      "kind": 2,
+      "name": "join-table hop: an order's products (quantity >= 2)",
+      "label": "Join-table hop",
+      "rows": 1,
+      "pg_p50": 0.8134390227496624,
+      "pg_p95": 1.1527813971042633,
+      "neo_p50": 2.7049650088883936,
+      "neo_p95": 3.619030641857534,
+      "ratio": 3.3253445350394166
+    },
+    {
+      "kind": 3,
+      "name": "inferred A-C-B: products bought by one country",
+      "label": "Inferred A-C-B",
+      "rows": 2000,
+      "pg_p50": 32.43133099749684,
+      "pg_p95": 42.44001960614696,
+      "neo_p50": 51.827415998559445,
+      "neo_p95": 69.5916295866482,
+      "ratio": 1.5980662650743398
+    },
+    {
+      "kind": 4,
+      "name": "untyped walk: depth 3 from one customer",
+      "label": "Untyped walk",
+      "rows": 664,
+      "pg_p50": 4.510576953180134,
+      "pg_p95": 5.435048777144401,
+      "neo_p50": 77.20003603026271,
+      "neo_p95": 113.35524461464956,
+      "ratio": 17.115335096064296
+    },
+    {
+      "kind": 5,
+      "name": "property filter: one category under a price bound",
+      "label": "Property filter",
+      "rows": 95,
+      "pg_p50": 0.5319879855960608,
+      "pg_p95": 0.5832369904965162,
+      "neo_p50": 2.8572180308401585,
+      "neo_p95": 3.4471973660402,
+      "ratio": 5.370831876285357
+    },
+    {
+      "kind": 6,
+      "name": "paging: 20 customers by key, SKIP/LIMIT",
+      "label": "Paging",
+      "rows": 20,
+      "pg_p50": 0.37748401518911123,
+      "pg_p95": 0.4733904032036661,
+      "neo_p50": 2.54205398960039,
+      "neo_p95": 3.2523511908948417,
+      "ratio": 6.734203005462037
+    }
+  ],
+  "hero": [
+    {
+      "kind": 4,
+      "name": "untyped walk: depth 3 from one customer",
+      "label": "Untyped walk",
+      "rows": 664,
+      "pg_p50": 4.510576953180134,
+      "pg_p95": 5.435048777144401,
+      "neo_p50": 77.20003603026271,
+      "neo_p95": 113.35524461464956,
+      "ratio": 17.115335096064296
+    },
+    {
+      "kind": 1,
+      "name": "single hop: one customer's orders",
+      "label": "Single hop",
+      "rows": 400,
+      "pg_p50": 1.027022022753954,
+      "pg_p95": 1.2942927889525886,
+      "neo_p50": 8.711985021363944,
+      "neo_p95": 9.770433010999113,
+      "ratio": 8.482763590602277
+    },
+    {
+      "kind": 6,
+      "name": "paging: 20 customers by key, SKIP/LIMIT",
+      "label": "Paging",
+      "rows": 20,
+      "pg_p50": 0.37748401518911123,
+      "pg_p95": 0.4733904032036661,
+      "neo_p50": 2.54205398960039,
+      "neo_p95": 3.2523511908948417,
+      "ratio": 6.734203005462037
+    },
+    {
+      "kind": 5,
+      "name": "property filter: one category under a price bound",
+      "label": "Property filter",
+      "rows": 95,
+      "pg_p50": 0.5319879855960608,
+      "pg_p95": 0.5832369904965162,
+      "neo_p50": 2.8572180308401585,
+      "neo_p95": 3.4471973660402,
+      "ratio": 5.370831876285357
+    },
+    {
+      "kind": 2,
+      "name": "join-table hop: an order's products (quantity >= 2)",
+      "label": "Join-table hop",
+      "rows": 1,
+      "pg_p50": 0.8134390227496624,
+      "pg_p95": 1.1527813971042633,
+      "neo_p50": 2.7049650088883936,
+      "neo_p95": 3.619030641857534,
+      "ratio": 3.3253445350394166
+    },
+    {
+      "kind": 3,
+      "name": "inferred A-C-B: products bought by one country",
+      "label": "Inferred A-C-B",
+      "rows": 2000,
+      "pg_p50": 32.43133099749684,
+      "pg_p95": 42.44001960614696,
+      "neo_p50": 51.827415998559445,
+      "neo_p95": 69.5916295866482,
+      "ratio": 1.5980662650743398
+    }
+  ],
+  "box": [
+    {
+      "category": "1:postgres",
+      "kind": 1,
+      "label": "Single hop",
+      "engine": "PostgreSQL",
+      "engineKey": "postgres",
+      "rows": 400,
+      "min": 0.7320369477383792,
+      "q1": 0.9413379593752325,
+      "median": 1.027022022753954,
+      "q3": 1.0818400187417865,
+      "max": 1.1873079929500818,
+      "outliers": [
+        0.6616799510084093,
+        0.6807700265198946,
+        0.7128590368665755,
+        1.3210389879532158,
+        1.331136969383806
+      ],
+      "samples": 25
+    },
+    {
+      "category": "1:neo4j",
+      "kind": 1,
+      "label": "Single hop",
+      "engine": "Neo4j",
+      "engineKey": "neo4j",
+      "rows": 400,
+      "min": 6.593777041416615,
+      "q1": 7.161771995015442,
+      "median": 8.711985021363944,
+      "q3": 9.104448021389544,
+      "max": 10.342512978240848,
+      "outliers": [],
+      "samples": 25
+    },
+    {
+      "category": "2:postgres",
+      "kind": 2,
+      "label": "Join-table hop",
+      "engine": "PostgreSQL",
+      "engineKey": "postgres",
+      "rows": 1,
+      "min": 0.7281569996848702,
+      "q1": 0.7662019925191998,
+      "median": 0.8134390227496624,
+      "q3": 0.8798569906502962,
+      "max": 0.9946019854396582,
+      "outliers": [
+        1.070188998710364,
+        1.0945660178549588,
+        1.1214190162718296,
+        1.1606219923123717,
+        1.2373290373943746
+      ],
+      "samples": 25
+    },
+    {
+      "category": "2:neo4j",
+      "kind": 2,
+      "label": "Join-table hop",
+      "engine": "Neo4j",
+      "engineKey": "neo4j",
+      "rows": 1,
+      "min": 2.3568879696540534,
+      "q1": 2.481554984115064,
+      "median": 2.7049650088883936,
+      "q3": 3.2493670005351305,
+      "max": 3.6487140459939837,
+      "outliers": [
+        6.260414025746286
+      ],
+      "samples": 25
+    },
+    {
+      "category": "3:postgres",
+      "kind": 3,
+      "label": "Inferred A-C-B",
+      "engine": "PostgreSQL",
+      "engineKey": "postgres",
+      "rows": 2000,
+      "min": 31.46848495816812,
+      "q1": 32.00574399670586,
+      "median": 32.43133099749684,
+      "q3": 35.799126024357975,
+      "max": 41.37768200598657,
+      "outliers": [
+        41.65737400762737,
+        41.660182003397495,
+        42.63497900683433,
+        47.90124495048076
+      ],
+      "samples": 25
+    },
+    {
+      "category": "3:neo4j",
+      "kind": 3,
+      "label": "Inferred A-C-B",
+      "engine": "Neo4j",
+      "engineKey": "neo4j",
+      "rows": 2000,
+      "min": 49.31025695987046,
+      "q1": 50.484962994232774,
+      "median": 51.827415998559445,
+      "q3": 58.28610004391521,
+      "max": 67.94581998838112,
+      "outliers": [
+        70.00308198621497,
+        79.743693000637
+      ],
+      "samples": 25
+    },
+    {
+      "category": "4:postgres",
+      "kind": 4,
+      "label": "Untyped walk",
+      "engine": "PostgreSQL",
+      "engineKey": "postgres",
+      "rows": 664,
+      "min": 4.138490010518581,
+      "q1": 4.411046975292265,
+      "median": 4.510576953180134,
+      "q3": 4.650420974940062,
+      "max": 4.714581998996437,
+      "outliers": [
+        5.07827999535948,
+        5.099105997942388,
+        5.2397800027392805,
+        5.483865970745683,
+        5.611677013803273
+      ],
+      "samples": 25
+    },
+    {
+      "category": "4:neo4j",
+      "kind": 4,
+      "label": "Untyped walk",
+      "engine": "Neo4j",
+      "engineKey": "neo4j",
+      "rows": 664,
+      "min": 54.34025498107076,
+      "q1": 58.9848340023309,
+      "median": 77.20003603026271,
+      "q3": 90.83448903402314,
+      "max": 117.87847604136914,
+      "outliers": [],
+      "samples": 25
+    },
+    {
+      "category": "5:postgres",
+      "kind": 5,
+      "label": "Property filter",
+      "engine": "PostgreSQL",
+      "engineKey": "postgres",
+      "rows": 95,
+      "min": 0.5221709725446999,
+      "q1": 0.5272249691188335,
+      "median": 0.5319879855960608,
+      "q3": 0.5528110195882618,
+      "max": 0.5847089923918247,
+      "outliers": [
+        0.6934960256330669
+      ],
+      "samples": 25
+    },
+    {
+      "category": "5:neo4j",
+      "kind": 5,
+      "label": "Property filter",
+      "engine": "Neo4j",
+      "engineKey": "neo4j",
+      "rows": 95,
+      "min": 2.6502310065552592,
+      "q1": 2.729864965658635,
+      "median": 2.8572180308401585,
+      "q3": 3.0936640105210245,
+      "max": 3.4615639597177505,
+      "outliers": [
+        5.0323609611950815
+      ],
+      "samples": 25
+    },
+    {
+      "category": "6:postgres",
+      "kind": 6,
+      "label": "Paging",
+      "engine": "PostgreSQL",
+      "engineKey": "postgres",
+      "rows": 20,
+      "min": 0.3283830010332167,
+      "q1": 0.3557350137270987,
+      "median": 0.37748401518911123,
+      "q3": 0.39848702726885676,
+      "max": 0.4404200008139014,
+      "outliers": [
+        0.4816330038011074,
+        0.5241329781711102
+      ],
+      "samples": 25
+    },
+    {
+      "category": "6:neo4j",
+      "kind": 6,
+      "label": "Paging",
+      "engine": "Neo4j",
+      "engineKey": "neo4j",
+      "rows": 20,
+      "min": 2.3490680032409728,
+      "q1": 2.4557910510338843,
+      "median": 2.54205398960039,
+      "q3": 2.6896780473180115,
+      "max": 2.8845859924331307,
+      "outliers": [
+        3.1130199786275625,
+        3.287183993961662,
+        5.762589978985488
+      ],
+      "samples": 25
+    }
+  ],
+  "ingest": {
+    "PostgreSQL": {
+      "raw_seconds": 8.780620336008724,
+      "raw_label": "8.781"
+    },
+    "Neo4j": {
+      "raw_seconds": 26.78567255398957,
+      "raw_label": "26.786"
+    }
+  }
+}

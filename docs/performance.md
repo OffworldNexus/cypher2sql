@@ -6,9 +6,9 @@ Six shop query shapes and a one-time load, measured on identical rows on both en
 
 **One-time load of the same 603,500 rows: 8.781 s in PostgreSQL against 26.786 s for Neo4j (3.1×), and no migration at all for PostgreSQL.**
 
-![Box plots comparing PostgreSQL and Neo4j: upper panel end-to-end read queries (ms, log scale), lower panel one-time raw load in seconds (s, log scale); lower is better, and every Neo4j figure includes its HTTP round trip](assets/charts/combined.svg)
+<c2s-speedup role="img" aria-label="Bar chart: PostgreSQL is 1.6× to 17.1× faster than Neo4j on all six query shapes, median 6.1×. Higher is better."></c2s-speedup>
 
-*Upper panel: end-to-end read queries (ms, log scale). Lower panel: one-time raw load in seconds (s, log scale). Lower is better, and every Neo4j figure includes its HTTP round trip. [Method and caveats](#methodology).*
+*Each bar is how many times faster PostgreSQL answered that shape. All six clear the 1× line, which is "same as Neo4j", so higher is better here. Both figures are end-to-end, and every Neo4j number includes its HTTP round trip. [Method and caveats](#methodology).*
 
 ## The numbers
 
@@ -23,31 +23,9 @@ All figures are milliseconds as p50 / p95 over 25 timed runs; lower is better.
 | 5. Property filter (95) | 0.532 / 0.583 | 2.857 / 3.447 |
 | 6. Paging (20) | 0.377 / 0.473 | 2.542 / 3.252 |
 
-Each chart below isolates one shape. The dotted 1× line marks Neo4j's p50, so the PostgreSQL box can be read as its distance from that reference.
+<c2s-boxplot role="img" aria-label="Box plot of end-to-end latency per query shape: two boxes per shape, PostgreSQL and Neo4j, on a log millisecond axis. PostgreSQL is lower on every shape."></c2s-boxplot>
 
-**1. Single hop: one customer's orders (400 rows).**
-![Box plots for one customer's orders: PostgreSQL p50 1.03 ms, Neo4j p50 8.71 ms](assets/charts/shape-1.svg)
-PostgreSQL 1.027 ms p50 against Neo4j 8.712 ms — 8.5× faster; lower is better, and the dotted 1× line marks Neo4j's p50.
-
-**2. Join-table hop: an order's products with quantity ≥ 2 (1 row).**
-![Box plots for one order's products: PostgreSQL p50 0.81 ms, Neo4j p50 2.70 ms](assets/charts/shape-2.svg)
-PostgreSQL 0.813 ms p50 against Neo4j 2.705 ms — 3.3× faster; lower is better, and the dotted 1× line marks Neo4j's p50.
-
-**3. Inferred A–C–B: products bought by one country (2,000 rows).**
-![Box plots for products bought by one country: PostgreSQL p50 32.43 ms, Neo4j p50 51.83 ms](assets/charts/shape-3.svg)
-PostgreSQL 32.431 ms p50 against Neo4j 51.827 ms — 1.6× faster; lower is better, and the dotted 1× line marks Neo4j's p50.
-
-**4. Untyped walk: depth 3 from one customer (664 rows).**
-![Box plots for the depth-3 untyped walk: PostgreSQL p50 4.51 ms, Neo4j p50 77.20 ms](assets/charts/shape-4.svg)
-PostgreSQL 4.511 ms p50 against Neo4j 77.200 ms — 17.1× faster; lower is better, and the dotted 1× line marks Neo4j's p50.
-
-**5. Property filter: one category under a price bound (95 rows).**
-![Box plots for one category under a price bound: PostgreSQL p50 0.53 ms, Neo4j p50 2.86 ms](assets/charts/shape-5.svg)
-PostgreSQL 0.532 ms p50 against Neo4j 2.857 ms — 5.4× faster; lower is better, and the dotted 1× line marks Neo4j's p50.
-
-**6. Paging: 20 customers by key with SKIP/LIMIT (20 rows).**
-![Box plots for a 20-row page of customers: PostgreSQL p50 0.38 ms, Neo4j p50 2.54 ms](assets/charts/shape-6.svg)
-PostgreSQL 0.377 ms p50 against Neo4j 2.542 ms — 6.7× faster; lower is better, and the dotted 1× line marks Neo4j's p50.
+*One box per engine and shape over the same 25 timed runs: the box spans the quartiles, the whiskers 1.5×IQR, dots are outliers, and the number is the median. Log millisecond axis; lower is better. Every Neo4j figure includes its HTTP round trip.*
 
 ## What the multiplier is made of
 

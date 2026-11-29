@@ -9,5 +9,3 @@
     background: var(--md-default-fg-color--lighter);
     border-radius: 3px;
 }
-
-.md-typeset img[src*="/charts/"] { display: block; max-width: 26rem; margin: 1rem auto; }
