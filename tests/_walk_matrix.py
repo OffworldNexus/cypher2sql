@@ -52,6 +52,18 @@ def explain_nodes(plan: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
 HOISTED_ANCHOR: Final = " AS NOT MATERIALIZED ("
 HOISTED_WALK: Final = " AS MATERIALIZED ("
 
+
+def _sql_traits(schema: Schema, cypher: str, params: Mapping[str, object]) -> set[str]:
+    """The traits the emitted SQL itself shows: one hoisted walk, one recursive CTE."""
+    sql = schema.to_sql(cypher, params).sql
+    traits: set[str] = set()
+    if HOISTED_ANCHOR in sql and HOISTED_WALK in sql:
+        traits.add("hoisted")
+    if "WITH RECURSIVE" in sql:
+        traits.add("recursive")
+    return traits
+
+
 # ---------------------------------------------------------------- the randomized matrix
 
 _INT: Final = "int"
@@ -474,11 +486,7 @@ def _case(rng: random.Random, index: int) -> Case:
     if expected:
         traits.add("answered")
     schema = Schema(nodes=list(_NODES.values()), edges=declarations, limits=limits)
-    document = schema.to_sql(cypher, params)
-    if HOISTED_ANCHOR in document.sql and HOISTED_WALK in document.sql:
-        traits.add("hoisted")
-    if "WITH RECURSIVE" in document.sql:
-        traits.add("recursive")
+    traits |= _sql_traits(schema, cypher, params)
     walk_kind = "typed" if typed_name is not None else "untyped"
     note = (
         f"{index}:{start.label}{direction}{far.label}:{low}..{high}:{walk_kind}:"
@@ -506,3 +514,185 @@ CASES: Final[tuple[Case, ...]] = _generate()
 #: How many of the cases emit the hoisted walk (`AS NOT MATERIALIZED` anchor + `AS MATERIALIZED`
 #: walk). Measured from this matrix; it is the floor a planner change must not fall below.
 HOISTED_CASES: Final = 39
+
+# ---------------------------------------------------------------- the mixed-declaration cases
+
+#: A mixed declaration is one where an edge column's declared type is not the type of the key it
+#: carries: the frontier component it produces is the column's own text rendering, which need not
+#: be how the node's key renders (`'01'` and `'1'` are two identities). These cases are fixed
+#: rather than drawn, because a random one-in-forty draw would rarely put the two renderings in
+#: one row set: each pins one identity that a cast taken from the *departing* column alone would
+#: rewrite. The intermediate label is `L` (int keys, so the walk arrives through a `text` column
+#: declaring `'01'`) and the step out of it has two branches, one per type: the integer one is the
+#: cast the walk may only take when the producer agrees, the text one continues the same identity
+#: by code point. The `int`-producer cases are the other declaration, keeping the text comparison.
+
+_L = _Kind("L", ("id",), (_INT,))
+_A = _NODES["A"]
+_L_NODE = _node(_L)
+
+#: The walk every mixed case compiles: two hops from one `A` row back to an `A` row, written with
+#: the arrows of its direction.
+_MIXED_ARROWS: Final[Mapping[str, tuple[str, str]]] = {
+    "forward": ("-", "->"),
+    "backward": ("<-", "-"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _Mixed:
+    """One fixed mixed-declaration case: its rows, declarations, reference hops and answer.
+
+    Every key a hop carries is the *rendered* value the edge column holds, so `_reachable`
+    enumerates identities by code point exactly as the walk does: a `'01'` a `text` column holds
+    is not the node an integer column renders as `'1'`.
+    """
+
+    note: str
+    direction: str
+    statements: tuple[tuple[str, tuple[object, ...]], ...]
+    nodes: tuple[Node, ...]
+    edges: tuple[Edge, ...]
+    hops: tuple[_Edge, ...]
+    anchor: str
+    target_keys: Mapping[str, _Key]
+
+
+def _mixed_case(mixed: _Mixed) -> Case:
+    """One mixed case's query, its code-point reference answer and what its SQL shows."""
+    low, high = 1, 2
+    down, up = _MIXED_ARROWS[mixed.direction]
+    cypher = f"MATCH (a:A {{id: $k0}}){down}[*{low}..{high}]{up}(p:A) RETURN p"
+    params: Mapping[str, object] = {"k0": int(mixed.anchor)}
+    schema = Schema(nodes=list(mixed.nodes), edges=list(mixed.edges))
+    reached = _reachable(mixed.hops, "A", (mixed.anchor,), "A", low, high, mixed.direction, None)
+    # A reached identity whose rendering no row of the target has names no node: it is a phantom
+    # the walk stands on and the projection can never return, exactly as in the emitted SQL.
+    answer: set[_Key] = set()
+    for rendered_key in reached:
+        component = rendered_key[0]
+        if isinstance(component, str) and component in mixed.target_keys:
+            answer.add(mixed.target_keys[component])
+    expected = tuple(sorted(answer))
+    traits = {"mixed", "untyped", f"path-{high}", mixed.direction}
+    if expected:
+        traits.add("answered")
+    traits |= _sql_traits(schema, cypher, params)
+    return Case(
+        mixed.statements,
+        schema,
+        cypher,
+        params,
+        expected,
+        mixed.note,
+        frozenset(traits),
+    )
+
+
+#: The rows the text-producer cases share: `mz` holds `'01'` and lands on the phantom `L('01')`,
+#: `lk` is the integer step out of `L(1)`, and `tx` continues the phantom by code point to `A(5)`.
+_TEXT_ROWS: Final[tuple[tuple[str, tuple[object, ...]], ...]] = (
+    (
+        "INSERT INTO \"t_A\" VALUES (1, '01', NULL, NULL), (2, NULL, 1, NULL), "
+        "(5, NULL, NULL, '01')",
+        (),
+    ),
+    ('INSERT INTO "t_L" VALUES (1), (2)', ()),
+)
+
+_MIXED_SPECS: Final[tuple[_Mixed, ...]] = (
+    _Mixed(
+        note="mixed:forward:text-producer",
+        direction="forward",
+        statements=(
+            ('DROP TABLE IF EXISTS "t_A", "t_L" CASCADE', ()),
+            ('CREATE TABLE "t_A" (id int PRIMARY KEY, mz text, lk int, tx text)', ()),
+            ('CREATE TABLE "t_L" (id int PRIMARY KEY)', ()),
+            *_TEXT_ROWS,
+        ),
+        nodes=(_A, _L_NODE),
+        edges=(
+            Edge("MIX", _A, _L_NODE, target_columns="mz", properties={"mz": str}),
+            Edge("CAST", _L_NODE, _A, source_columns="lk"),
+            Edge("TEXT", _L_NODE, _A, source_columns="tx", properties={"tx": str}),
+        ),
+        hops=(
+            _Edge("MIX", "A", "L", ((("1",), ("01",), ("MIX", "1")),)),
+            _Edge("CAST", "L", "A", ((("1",), ("2",), ("CAST", "2")),)),
+            _Edge("TEXT", "L", "A", ((("01",), ("5",), ("TEXT", "5")),)),
+        ),
+        anchor="1",
+        target_keys={"2": (2,), "5": (5,)},
+    ),
+    _Mixed(
+        note="mixed:backward:text-producer",
+        direction="backward",
+        statements=(
+            ('DROP TABLE IF EXISTS "t_A", "t_L" CASCADE', ()),
+            ('CREATE TABLE "t_A" (id int PRIMARY KEY, mx text, al int, tb text)', ()),
+            ('CREATE TABLE "t_L" (id int PRIMARY KEY)', ()),
+            *_TEXT_ROWS,
+        ),
+        nodes=(_A, _L_NODE),
+        edges=(
+            Edge("MIX", _L_NODE, _A, source_columns="mx", properties={"mx": str}),
+            Edge("CAST", _A, _L_NODE, target_columns="al"),
+            Edge("TEXT", _A, _L_NODE, target_columns="tb", properties={"tb": str}),
+        ),
+        hops=(
+            _Edge("MIX", "L", "A", ((("01",), ("1",), ("MIX", "1")),)),
+            _Edge("CAST", "A", "L", ((("2",), ("1",), ("CAST", "2")),)),
+            _Edge("TEXT", "A", "L", ((("5",), ("01",), ("TEXT", "5")),)),
+        ),
+        anchor="1",
+        target_keys={"2": (2,), "5": (5,)},
+    ),
+    _Mixed(
+        note="mixed:forward:int-producer",
+        direction="forward",
+        statements=(
+            ('DROP TABLE IF EXISTS "t_A", "t_B" CASCADE', ()),
+            ('CREATE TABLE "t_A" (id int PRIMARY KEY, mz int)', ()),
+            ('CREATE TABLE "t_B" (code text PRIMARY KEY, a_id int)', ()),
+            ('INSERT INTO "t_A" VALUES (1, 7), (5, NULL)', ()),
+            ("INSERT INTO \"t_B\" VALUES ('7', 5), ('07', NULL)", ()),
+        ),
+        nodes=(_A, _NODES["B"]),
+        edges=(
+            Edge("MIX", _A, _NODES["B"], target_columns="mz", properties={"mz": int}),
+            Edge("AL", _NODES["B"], _A, target_columns="a_id"),
+        ),
+        hops=(
+            _Edge("MIX", "A", "B", ((("1",), ("7",), ("MIX", "1")),)),
+            _Edge("AL", "B", "A", ((("7",), ("5",), ("AL", "7")),)),
+        ),
+        anchor="1",
+        target_keys={"5": (5,)},
+    ),
+    _Mixed(
+        note="mixed:backward:int-producer",
+        direction="backward",
+        statements=(
+            ('DROP TABLE IF EXISTS "t_A", "t_B" CASCADE', ()),
+            ('CREATE TABLE "t_A" (id int PRIMARY KEY, bx int)', ()),
+            ('CREATE TABLE "t_B" (code text PRIMARY KEY, a_id int)', ()),
+            ('INSERT INTO "t_A" VALUES (1, 7), (5, NULL)', ()),
+            ("INSERT INTO \"t_B\" VALUES ('7', 5), ('07', NULL)", ()),
+        ),
+        nodes=(_A, _NODES["B"]),
+        edges=(
+            Edge("MIX", _NODES["B"], _A, source_columns="bx", properties={"bx": int}),
+            Edge("AL", _A, _NODES["B"], source_columns="a_id"),
+        ),
+        hops=(
+            _Edge("MIX", "B", "A", ((("7",), ("1",), ("MIX", "1")),)),
+            _Edge("AL", "A", "B", ((("5",), ("7",), ("AL", "7")),)),
+        ),
+        anchor="1",
+        target_keys={"5": (5,)},
+    ),
+)
+
+#: The mixed-declaration cases, kept apart from `CASES`: the randomized matrix's every case builds
+#: the cycle edge and its self-loop, and these are one hazard each instead.
+MIXED_CASES: Final[tuple[Case, ...]] = tuple(_mixed_case(spec) for spec in _MIXED_SPECS)

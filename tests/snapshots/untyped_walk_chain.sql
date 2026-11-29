@@ -15,7 +15,7 @@ reach1 (current, depth, trail) AS MATERIALIZED (
   CROSS JOIN LATERAL (
     SELECT ARRAY['Node', e12."id"::text]::text COLLATE "C" AS next_key, '0:' || ARRAY[e12."next_id"::text, e12."id"::text]::text COLLATE "C" AS identity
     FROM "node" AS e12
-    WHERE (reach1.current::text[])[1] = 'Node'
+    WHERE ((reach1.current::text[])[1] COLLATE "C") = 'Node'
       AND e12."next_id" = (reach1.current::text[])[2]::bigint
   ) AS step1
   WHERE reach1.depth < 2

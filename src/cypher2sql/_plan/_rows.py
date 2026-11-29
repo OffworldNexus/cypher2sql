@@ -11,7 +11,7 @@ either."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 from cypher2sql._ir import (
     BExpr,
@@ -24,9 +24,12 @@ from cypher2sql._ir import (
     BRelRef,
     BScope,
     BTrail,
+    BUntypedRecursive,
     Carrier,
     ConstValue,
     Orientation,
+    PgType,
+    declared_pg_type,
     edge_side_text,
     text_key,
 )
@@ -49,7 +52,10 @@ from ._nodes import (
     TupleNe,
     WalkHop,
     WalkSource,
+    _carried_type,
     _frontier_type,
+    _hop_landing,
+    _hop_leaving,
     _keyed,
 )
 from ._scopes import (
@@ -702,20 +708,54 @@ class _PlanRows:
         )
         return Exists(Group(walk.table, alias, (), where))
 
-    def _walk_hop(self, alias: str, hop: BHop) -> WalkHop:
+    def _frontier_producers(self, walk: BUntypedRecursive) -> dict[tuple[str, str], PgType]:
+        """The one type every frontier component can have been produced with, by identity.
+
+        A component is a node identity: its label plus one text component per key column, each the
+        rendering of the column the hop that landed there carried. That type is `_carried_type` of
+        the hop's landing column, over every hop that can land on the label; a hop departing from
+        the walk's left node also lets the hoisted depth-0 row stand in the frontier, and that row
+        renders the left node's own declared key type. A position no hop produced, one a hop left
+        undeclared, or one two hops disagree about has no single type and is absent here: the
+        departing hop keeps its pinned text comparison there.
+        """
+        left = self._nodes[walk.left].node_type
+        producers: dict[tuple[str, str], PgType | None] = {}
+
+        def produced(position: tuple[str, str], kind: PgType | None) -> None:
+            """One more hop's type for a position: two kinds, or an undeclared one, prove none."""
+            if position in producers and producers[position] != kind:
+                producers[position] = None
+            else:
+                producers[position] = kind
+
+        for hop in (*walk.base, *walk.steps):
+            leaving, _ = _hop_leaving(hop.edge_type, hop.orientation)
+            landing, columns = _hop_landing(hop.edge_type, hop.orientation)
+            for column, key in zip(columns, landing.key, strict=True):
+                produced(
+                    (landing.label, key),
+                    _carried_type(hop.edge_type, column, landing, key),
+                )
+            if leaving.label == left.label:
+                for key in left.key:
+                    produced((left.label, key), declared_pg_type(left, key))
+        return {position: kind for position, kind in producers.items() if kind is not None}
+
+    def _walk_hop(
+        self, alias: str, hop: BHop, producers: Mapping[tuple[str, str], PgType]
+    ) -> WalkHop:
         """One declared edge as the plan reads it: both ends, its row key and its trail tag.
 
         Each end's columns say whether they compare as text, from the edge's own property
         declarations or from the node key an undeclared foreign key points at, so the emitter
-        pins exactly the hop joins that need it. `from_types` says which type the recursive step
-        casts the walk's text frontier component to (see `_frontier_type`).
+        pins exactly the hop joins that need it. `from_types` casts a component back only when
+        `producers` names exactly one type for it and the departing column carries that same type
+        (see `_frontier_type`); the producer type itself is resolved once by `_frontier_producers`.
         """
         edge = hop.edge_type
-        forward = hop.orientation is Orientation.FORWARD
-        leaving = edge.source if forward else edge.target
-        landing = edge.target if forward else edge.source
-        from_columns = edge.source_columns if forward else edge.target_columns
-        to_columns = edge.target_columns if forward else edge.source_columns
+        leaving, from_columns = _hop_leaving(edge, hop.orientation)
+        landing, to_columns = _hop_landing(edge, hop.orientation)
         return WalkHop(
             alias=alias,
             table=edge.table,
@@ -726,7 +766,10 @@ class _PlanRows:
                 for column, key in zip(from_columns, leaving.key, strict=True)
             ),
             from_types=tuple(
-                _frontier_type(edge, column, leaving, key)
+                _frontier_type(
+                    _carried_type(edge, column, leaving, key),
+                    producers.get((leaving.label, key)),
+                )
                 for column, key in zip(from_columns, leaving.key, strict=True)
             ),
             to_label=landing.label,

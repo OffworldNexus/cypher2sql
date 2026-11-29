@@ -8,7 +8,8 @@ into a step that would compare the wrong key types. The graphs are real PostgreS
 test asserts the exact primary-key set, and one walk is pinned as an SQL snapshot.
 
 The randomized differential lives in `tests._walk_matrix`: 220 generated schemas, row sets and
-queries, compared against an independent enumeration of the same rows. `test_var_length_walk.py`
+queries, compared against an independent enumeration of the same rows, plus four fixed cases where
+one key travels through an edge column declared as another type. `test_var_length_walk.py`
 owns the fixtures and assertions; that module only generates the cases.
 """
 
@@ -49,6 +50,7 @@ from tests._walk_matrix import (
     HOISTED_ANCHOR,
     HOISTED_CASES,
     HOISTED_WALK,
+    MIXED_CASES,
     PLAN_DDL,
     PLAN_SCHEMA,
     Case,
@@ -646,6 +648,49 @@ def test_a_randomized_walk_matches_its_trail_enumeration(
     differential: psycopg.Connection[tuple[object, ...]], case: Case
 ) -> None:
     """The emitted query's exact key set equals the brute-force enumeration of the same rows."""
+    for statement, params in case.statements:
+        differential.execute(statement, params)
+    query = case.schema.to_sql(case.cypher, case.params)
+    rows = differential.execute(query.sql, query.params).fetchall()
+    assert sorted(rows) == list(case.expected), f"{case.note}: {case.cypher}"
+
+
+# ---------------------------------------------------------------- mixed declarations
+
+
+def test_the_mixed_cases_cover_both_directions_and_both_declarations() -> None:
+    """Every mixed declaration is walked both ways, and none of them casts the frontier back.
+
+    The two declarations are the two ways a column can disagree with the key it carries, and each
+    is walked in both directions so no orientation can keep the cast the other loses. Disabling
+    every cast would make this test green and every exactly-typed walk slower than the chain's, so
+    `test_an_exactly_typed_walk_still_casts_its_frontier_component` pins the other side.
+    """
+    notes = {case.note for case in MIXED_CASES}
+    assert notes == {
+        "mixed:forward:text-producer",
+        "mixed:backward:text-producer",
+        "mixed:forward:int-producer",
+        "mixed:backward:int-producer",
+    }
+    assert all(case.traits & {"forward", "backward"} for case in MIXED_CASES)
+    for case in MIXED_CASES:
+        sql = case.schema.to_sql(case.cypher, case.params).sql
+        assert '((reach1.current::text[])[1] COLLATE "C")' in sql, case.note
+        assert '((reach1.current::text[])[2] COLLATE "C")' in sql, case.note
+        assert "(reach1.current::text[])[2]::" not in sql, case.note
+
+
+@pytest.mark.parametrize("case", MIXED_CASES, ids=[case.note for case in MIXED_CASES])
+def test_a_mixed_declaration_walk_matches_its_code_point_enumeration(
+    differential: psycopg.Connection[tuple[object, ...]], case: Case
+) -> None:
+    """A key carried through a column of another type stays the text that column rendered.
+
+    The reference enumerates the same rows by code point, so a frontier component `'01'` a `text`
+    column produced is not the node an integer column renders as `'1'`: the step out of the
+    intermediate label returns only the keys that enumeration reaches.
+    """
     for statement, params in case.statements:
         differential.execute(statement, params)
     query = case.schema.to_sql(case.cypher, case.params)

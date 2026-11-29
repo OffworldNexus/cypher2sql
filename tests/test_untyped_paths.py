@@ -455,6 +455,117 @@ def test_a_column_declared_twice_keeps_its_code_point_pin() -> None:
     assert declared_pg_type(ALIASED, "code") is None
 
 
+# ---------------------------------------------------------------- the frontier's provenance
+
+
+#: A frontier component is the text one hop's column rendered for a node key, and the identity it
+#: names is that text: `M('01')` and `M('1')` are two identities, whatever an integer column makes
+#: of them. The middle label's key is an integer, but the edge row that carries it declares the
+#: column `str`, so the row holding `'01'` produces `M('01')` — which no integer key ever renders.
+#: The step back out of `M` compares with an integer column, and casting the component back would
+#: read `'01'` as `1`, arriving at `T(1)` through a node the walk never stood on.
+S = Node("S", table="s", key="id", properties={"id": int})
+M = Node("M", table="m", key="id", properties={"id": int})
+T = Node("T", table="t", key="id", properties={"id": int})
+PROVENANCE = Schema(
+    nodes=[S, M, T],
+    edges=[
+        Edge("TO_M", S, M, target_columns="m_key", properties={"m_key": str}),
+        Edge("FROM_M", M, T, source_columns="m_id"),
+    ],
+)
+
+PROVENANCE_DDL = """
+CREATE TABLE s (id int PRIMARY KEY, m_key text);
+CREATE TABLE m (id bigint PRIMARY KEY);
+CREATE TABLE t (id bigint PRIMARY KEY, m_id bigint);
+INSERT INTO s VALUES (1, '01'), (2, '2');
+INSERT INTO t VALUES (1, 1), (2, 2), (3, 2);
+"""
+
+#: The step's half of the fix: the frontier component stays pinned text, never read as a number.
+PROVENANCE_COMPARISON = (
+    '((e12."m_id")::text COLLATE "C") = ((reach1.current::text[])[2] COLLATE "C")'
+)
+
+
+def test_a_text_declared_edge_column_never_renders_an_integer_identity(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """The row `M(1)` is absent: `'01'` is an identity of its own, not a spelling of `1`.
+
+    The frontier holds `['M', '01']` after the first hop, so the step leaving `M` must compare
+    `t.m_id` by code points. Casting the component back to `bigint` reads `1` and returns `T(1)`,
+    a node no path reaches; the key set is exactly empty, and the branch that can answer still
+    does when the producing column renders a key a row really has.
+    """
+    db.execute(PROVENANCE_DDL)
+    query = PROVENANCE.to_sql("MATCH (s:S {id: 1})-[*1..2]->(x:T) RETURN x")
+
+    assert "((reach1.current::text[])[1] COLLATE \"C\") = 'M'" in query.sql
+    assert PROVENANCE_COMPARISON in query.sql
+    assert 'e12."m_id" = (reach1.current::text[])[2]::bigint' not in query.sql
+    assert keys(db, query) == []
+    reached = PROVENANCE.to_sql("MATCH (s:S {id: 2})-[*1..2]->(x:T) RETURN x")
+    assert keys(db, reached) == [(2,), (3,)]
+
+
+def test_a_text_declared_edge_column_never_reuses_the_row_it_spells(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """`M(1)` may exist and still not be where the walk stands: `'01'` is not `'1'`."""
+    db.execute(PROVENANCE_DDL)
+    db.execute("INSERT INTO m VALUES (1), (2)")
+    query = PROVENANCE.to_sql("MATCH (s:S {id: 1})-[*1..2]->(x:T) RETURN x")
+
+    assert keys(db, query) == []
+
+
+#: Two edges land on `M` with different declared types: one text column holding `'01'`, one
+#: matching `M`'s integer key. Neither can claim the identity, so no cast may be proven even
+#: though the row the walk actually read came from the text column.
+DISAGREEING = Schema(
+    nodes=[S, M, T],
+    edges=[
+        Edge("TO_M_TEXT", S, M, target_columns="m_key", properties={"m_key": str}),
+        Edge("TO_M_NUMBER", S, M, target_columns="m_number"),
+        Edge("FROM_M", M, T, source_columns="m_id"),
+    ],
+)
+
+DISAGREEING_DDL = """
+CREATE TABLE s (id int PRIMARY KEY, m_key text, m_number bigint);
+CREATE TABLE m (id bigint PRIMARY KEY);
+CREATE TABLE t (id bigint PRIMARY KEY, m_id bigint);
+INSERT INTO s VALUES (1, '01', NULL), (2, '2', NULL);
+INSERT INTO t VALUES (1, 1), (2, 2), (3, 2);
+"""
+
+
+def test_two_producers_of_one_identity_prove_no_cast(
+    db: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """One position two hops can land on with two types has no type the step may trust."""
+    db.execute(DISAGREEING_DDL)
+    query = DISAGREEING.to_sql("MATCH (s:S {id: 1})-[*1..2]->(x:T) RETURN x")
+
+    # Two base hops means the step's branch is the third alias; the comparison is the pinned one.
+    assert (
+        '((e13."m_id")::text COLLATE "C") = ((reach1.current::text[])[2] COLLATE "C")' in query.sql
+    )
+    assert keys(db, query) == []
+
+
+def test_an_exactly_typed_walk_still_casts_its_frontier_component(
+    chain: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    """The provenance check is not a cast ban: the chain's one declared type still casts."""
+    query = CHAIN.to_sql("MATCH (a:Node {id: 1})-[*1..2]->(b:Node) RETURN b")
+
+    assert 'e12."next_id" = (reach1.current::text[])[2]::bigint' in query.sql
+    assert keys(chain, query) == [(2,), (3,)]
+
+
 # ---------------------------------------------------------------- composition
 
 

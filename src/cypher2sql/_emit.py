@@ -672,10 +672,11 @@ class _Emitter:
         branch compares its edge table's own key columns with the frontier's key components (see
         `_frontier_join`) instead of matching a rendered cursor, so the recursion reads an index
         from the small frontier rather than scanning and sorting every edge row. The label guard
-        comes first in each branch, so a branch whose leaving label is not the current node's is
-        skipped before its table is touched. Every branch reads the one frontier row the lateral
-        is correlated with, so the recursive term still holds a single reference to the walk's
-        own states and stays one `WITH RECURSIVE` entry.
+        comes first in each branch and is pinned to code points by construction, so a branch whose
+        leaving label is not the current node's is skipped before its table is touched whatever
+        the database's collation is. Every branch reads the one frontier row the lateral is
+        correlated with, so the recursive term still holds a single reference to the walk's own
+        states and stays one `WITH RECURSIVE` entry.
         """
         cte = walk.cte
         step = walk.step
@@ -690,7 +691,7 @@ class _Emitter:
             )
             branches.append(f"  FROM {quote_ident(hop.table)} AS {hop.alias}")
             conditions = [
-                f"({frontier}::text[])[1] = {_text_literal(hop.from_label)}",
+                f"{_pinned(f'({frontier}::text[])[1]', True)} = {_text_literal(hop.from_label)}",
                 *self._frontier_join(hop, frontier),
             ]
             arrived = self._arrived(hop)
@@ -712,11 +713,11 @@ class _Emitter:
         """One hop's key join: the edge row's leaving end is the frontier node's key.
 
         The frontier carries one text component per key column, after its label: `[label, k1, …]`.
-        A typed branch compares the edge column with the frontier component cast to the column's
-        declared type — the cast is on the frontier value, so an index on the edge table's own key
-        columns can serve the recursive term. A branch that cannot prove such a type compares as
-        pinned text instead, which must cast the edge column to text and knowingly gives that index
-        up (see `_frontier_key`): correctness before speed.
+        A typed branch compares the edge column with the frontier component cast to the type that
+        produced it — the cast is on the frontier value, so an index on the edge table's own key
+        columns can serve the recursive term. A branch whose producer cannot prove such a type
+        compares as pinned text instead, which must cast the edge column to text and knowingly
+        gives that index up (see `_frontier_key`): correctness before speed.
         """
         return [
             self._frontier_key(hop, column, text, kind, index + 2, frontier)
@@ -738,9 +739,9 @@ class _Emitter:
 
         The component is the frontier's text rendering of a node key. A typed branch casts the
         *frontier* value and leaves the edge column bare. Otherwise the comparison is pinned code
-        points: a text column keeps its own type, and a column whose declared type cannot prove a
-        cast exact (`kind` is `None`, see `_frontier_type`) must be cast to text instead, which
-        matches what the rendered cursor compared before.
+        points: a text column keeps its own type, and a column the plan could not reconcile with
+        the type that produced the component (`kind` is `None`, see `_frontier_type`) must be cast
+        to text instead, which matches what the rendered cursor compared before.
         """
         edge = self._edge_column(hop.alias, column)
         if kind is not None and not text:

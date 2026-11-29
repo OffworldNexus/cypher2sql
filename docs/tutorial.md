@@ -374,7 +374,7 @@ reach1 (current, depth, trail) AS MATERIALIZED (
   CROSS JOIN LATERAL (
     SELECT ARRAY['Product', e12."product_sku"::text]::text COLLATE "C" AS next_key, '1:' || ARRAY[e12."order_id"::text, e12."product_sku"::text]::text COLLATE "C" AS identity
     FROM "order_line" AS e12
-    WHERE (reach1.current::text[])[1] = 'Order'
+    WHERE ((reach1.current::text[])[1] COLLATE "C") = 'Order'
       AND e12."order_id" = (reach1.current::text[])[2]::bigint
       AND e12."product_sku" IS NOT NULL
   ) AS step1
@@ -393,7 +393,7 @@ WHERE EXISTS (
 ```
 `current` is one node's identity as text: its label followed by its key columns, so a `Customer` key can never
 match an `Order` key with the same value. Each hop branch reads only the one current row: the label test
-`(reach1.current::text[])[1] = 'Order'` skips branches that cannot leave that node type, and the key test
+`((reach1.current::text[])[1] COLLATE "C") = 'Order'` skips branches that cannot leave that node type, and the key test
 `e12."order_id" = (reach1.current::text[])[2]::bigint` compares the frontier key with the edge table's own key
 column, so the edge table's index serves the lookup. Each branch leaves the current node, and `trail` collects the
 `tag:key` identity of every edge row walked; `NOT (step1.identity = ANY (reach1.trail))` is the same

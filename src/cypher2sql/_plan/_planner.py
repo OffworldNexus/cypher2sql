@@ -206,12 +206,15 @@ class _Planner(_PlanRows):
         tags = {edge_identity(hop.edge_type): hop.tag for hop in (*walk.base, *walk.steps)}
         # One counter for base and step hops, so no alias repeats within one statement.
         numbered = tuple(enumerate((*walk.base, *walk.steps), start=1))
+        # What produced each frontier component is known only once every branch is counted, so
+        # the producer map is built first and every hop's cast decided from it.
+        producers = self._frontier_producers(walk)
         base = tuple(
-            self._walk_hop(f"e{index + 1}{position}", hop)
+            self._walk_hop(f"e{index + 1}{position}", hop, producers)
             for position, hop in numbered[: len(walk.base)]
         )
         steps = tuple(
-            self._walk_hop(f"e{index + 1}{position}", hop)
+            self._walk_hop(f"e{index + 1}{position}", hop, producers)
             for position, hop in numbered[len(walk.base) :]
         )
         seed: list[tuple[int, tuple[ColRef, ...]]] = []

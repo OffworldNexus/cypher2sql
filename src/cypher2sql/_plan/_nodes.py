@@ -298,10 +298,14 @@ class WalkHop:
 
     `from_columns`/`to_columns` are the edge's two ends, `key` identifies its row for the trail,
     and `tag` names the declared edge: both orientations of one edge share it. `from_types` is the
-    type each leaving-end column is compared as against the walk's text frontier, or `None` where
-    the declaration cannot prove a cast exact and the text comparison stands (see
-    `_frontier_type`). `landing_table` and `landing_key` let the emitter drop a non-null check that
-    is provably true: the landing columns are that table's own key columns.
+    type each frontier component this hop reads is cast to, or `None` where the declaration cannot
+    prove a cast exact and the pinned text comparison stands. The type is resolved once at plan
+    time, from `_carried_type` over every hop that can land on the departing label — plus the left
+    node's own key type for a hoisted depth-0 row — and folded into `from_types`: a component no hop
+    produced, a producer that left the type undeclared, or two producers that disagree proves no
+    cast, and neither does a type outside the exact ones (see `_frontier_type`).
+    `landing_table` and `landing_key` let the emitter drop a non-null check that is provably true:
+    the landing columns are that table's own key columns.
     """
 
     alias: str
@@ -492,23 +496,46 @@ _EXACT_CASTS: Final[frozenset[PgType]] = frozenset(
 )
 
 
-def _frontier_type(edge: EdgeType, column: str, node: NodeType, key: str) -> PgType | None:
-    """The type an untyped walk's text frontier component is cast to, or `None` for text.
+def _hop_leaving(edge: EdgeType, orientation: Orientation) -> tuple[NodeType, tuple[str, ...]]:
+    """The node a hop leaves and the edge columns that carry its key."""
+    if orientation is Orientation.FORWARD:
+        return edge.source, edge.source_columns
+    return edge.target, edge.target_columns
 
-    The frontier renders each node key as text, so a cast back is only taken when the declaration
-    proves it exact: the edge column and the node key column it carries must declare the same
-    type, and that type must be one of `_EXACT_CASTS`. A column the edge declares itself decides
-    its own type, an undeclared foreign key takes the type of the key it points at.
 
-    Everything else returns `None`, the pinned text comparison: a differing or undeclared type,
-    `numeric`, `double precision`, and a text column (`TEXT` is not in `_EXACT_CASTS` because the
-    pinned comparison is already the right one for it — `_frontier_key` checks `text` first).
-    Correctness before an index.
+def _hop_landing(edge: EdgeType, orientation: Orientation) -> tuple[NodeType, tuple[str, ...]]:
+    """The node a hop lands on and the edge columns that carry its key."""
+    if orientation is Orientation.FORWARD:
+        return edge.target, edge.target_columns
+    return edge.source, edge.source_columns
+
+
+def _carried_type(edge: EdgeType, column: str, node: NodeType, key: str) -> PgType | None:
+    """The type one edge column's value travels as when it carries one key column of `node`.
+
+    A column the edge declares itself decides its own type; an undeclared foreign key takes the
+    type of the key it points at. `None` when neither declares one.
     """
     own = declared_pg_type(edge, column)
-    pointed = declared_pg_type(node, key)
-    carried = pointed if own is None else own
-    if carried is None or carried is not pointed or carried not in _EXACT_CASTS:
+    return declared_pg_type(node, key) if own is None else own
+
+
+def _frontier_type(carried: PgType | None, producer: PgType | None) -> PgType | None:
+    """The type an untyped walk casts a frontier component to on one departing hop, or `None`.
+
+    The frontier renders a node identity as text — its label plus one component per key column —
+    and the hop that produced a component decided its type: its edge's own declaration for the
+    column, or the key column an undeclared foreign key points at (`_carried_type`). Casting a
+    component back is only exact when the departing column carries the same type its producer did,
+    because one value of one type and another type's rendering of it can be different text
+    (`'01'` against `1`), and that type is one of `_EXACT_CASTS`.
+
+    Everything else returns `None`, the pinned text comparison: a component no hop produced, a
+    producer that left the type undeclared, two producers that disagree, and a type outside
+    `_EXACT_CASTS` — including `TEXT`, whose pinned comparison is already the right one.
+    Correctness before an index.
+    """
+    if carried is None or carried != producer or carried not in _EXACT_CASTS:
         return None
     return carried
 
