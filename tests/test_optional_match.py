@@ -741,7 +741,7 @@ def test_optional_pattern_adversarial_inputs(
     )
     assert payload not in injected.sql
     assert injected.params == (payload,)
-    assert 'n2."reference" = %s::text' in injected.sql
+    assert 'n2."reference" COLLATE "C" = %s::text' in injected.sql
     # No order has that reference, so the required `MATCH (b)` keeps nothing.
     assert keys(shop, injected) == []
     assert shop.execute("SELECT count(*) FROM customer").fetchone() == (4,)

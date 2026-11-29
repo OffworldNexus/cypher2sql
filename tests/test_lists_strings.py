@@ -392,7 +392,8 @@ def test_regex_anchors_are_built_in_sql(
     query = CATALOGUE.to_sql("MATCH (i:Item) WHERE i.name =~ 'ab' RETURN i")
 
     assert query.sql == (
-        'SELECT n1."id"\nFROM "item" AS n1\nWHERE n1."name" ~ (\'^(?:\' || %s::text || \')$\')'
+        'SELECT n1."id"\nFROM "item" AS n1\n'
+        "WHERE (n1.\"name\" COLLATE \"C\") ~ ('^(?:' || %s::text || ')$')"
     )
     assert query.params == ("ab",)
     assert ids(catalogue, query) == [11]

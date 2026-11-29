@@ -48,7 +48,7 @@ print(q.params, keys(q))
 ```text output
 SELECT n1."id"
 FROM "customer" AS n1
-WHERE n1."country" = %s::text
+WHERE n1."country" COLLATE "C" = %s::text
 ('FR',) [(1,)]
 ```
 ### Composite keys
@@ -75,14 +75,14 @@ print(via.params, keys(via))
 ```text output
 SELECT n3."sku"
 FROM "product" AS n3
-WHERE n3."sku" = %s::text
+WHERE n3."sku" COLLATE "C" = %s::text
   AND EXISTS (
     SELECT 1
     FROM "customer" AS n1
     JOIN "order" AS n2 ON n2."customer_id" = n1."id"
     JOIN "order_line" AS r1 ON r1."order_id" = n2."id"
     WHERE r1."product_sku" = n3."sku"
-      AND n1."country" = %s::text
+      AND n1."country" COLLATE "C" = %s::text
   )
 ('MUG', 'FR') [('MUG',)]
 ```
@@ -103,7 +103,7 @@ WHERE EXISTS (
   JOIN "order_line" AS r1 ON r1."order_id" = n2."id"
   JOIN "product" AS n3 ON n3."sku" = r1."product_sku"
   WHERE n2."customer_id" = n1."id"
-    AND n3."sku" = %s::text
+    AND n3."sku" COLLATE "C" = %s::text
 )
 [(1,), (2,)]
 ```
@@ -124,7 +124,7 @@ WHERE EXISTS (
   JOIN "order" AS n2 ON n2."customer_id" = n1."id"
   JOIN "order_line" AS r1 ON r1."order_id" = n2."id"
   WHERE r1."product_sku" = n3."sku"
-    AND n1."country" = %s::text
+    AND n1."country" COLLATE "C" = %s::text
     AND r1."quantity" >= %s::bigint
 )
 ('FR', 2) [('MUG',)]
@@ -181,7 +181,7 @@ WHERE EXISTS (
   SELECT 1
   FROM "customer" AS n1
   WHERE n2."customer_id" = n1."id"
-    AND n1."name" = %s::text
+    AND n1."name" COLLATE "C" = %s::text
 )
 [(10,)]
 ```
@@ -198,7 +198,7 @@ WHERE EXISTS (
   SELECT 1
   FROM "customer" AS n1
   WHERE n2."customer_id" = n1."id"
-    AND n1."name" = %s::text
+    AND n1."name" COLLATE "C" = %s::text
 )
 [(1, 'LAMP')]
 ```
@@ -248,7 +248,7 @@ FROM "product" AS n2
 WHERE EXISTS (
   SELECT 1
   FROM "product" AS n1
-  WHERE n1."sku" = %s::text
+  WHERE n1."sku" COLLATE "C" = %s::text
     AND (
       EXISTS (
         SELECT 1
@@ -300,7 +300,7 @@ FROM "product" AS n2
 WHERE EXISTS (
   SELECT 1
   FROM "product" AS n1
-  WHERE n1."sku" = %s::text
+  WHERE n1."sku" COLLATE "C" = %s::text
     AND EXISTS (
       WITH RECURSIVE reach1 (depth, src1, dst1, trail) AS (
         SELECT 1, e1."product_sku", e1."alternative_sku", ARRAY[ROW(e1."product_sku", e1."alternative_sku")]
@@ -337,7 +337,7 @@ FROM "product" AS n2
 WHERE EXISTS (
   SELECT 1
   FROM "customer" AS n1
-  WHERE n1."country" = %s::text
+  WHERE n1."country" COLLATE "C" = %s::text
     AND EXISTS (
       WITH RECURSIVE reach1 (current, depth, trail) AS (
         SELECT ARRAY['Order', e11."id"::text]::text, 1, ARRAY['0:' || ARRAY[e11."customer_id"::text, e11."id"::text]::text]
@@ -441,7 +441,7 @@ WHERE EXISTS (
   JOIN "order_line" AS r1 ON r1."order_id" = n2."id"
   JOIN "product" AS n3 ON n3."sku" = r1."product_sku"
   WHERE n2."customer_id" = n1."id"
-    AND n3."sku" = %s::text
+    AND n3."sku" COLLATE "C" = %s::text
 )
 ('LAMP',) [(1,)]
 ```
@@ -483,7 +483,7 @@ FROM "product" AS n1
 WHERE EXISTS (
   SELECT 1
   FROM "product" AS n2
-  WHERE n2."sku" = %s::text
+  WHERE n2."sku" COLLATE "C" = %s::text
     AND (
       EXISTS (
         SELECT 1
@@ -534,7 +534,7 @@ print(by_sku.params, keys(by_sku))
 ```text output
 SELECT n1."sku"
 FROM "product" AS n1
-WHERE n1."sku" = ANY(%s::text[])
+WHERE n1."sku" COLLATE "C" = ANY(%s::text[])
 (['MUG', 'BOOK'],) [('BOOK',), ('MUG',)]
 ```
 `= ANY(%s::text[])` is the whole membership test: one placeholder, cast to the property's type array. An empty list matches nothing — never every row. A NULL element never matches on its own: `['MUG', NULL]` still matches `MUG`, and when no element matches it makes the answer NULL, so no row. A wrong-type `$param` list — or a scalar where a list is expected — raises `ParameterError` naming the parameter and the declared type, never a value; a literal element of another type simply never equals anything. A list written in the query, `p.sku IN ['MUG', 'BOOK']`, compiles to the same SQL with the same array parameter.
@@ -554,15 +554,15 @@ print(search.params, keys(search))
 ```text output
 SELECT n1."id"
 FROM "customer" AS n1
-WHERE starts_with(n1."name", %s::text)
+WHERE starts_with((n1."name" COLLATE "C"), %s::text)
 ('A',) [(1,), (3,)]
 SELECT n1."id"
 FROM "customer" AS n1
-WHERE starts_with(n1."name", %s::text)
-  AND position(%s::text in n1."name") > 0
+WHERE starts_with((n1."name" COLLATE "C"), %s::text)
+  AND position(%s::text in (n1."name" COLLATE "C")) > 0
 ('A', 'a') [(1,), (3,)]
 ```
-`STARTS WITH` is PostgreSQL's `starts_with` (which needs PostgreSQL ≥ 15), `CONTAINS` is `position(needle in value) > 0`, and `ENDS WITH` — which PostgreSQL has no function for — is `right(value, length(needle)) = needle`, the one that binds its needle twice. None is `LIKE`. An empty needle matches every non-NULL string, and NULL on either side makes the answer NULL, which `NOT` keeps NULL, so a customer with no name is never in the result. `=~` matches a regular expression against the whole string: the pattern is a bound parameter wrapped in `^(?: … )$`, so `'ab'` matches `ab` but not the `ab` inside `abc`, and `NOT` emits PostgreSQL's `!~`. Anchoring is Cypher's own whole-string match; a `^` or `$` in the pattern is redundant but harmless. The engine is PostgreSQL's POSIX regular expressions, not Java's, so `\d` and character classes work while Java-only constructs do not — `\Q…\E` is not supported, so escape metacharacters with a backslash. A pattern whose parentheses are unbalanced, or that starts with a `(?flags)` group, is refused at compile time; any other pattern PostgreSQL cannot parse raises `psycopg.errors.InvalidRegularExpression` when you run the SQL, and the pattern value never appears in the SQL.
+`STARTS WITH` is PostgreSQL's `starts_with` (which needs PostgreSQL ≥ 15), `CONTAINS` is `position(needle in (value COLLATE "C")) > 0`, and `ENDS WITH` — which PostgreSQL has no function for — is `right((value COLLATE "C"), length(needle)) = needle`, the one that binds its needle twice. None is `LIKE`, and each pins the column with `COLLATE "C"` so a case-insensitive or nondeterministic collation cannot make it match more than the characters say. An empty needle matches every non-NULL string, and NULL on either side makes the answer NULL, which `NOT` keeps NULL, so a customer with no name is never in the result. `=~` matches a regular expression against the whole string: the pattern is a bound parameter wrapped in `^(?: … )$`, so `'ab'` matches `ab` but not the `ab` inside `abc`, and `NOT` emits PostgreSQL's `!~`. Anchoring is Cypher's own whole-string match; a `^` or `$` in the pattern is redundant but harmless. The column carries the same `COLLATE "C"` pin, so the match is by code point whatever the column's collation, nondeterministic or not. The engine is PostgreSQL's POSIX regular expressions, not Java's, so `\d` and character classes work while Java-only constructs do not — `\Q…\E` is not supported, so escape metacharacters with a backslash. A pattern whose parentheses are unbalanced, or that starts with a `(?flags)` group, is refused at compile time; any other pattern PostgreSQL cannot parse raises `psycopg.errors.InvalidRegularExpression` when you run the SQL, and the pattern value never appears in the SQL.
 
 ## 16. Order and page the keys
 A key set has no order until you ask for one. `ORDER BY o` sorts by `o`'s key columns in key order, and `SKIP`/`LIMIT` page the result after that sort; every value is bound, so a page never becomes SQL text:

@@ -354,7 +354,8 @@ class BString:
     """`column STARTS WITH`, `ENDS WITH` or `CONTAINS` a value or another column.
 
     Both operands are strings; the planner picks the PostgreSQL function, never `LIKE`, so `%`,
-    `_` and a backslash in a value are data. Either side may be NULL, and then so is the answer.
+    `_` and a backslash in a value are data, and pins the column with `COLLATE "C"` so the
+    search is by code point. Either side may be NULL, and then so is the answer.
     """
 
     op: BStringOp
@@ -364,7 +365,7 @@ class BString:
 
 @dataclass(frozen=True, slots=True)
 class BRegex:
-    """`column =~ pattern`: a whole-string POSIX regular-expression match, never `LIKE`."""
+    """`column =~ pattern`: a whole-string POSIX match; the planner pins the column to `"C"`."""
 
     column: BCol
     pattern: BValue
@@ -386,7 +387,7 @@ class BNaN:
 
 @dataclass(frozen=True, slots=True)
 class BCmp:
-    """A comparison of two operands; `COLLATE "C"` is chosen by the planner."""
+    """A comparison of two operands; every text *column* operand is planned as a `Collate`."""
 
     op: Op
     left: BExpr

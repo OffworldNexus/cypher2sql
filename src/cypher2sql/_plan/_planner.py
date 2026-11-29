@@ -35,14 +35,12 @@ from cypher2sql._ir import (
     BValue,
     BXor,
     ConstValue,
-    Op,
     Orientation,
     PgType,
 )
 
 from ._groups import _GroupBuilder
 from ._nodes import (
-    _ORDERING,
     _VALUE_EXPRS,
     And,
     AnyEq,
@@ -483,16 +481,16 @@ class _Planner(_PlanRows):
             case BNaN(pg_type=pg_type):
                 return Nan(pg_type)
             case BCmp(op=op, left=left, right=right):
-                return Cmp(op, self.ordering_operand(op, left), self.operand(right))
+                return Cmp(op, self.collated_operand(left), self.collated_operand(right))
             case BIn(column=column, values=values):
                 return AnyEq(
-                    self.operand(column),
+                    self.collated_operand(column),
                     Placeholder(values.index, values.pg_type, array=True),
                 )
             case BString(op=op, column=column, operand=operand):
-                return StringCall(op, self.operand(column), self.operand(operand))
+                return StringCall(op, self.collated_operand(column), self.collated_operand(operand))
             case BRegex(column=column, pattern=pattern):
-                return Regex(self.operand(column), self.operand(pattern))
+                return Regex(self.collated_operand(column), self.operand(pattern))
             case BAnd(items=items):
                 return And(tuple(self.predicate(item) for item in items))
             case BOr(items=items):
@@ -519,7 +517,9 @@ class _Planner(_PlanRows):
         Both keep SQL's three-valued negation, so a NULL operand stays NULL.
         """
         if isinstance(operand, BRegex):
-            return Regex(self.operand(operand.column), self.operand(operand.pattern), negated=True)
+            return Regex(
+                self.collated_operand(operand.column), self.operand(operand.pattern), negated=True
+            )
         return Not(self.predicate(operand))
 
     def operand(self, expr: BExpr) -> SqlExpr:
@@ -534,10 +534,19 @@ class _Planner(_PlanRows):
             raise AssertionError("internal error: a condition reached a value position")
         return rendered
 
-    def ordering_operand(self, op: Op, left: BExpr) -> SqlExpr:
-        """A string ordering is pinned to code-point order, whatever the column's collation."""
-        rendered = self.operand(left)
-        if op in _ORDERING and isinstance(left, BCol) and left.pg_type is PgType.TEXT:
+    def collated_operand(self, expr: BExpr) -> SqlExpr:
+        """A text operand is pinned to code-point order, whatever its collation.
+
+        Cypher compares, searches and orders strings by code point. PostgreSQL follows the
+        operand's collation unless one is written, so a case-insensitive or ICU-nondeterministic
+        column could otherwise add, drop or reorder a key. Every text column of `=`, `<>`, `<`,
+        `<=`, `>`, `>=`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` and a text key's order
+        operand becomes a `Collate`, so the pin exists in one place. A bound value keeps its bare
+        `%s::text` cast: the column's pin decides the comparison. A non-text operand — a number,
+        a date, a uuid — has no collation to pin.
+        """
+        rendered = self.operand(expr)
+        if isinstance(expr, BCol) and expr.pg_type is PgType.TEXT:
             return Collate(rendered)
         return rendered
 

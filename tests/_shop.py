@@ -5,7 +5,7 @@ Every test creates real tables, inserts rows that must *not* match, compiles thr
 set. `test_where`, `test_where_comparisons`, `test_where_nulls` and `test_where_params` all import
 their schema and fixtures from here, so no test module imports another."""
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
@@ -20,6 +20,7 @@ from cypher2sql import (
     Schema,
     SQLQuery,
 )
+from tests import ddl
 
 REPO = Path(__file__).resolve().parent.parent
 SNAPSHOTS = REPO / "tests" / "snapshots"
@@ -114,148 +115,309 @@ RENAMED_NODE = Node(
 RENAMED = Schema(nodes=[RENAMED_NODE])
 
 
-SHOP_DDL = """
-CREATE TABLE customer (id int PRIMARY KEY, name text NOT NULL, country text);
-CREATE TABLE product (sku text PRIMARY KEY, price_cents int NOT NULL);
-CREATE TABLE "order" (id int PRIMARY KEY, customer_id int REFERENCES customer);
-CREATE TABLE order_line (
-    order_id int REFERENCES "order",
-    product_sku text REFERENCES product,
-    quantity int NOT NULL,
-    PRIMARY KEY (order_id, product_sku)
-);
-CREATE TABLE review (
-    customer_id int REFERENCES customer,
-    product_sku text REFERENCES product,
-    stars int NOT NULL,
-    PRIMARY KEY (customer_id, product_sku)
-);
-INSERT INTO customer VALUES (1, 'Ada', 'FR'), (2, 'Grace', 'US'), (3, 'Alan', NULL),
-                            (4, 'Zoe', 'FR');
-INSERT INTO product VALUES ('MUG', 900), ('LAMP', 4500), ('BOOK', 1500);
-INSERT INTO "order" VALUES (10, 1), (11, 2), (12, 3);
-INSERT INTO order_line VALUES (10, 'MUG', 2), (10, 'LAMP', 1), (11, 'MUG', 1), (12, 'BOOK', 3);
-INSERT INTO review VALUES (1, 'LAMP', 5), (2, 'MUG', 2), (3, 'BOOK', 4);
-"""
+def load_shop(db: psycopg.Connection[tuple[object, ...]]) -> None:
+    """The tutorial's shop tables and rows, built through `tests.ddl`."""
+    ddl.create_node_table(db, CUSTOMER, {"id": "int", "name": "text NOT NULL", "country": "text"})
+    ddl.create_node_table(db, PRODUCT, {"sku": "text", "price_cents": "int NOT NULL"})
+    ddl.create_node_table(
+        db,
+        ORDER,
+        {"id": "int", "customer_id": "int"},
+        constraints=[ddl.foreign_key("customer_id", CUSTOMER.table, CUSTOMER.key)],
+    )
+    ddl.create_table(
+        db,
+        "order_line",
+        {"order_id": "int", "product_sku": "text", "quantity": "int NOT NULL"},
+        primary_key=("order_id", "product_sku"),
+        constraints=[
+            ddl.foreign_key("order_id", ORDER.table, ORDER.key),
+            ddl.foreign_key("product_sku", PRODUCT.table, PRODUCT.key),
+        ],
+    )
+    ddl.create_node_table(
+        db,
+        REVIEW,
+        {"customer_id": "int", "product_sku": "text", "stars": "int NOT NULL"},
+        constraints=[
+            ddl.foreign_key("customer_id", CUSTOMER.table, CUSTOMER.key),
+            ddl.foreign_key("product_sku", PRODUCT.table, PRODUCT.key),
+        ],
+    )
+    ddl.insert_rows(
+        db,
+        CUSTOMER.table,
+        [(1, "Ada", "FR"), (2, "Grace", "US"), (3, "Alan", None), (4, "Zoe", "FR")],
+    )
+    ddl.insert_rows(db, PRODUCT.table, [("MUG", 900), ("LAMP", 4500), ("BOOK", 1500)])
+    ddl.insert_rows(db, ORDER.table, [(10, 1), (11, 2), (12, 3)])
+    ddl.insert_rows(
+        db,
+        "order_line",
+        [(10, "MUG", 2), (10, "LAMP", 1), (11, "MUG", 1), (12, "BOOK", 3)],
+    )
+    ddl.insert_rows(db, REVIEW.table, [(1, "LAMP", 5), (2, "MUG", 2), (3, "BOOK", 4)])
 
-# All nine (a, b) combinations, so a leaked NULL is visible as an extra key.
-TRUTH_DDL = """
-CREATE TABLE truth (id int PRIMARY KEY, a boolean, b boolean);
-INSERT INTO truth VALUES (1, TRUE, TRUE), (2, TRUE, FALSE), (3, TRUE, NULL),
-                         (4, FALSE, TRUE), (5, FALSE, FALSE), (6, FALSE, NULL),
-                         (7, NULL, TRUE), (8, NULL, FALSE), (9, NULL, NULL);
-"""
 
-# Rows 1..12 cover: NaN/NaN, NaN/number, NaN/NULL, number/NaN, number/number (>, <, =),
-# number/NULL, NULL/NaN, NULL/number, NULL/NULL, for the float pair (x, y) and the numeric
-# pair (m, n) alike. Rows 1..3 also carry the typed columns a `$param` is checked against.
-METRIC_DDL = """
-CREATE TABLE metric (
-    id int PRIMARY KEY,
-    name text,
-    score bigint,
-    rating double precision,
-    balance numeric,
-    active boolean,
-    born date,
-    seen timestamptz,
-    token uuid,
-    x double precision,
-    y double precision,
-    m numeric,
-    n numeric
-);
-INSERT INTO metric VALUES
-    (1, 'a', 7, 1.5, 1.5, TRUE, DATE '2020-01-01', TIMESTAMPTZ '2020-01-01 00:00:00+00',
-     '00000000-0000-0000-0000-000000000001', 'NaN', 'NaN', 'NaN', 'NaN'),
-    (2, 'B', 8, 2.5, 2.5, FALSE, DATE '2021-06-15', TIMESTAMPTZ '2021-06-15 12:30:00+00',
-     '00000000-0000-0000-0000-000000000002', 'NaN', 2.0, 'NaN', 2),
-    (3, 'Z', NULL, 2.0, 2, NULL, NULL, NULL, NULL, 'NaN', NULL, 'NaN', NULL),
-    (4, 'b', NULL, NULL, NULL, NULL, NULL, NULL, NULL, 2.0, 'NaN', 2, 'NaN'),
-    (5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1.0, 'NaN', 1, 'NaN'),
-    (6, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 2.0, 1.0, 2, 1),
-    (7, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1.0, 2.0, 1, 2),
-    (8, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1.0, 1.0, 1, 1),
-    (9, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1.0, NULL, 1, NULL),
-    (10, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'NaN', NULL, 'NaN'),
-    (11, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1.0, NULL, 1),
-    (12, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-"""
+def load_truth(db: psycopg.Connection[tuple[object, ...]]) -> None:
+    """All nine (a, b) combinations, so a leaked NULL is visible as an extra key."""
+    ddl.create_node_table(db, TRUTH_NODE, {"id": "int", "a": "boolean", "b": "boolean"})
+    ddl.insert_rows(
+        db,
+        TRUTH_NODE.table,
+        [
+            (1, True, True),
+            (2, True, False),
+            (3, True, None),
+            (4, False, True),
+            (5, False, False),
+            (6, False, None),
+            (7, None, True),
+            (8, None, False),
+            (9, None, None),
+        ],
+    )
 
-MEASURE_DDL = """
-CREATE TABLE measure (id int PRIMARY KEY, score bigint, rating double precision);
-INSERT INTO measure VALUES (1, 5, 5.0), (2, 4, 4.0), (3, 6, 6.0), (4, NULL, NULL);
-"""
 
-# `9007199254740993.0` parses to the double 9007199254740992 (2**53), not to the bigint beside it.
-BIG_DDL = """
-CREATE TABLE big (id int PRIMARY KEY, score bigint, rating double precision);
-INSERT INTO big VALUES
-    (1, 5, 5.0),
-    (2, 6, 5.5),
-    (3, 9007199254740991, 9007199254740992.0),
-    (4, 9007199254740993, 9007199254740990.0),
-    (5, 1152921504606846976, 'Infinity'),
-    (6, NULL, '-Infinity'),
-    (7, NULL, 'NaN'),
-    (8, NULL, NULL);
-"""
+def load_metric(db: psycopg.Connection[tuple[object, ...]]) -> None:
+    """Rows 1..12 cover every NaN/NULL/value pairing, plus the typed columns a `$param` meets."""
+    ddl.create_node_table(
+        db,
+        METRIC_NODE,
+        {
+            "id": "int",
+            "name": "text",
+            "score": "bigint",
+            "rating": "double precision",
+            "balance": "numeric",
+            "active": "boolean",
+            "born": "date",
+            "seen": "timestamptz",
+            "token": "uuid",
+            "x": "double precision",
+            "y": "double precision",
+            "m": "numeric",
+            "n": "numeric",
+        },
+    )
+    nan = float("nan")
+    ddl.insert_rows(
+        db,
+        METRIC_NODE.table,
+        [
+            (
+                1,
+                "a",
+                7,
+                1.5,
+                Decimal("1.5"),
+                True,
+                date(2020, 1, 1),
+                datetime(2020, 1, 1, tzinfo=UTC),
+                UUID("00000000-0000-0000-0000-000000000001"),
+                nan,
+                nan,
+                Decimal("NaN"),
+                Decimal("NaN"),
+            ),
+            (
+                2,
+                "B",
+                8,
+                2.5,
+                Decimal("2.5"),
+                False,
+                date(2021, 6, 15),
+                datetime(2021, 6, 15, 12, 30, tzinfo=UTC),
+                UUID("00000000-0000-0000-0000-000000000002"),
+                nan,
+                2.0,
+                Decimal("NaN"),
+                Decimal("2"),
+            ),
+            (
+                3,
+                "Z",
+                None,
+                2.0,
+                Decimal("2"),
+                None,
+                None,
+                None,
+                None,
+                nan,
+                None,
+                Decimal("NaN"),
+                None,
+            ),
+            (
+                4,
+                "b",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                2.0,
+                nan,
+                Decimal("2"),
+                Decimal("NaN"),
+            ),
+            (
+                5,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                1.0,
+                nan,
+                Decimal("1"),
+                Decimal("NaN"),
+            ),
+            (
+                6,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                2.0,
+                1.0,
+                Decimal("2"),
+                Decimal("1"),
+            ),
+            (
+                7,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                1.0,
+                2.0,
+                Decimal("1"),
+                Decimal("2"),
+            ),
+            (
+                8,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                1.0,
+                1.0,
+                Decimal("1"),
+                Decimal("1"),
+            ),
+            (9, None, None, None, None, None, None, None, None, 1.0, None, Decimal("1"), None),
+            (10, None, None, None, None, None, None, None, None, None, nan, None, Decimal("NaN")),
+            (11, None, None, None, None, None, None, None, None, None, 1.0, None, Decimal("1")),
+            (12, None, None, None, None, None, None, None, None, None, None, None, None),
+        ],
+    )
 
-# Row 1 needs the exact 2**53 + 1 on both sides; rows 2..4 cross in each direction, rows 5..7 are
-# NULL on one side or both, and row 8 is the numeric NaN PostgreSQL sorts above every number.
-PAIR_DDL = """
-CREATE TABLE pair (id int PRIMARY KEY, i bigint, d numeric);
-INSERT INTO pair VALUES
-    (1, 9007199254740993, 9007199254740993),
-    (2, 9007199254740991, 9007199254740992),
-    (3, 5, 5),
-    (4, 6, 5),
-    (5, NULL, 5),
-    (6, 5, NULL),
-    (7, NULL, NULL),
-    (8, 5, 'NaN');
-"""
+
+def load_measure(db: psycopg.Connection[tuple[object, ...]]) -> None:
+    """5, 4, 6 and NULL in an int and a float column."""
+    ddl.create_node_table(db, MEASURE_NODE, {"id": "int", "score": "bigint", "rating": "float8"})
+    ddl.insert_rows(
+        db, MEASURE_NODE.table, [(1, 5, 5.0), (2, 4, 4.0), (3, 6, 6.0), (4, None, None)]
+    )
+
+
+def load_big(db: psycopg.Connection[tuple[object, ...]]) -> None:
+    """Values on both sides of 2**53, where a `double precision` comparison stops being exact."""
+    ddl.create_node_table(db, BIG_NODE, {"id": "int", "score": "bigint", "rating": "float8"})
+    ddl.insert_rows(
+        db,
+        BIG_NODE.table,
+        [
+            (1, 5, 5.0),
+            (2, 6, 5.5),
+            (3, 9007199254740991, 9007199254740992.0),
+            (4, 9007199254740993, 9007199254740990.0),
+            (5, 1152921504606846976, float("inf")),
+            (6, None, float("-inf")),
+            (7, None, float("nan")),
+            (8, None, None),
+        ],
+    )
+
+
+def load_pair(db: psycopg.Connection[tuple[object, ...]]) -> None:
+    """An `int` and a `Decimal` column, exact on both sides of 2**53."""
+    ddl.create_node_table(db, PAIR_NODE, {"id": "int", "i": "bigint", "d": "numeric"})
+    ddl.insert_rows(
+        db,
+        PAIR_NODE.table,
+        [
+            (1, 9007199254740993, Decimal("9007199254740993")),
+            (2, 9007199254740991, Decimal("9007199254740992")),
+            (3, 5, Decimal("5")),
+            (4, 6, Decimal("5")),
+            (5, None, Decimal("5")),
+            (6, 5, None),
+            (7, None, None),
+            (8, 5, Decimal("NaN")),
+        ],
+    )
 
 
 @pytest.fixture
 def shop(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
     """The tutorial's shop database, loaded once per test."""
-    db.execute(SHOP_DDL)
+    load_shop(db)
     return db
 
 
 @pytest.fixture
 def truth(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
     """Every truth value of two boolean columns."""
-    db.execute(TRUTH_DDL)
+    load_truth(db)
     return db
 
 
 @pytest.fixture
 def metric(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
     """NaN, NULL and ordinary values in float, numeric, text and every typed column."""
-    db.execute(METRIC_DDL)
+    load_metric(db)
     return db
 
 
 @pytest.fixture
 def measure(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
     """5, 4, 6 and NULL in an int and a float column."""
-    db.execute(MEASURE_DDL)
+    load_measure(db)
     return db
 
 
 @pytest.fixture
 def big(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
     """Values on both sides of 2**53, where a `double precision` comparison stops being exact."""
-    db.execute(BIG_DDL)
+    load_big(db)
     return db
 
 
 @pytest.fixture
 def pair(db: psycopg.Connection[tuple[object, ...]]) -> psycopg.Connection[tuple[object, ...]]:
     """An `int` and a `Decimal` column, exact on both sides of 2**53."""
-    db.execute(PAIR_DDL)
+    load_pair(db)
     return db
 
 

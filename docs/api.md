@@ -55,22 +55,25 @@ compare exactly in PostgreSQL; a `float` property never compares with an `int` o
 
 ### Strings and collation
 Cypher compares and orders strings by Unicode code point, never by your column's or database's
-collation. Ordering comparisons already pin that order in the SQL with `COLLATE "C"`; the
-equality comparisons (`=`, `<>`, `IN` and the `=` inside `ENDS WITH`) still use the column's or
-database's collation until their pin lands before 0.1.0.
+collation. Every comparison that looks at characters pins that order in the SQL with
+`COLLATE "C"`: equality, inequality, range, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~`,
+and `ORDER BY` on a declared `str` key.
 
-| You write | How the strings are compared | Code-point pinned today |
+| You write | How the strings are compared | Code-point pinned |
 |---|---|---|
-| `c.country < $x`, `<=`, `>`, `>=` | code point; the text column is compared through `COLLATE "C"` | yes |
-| `c.country = $code`, `<>` | the column's or database's collation | no — the `COLLATE "C"` pin lands before 0.1.0 |
-| `c.country IN $codes`, `IN ['FR', 'DE']` | every element, compared with the column's or database's collation | no — pinned with `=` |
-| `STARTS WITH`, `CONTAINS`, `=~` | characters directly; none of them uses the collation | yes, by construction |
-| `ENDS WITH` | suffix matching, `right(col, length($x)) = $x`; its `=` uses the equality rule above | no — pinned with `=` |
+| `c.country < $x`, `<=`, `>`, `>=` | code point; every text column operand is compared through `COLLATE "C"` | yes |
+| `c.country = $code`, `<>` | code point; every text column operand is compared through `COLLATE "C"` | yes |
+| `c.country IN $codes`, `IN ['FR', 'DE']` | code point; the column is compared through `COLLATE "C"` with each element | yes |
+| `ENDS WITH` | suffix matching, `right((col COLLATE "C"), length($x)) = $x` | yes |
+| `CONTAINS` | substring search, `position($x in (col COLLATE "C")) > 0` | yes |
+| `STARTS WITH` | prefix matching, `starts_with((col COLLATE "C"), $x)` | yes |
+| `=~` | regular expression, `(col COLLATE "C") ~ ('^(?:' \|\| $x \|\| ')$')` | yes |
 
-Until that pin lands, `=`/`<>`/`IN` and `ENDS WITH` answer with whatever collation the column or
-database declares: case-insensitive and ICU-nondeterministic collations can then change which
-rows match. Ordering comparisons do not depend on it. On a nondeterministic collation, `STARTS
-WITH`, `CONTAINS` and `=~` raise the driver's `FeatureNotSupported`.
+So a column declared with a plain case-insensitive collation, an ICU collation, or a
+nondeterministic one cannot change which rows match or the order the keys come back in:
+`c.country = 'FR'` matches `FR` and never `fr`, and `ENDS WITH 'FR'` matches `ABC-FR` and never
+`abc-fr`. The pin applies to a nondeterministic collation (an ICU collation with
+`deterministic = false`) exactly as to any other: the column, not the collation, decides.
 
 ```python
 q = shop.to_sql("MATCH (c:Customer) WHERE c.country < 'G' RETURN c")
@@ -88,12 +91,11 @@ on a declared `str` key uses the same code-point order, so one query never mixes
 "before".
 
 **Index consequence.** A column declared with a non-`C` collation (most text columns: `en_US.utf8`,
-`ICU`, …) is compared through `COLLATE "C"` by the pinned comparisons (`<`, `<=`, `>`, `>=` and
-`ORDER BY`), which PostgreSQL does not match against a plain btree index on the column. Keep those
-index-served with a matching expression index —
-`CREATE INDEX customer_country_code_point ON customer (country COLLATE "C")` — or declare the column
-`COLLATE "C"` in the first place (`country text COLLATE "C"`). Once the equality pin lands, `=`,
-`<>` and `IN` pay the same cost.
+`ICU`, …) is compared through `COLLATE "C"` by every pinned comparison (`=`, `<>`, `<`, `<=`, `>`,
+`>=`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~` and `ORDER BY`), which PostgreSQL does not
+match against a plain btree index on the column. Keep those index-served with a matching expression
+index — `CREATE INDEX customer_country_code_point ON customer (country COLLATE "C")` — or declare
+the column `COLLATE "C"` in the first place (`country text COLLATE "C"`).
 
 ### Ordering and paging
 `ORDER BY v` orders the returned variable's key columns, in key order; a bare item is ascending and `DESC`
@@ -318,7 +320,8 @@ Frozen, keyword-only: `Schema(..., limits=Limits(max_pattern_size=8))`; see `Lim
 `MATCH` with comma-separated paths; nodes with zero or one label and a property map; relationships
 `-[r:TYPE {..}]->`, `<-`, undirected, untyped; a relationship may be a variable-length expansion
 `-[r:TYPE*a..b]->` or `-[*a..b]-` (`*2` is `*2..2`, `*..3` is `*1..3`, `*0..0` is zero hops: both sides are
-the node itself).
+the node itself). A property map is exactly the `WHERE` it stands for: `MATCH (n:N {k: $v})` matches what
+`MATCH (n:N) WHERE n.k = $v` matches, and `{k: null}` matches no row, because NULL equals nothing.
 
 A typed bound's every length is one join/`EXISTS` alternative while its hops fit `max_pattern_size`; an
 open-ended `*`/`*a..` or a bound whose hops exceed that budget is one cycle-safe `WITH RECURSIVE` walk
@@ -364,11 +367,12 @@ orders by code point (`COLLATE "C"`); a key column not declared as a property ha
 its column's collation decides. See [Ordering and paging](#ordering-and-paging).
 
 `IN` tests a property against a list: `n.prop IN ['a', 'b']` or `n.prop IN $list`. A property
-list compiles to one bound array, `n."prop" = ANY(%s::text[])`, cast to the property's type. An
-empty list matches nothing — never every row. A NULL element never equals anything on its own:
-`'MUG' IN ['MUG', NULL]` is TRUE because another element matched, and `'X' IN ['MUG', NULL]` is
-NULL (no row) because none did, exactly as Cypher. A list literal holds only literals and
-`$params`; an element of a type the property can never equal simply never equals anything. A
+list compiles to one bound array, `n."prop" COLLATE "C" = ANY(%s::text[])`, cast to the
+property's type. An empty list matches nothing — never every row. A NULL element never equals
+anything on its own: `'MUG' IN ['MUG', NULL]` is TRUE because another element matched, and
+`'X' IN ['MUG', NULL]` is NULL (no row) because none did, exactly as Cypher. A list literal holds
+only literals and `$params`; an element of a type the property can never equal simply never
+equals anything. A
 `$param` list must be a list of values the property can equal (NULL elements allowed; Cypher's
 one numeric domain means `1.0` fits an `int` property): a scalar, or an element the property can
 never equal, raises `ParameterError` naming the parameter and the declared type, never a value.
@@ -378,19 +382,22 @@ compiles to `TRUE`, `FALSE` or `NULL` with no array placeholder, and a `TRUE` co
 
 `STARTS WITH`, `ENDS WITH` and `CONTAINS` compare a string property with a string literal, a
 `$param` or another string property. They compile to PostgreSQL string functions —
-`starts_with(value, %s::text)`, `position(%s::text in value) > 0`, and
-`right(value, length(%s::text)) = %s::text` for `ENDS WITH`, which binds the needle twice —
-never `LIKE`, so `%`, `_` and `\` in a value are data and the comparison is case-sensitive.
-`STARTS WITH` needs PostgreSQL ≥ 15 (`starts_with`); `CONTAINS` and `ENDS WITH` work on older
-servers. An empty needle matches every non-NULL string; NULL on either side makes the answer
-NULL, which `NOT` keeps NULL. A non-string literal operand makes the answer NULL, as in Cypher;
-a `$param` that is not a string raises `ParameterError` naming the parameter.
+`starts_with((value COLLATE "C"), %s::text)`, `position(%s::text in (value COLLATE "C")) > 0`,
+and `right((value COLLATE "C"), length(%s::text)) = %s::text` for `ENDS WITH`, which binds the
+needle twice — never `LIKE`, so `%`, `_` and `\` in a value are data and the comparison is
+case-sensitive. The column carries `COLLATE "C"`, so a case-insensitive or nondeterministic
+collation cannot make any of the three match more than the characters say. `STARTS WITH` needs
+PostgreSQL ≥ 15 (`starts_with`); `CONTAINS` and `ENDS WITH` work on older servers. An empty needle
+matches every non-NULL string; NULL on either side makes the answer NULL, which `NOT` keeps NULL.
+A non-string literal operand makes the answer NULL, as in Cypher; a `$param` that is not a string
+raises `ParameterError` naming the parameter.
 
 `=~` matches a string property against a regular expression over the whole string. The pattern
-is a bound parameter, emitted as `value ~ ('^(?:' || %s::text || ')$')` (or `!~` under `NOT`),
-so `'ab'` matches `ab` but not the `ab` inside `abc`. Anchoring is the whole-string match
-Cypher specifies; a `^` or `$` in the pattern is redundant but harmless unless you rely on
-Java's multi-line `$`. The engine is PostgreSQL's native
+is a bound parameter, emitted as `(value COLLATE "C") ~ ('^(?:' || %s::text || ')$')` (or `!~`
+under `NOT`), so `'ab'` matches `ab` but not the `ab` inside `abc`. Anchoring is the whole-string
+match Cypher specifies; a `^` or `$` in the pattern is redundant but harmless unless you rely on
+Java's multi-line `$`. The column carries the same `COLLATE "C"` pin, so the match is by code
+point whatever the column's collation. The engine is PostgreSQL's native
 **POSIX regular expressions (ARE), not Java's**: `\d`, `\w`, character classes and alternation
 work, while Java-only constructs do not carry over. In particular `\Q…\E` is not an escape in
 POSIX ARE; escape each metacharacter with a backslash instead. `%` and `_` are ordinary

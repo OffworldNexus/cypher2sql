@@ -246,7 +246,8 @@ declared and an optional pattern merely *used* is fine.
   value) and `%s::numeric`, so the `bigint` column is never rounded; NaN/±infinity fold with no placeholder.
   An `int` against a `float` property is written `%s::double precision` as `float(value)`; an integer no
   double equals folds `=`/`<>` and orders against its neighbouring double. `true`/`false`/`null` are keywords.
-- **Lists, strings, regex:** `IN` over a property is `col = ANY(%s::<type>[])`, one array placeholder,
+- **Lists, strings, regex:** `IN` over a property is `col = ANY(%s::<type>[])` (`col` as the
+  collated operand below when its declared type is `str`), one array placeholder,
   which gives Cypher's answer for NULL and an empty list for free: `FALSE` matches nothing and no element
   equal leaves NULL when the column or the list is NULL. An empty list literal is written `FALSE`; a list
   literal's elements the column can never equal (another type, NaN) are dropped, and if every one is, the
@@ -254,30 +255,34 @@ declared and an optional pattern merely *used* is fine.
   integral float inside int64 is an `int` for an `int` property, a `float` property takes an `int` only
   when a double equals it — and a misfit raises `ParameterError` naming the parameter and the declared
   type, never the value. An `IN` whose left side is not a property is folded in Python to
-  `TRUE`/`FALSE`/`NULL`. `STARTS WITH` is `starts_with(col, %s::text)`, `CONTAINS` is
-  `position(%s::text in col) > 0`, and `ENDS WITH` is `right(col, length(%s::text)) = %s::text` —
-  PostgreSQL 15+ has `starts_with` but no `ends_with` (checked on 18), and the needle is written
-  twice, so it binds twice. `=~` is `col ~ ('^(?:' || %s::text || ')$')`, `!~` when its immediate
-  negation is a `BNot`, so the whole-string POSIX ARE match never depends on the pattern carrying
-  anchors; neither it nor the string functions use `LIKE`, so `%`, `_` and `\` in a value are
-  data, and none takes `COLLATE "C"` of its own: `=~`, `STARTS WITH` and `CONTAINS` compare
-  characters directly, and `ENDS WITH` ends in an `=` that follows the equality pin below rather
-  than carrying one of its own today. On a
-  nondeterministic collation those three raise the driver's `FeatureNotSupported`. NULL on either side
-  stays NULL; a non-string literal/property operand folds to `NULL`; a NUL/surrogate literal
-  folds like another unrepresentable string and a `$param` raises `ParameterError`. A pattern
-  whose unescaped parentheses are unbalanced, or that starts with a `(?flags)` group PostgreSQL
-  could apply only outside the anchor wrapper, raises at bind (a `$param` names itself in a
-  `ParameterError`, a literal in a `CypherSemanticError`); any other pattern PostgreSQL cannot
-  parse raises the driver's `InvalidRegularExpression` at execute. A string predicate or `=~`
-  needs a property on the left, else `UnsupportedCypherError`.
+  `TRUE`/`FALSE`/`NULL`. `STARTS WITH` is `starts_with((col COLLATE "C"), %s::text)`, `CONTAINS` is
+  `position(%s::text in (col COLLATE "C")) > 0`, and `ENDS WITH` is
+  `right((col COLLATE "C"), length(%s::text)) = %s::text` — PostgreSQL 15+ has `starts_with` but no
+  `ends_with` (checked on 18), `right` inherits its input's `"C"` collation, and the needle is
+  written twice, so it binds twice. `=~` is
+  `(col COLLATE "C") ~ ('^(?:' || %s::text || ')$')`, `!~` when its immediate negation is a `BNot`,
+  so the whole-string POSIX ARE match never depends on the pattern carrying anchors; neither it nor
+  the string functions use `LIKE`, so `%`, `_` and `\` in a value are data. Every one of the four
+  pins the text column with the one `Collate` node (the same one comparisons and ordering use), a
+  column used as the needle included, and the bound value stays a bare `%s::text`, so the
+  column's pin decides the comparison and no nondeterministic collation can change the answer.
+  NULL on either side stays NULL; a non-string literal/property operand folds to `NULL`; a
+  NUL/surrogate literal folds like another unrepresentable string and a `$param` raises
+  `ParameterError`. A pattern whose unescaped parentheses are unbalanced, or that starts with a
+  `(?flags)` group PostgreSQL could apply only outside the anchor wrapper, raises at bind (a
+  `$param` names itself in a `ParameterError`, a literal in a `CypherSemanticError`); any other
+  pattern PostgreSQL cannot parse raises the driver's `InvalidRegularExpression` at execute. A
+  string predicate or `=~` needs a property on the left, else `UnsupportedCypherError`.
 - **Semantics:** SQL's three-valued logic matches Cypher for `AND/OR/NOT`, `IS NULL` and comparisons (see
   folds, NaN); `XOR` is `<>`. In 0.1.0 every string comparison and ordering is code-point order.
-  Ordering comparisons (`<`, `<=`, `>`, `>=`) already pin `COLLATE "C"` on the text operand, and a
-  text key declared as a `str` property is ordered through `Collate`; `=`, `<>`, `IN` and
-  `ENDS WITH`'s `=` still use the column's or database's collation until their pin lands before
-  0.1.0 (#39). Once pinned, neither the column's nor the database's collation can change which keys come
-  back or the order they come in. An undirected same-type edge emits `(fwd) OR
+  Every text column operand of `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `STARTS WITH`, `ENDS WITH`,
+  `CONTAINS` and `=~` is planned as a `Collate` (`col COLLATE "C"`), a column used as a string
+  predicate's needle included; a text key declared as a `str` property is ordered through the same
+  node, in both `ORDER BY` and its `SELECT DISTINCT` select-list twin. A bound value keeps its
+  `%s::text` cast, because the explicit pin on the column decides the comparison. Neither the
+  column's nor the database's collation can then change which keys come back or the order they
+  come in. A non-text operand is never collated. An undirected same-type
+  edge emits `(fwd) OR
   (bwd)`; `(a)-[r]->(a)` links both ends; two patterns of one edge get `(keys of r1) <> (keys of r2)`, once, in the group
   holding both rows (outer `WHERE` when both are the target's row). A `float` property never compares with an
   `int` or `Decimal` property in 0.1.0: PostgreSQL's common type for either pair is `double precision`, which
@@ -559,10 +564,13 @@ can never be mistaken for the expected error and promoted early.
 8. **Strings:** every string comparison and ordering is code-point order (`COLLATE "C"`), never the
    column's or the database's default collation. Cypher defines string order over code points, and the
    emitted keys feed access control, so a case-insensitive or ICU-nondeterministic collation must not
-   be able to add, drop or reorder a row; PostgreSQL's `=` and its ordering comparisons both follow the
-   collation otherwise. Ordering comparisons and text ordering already pin `COLLATE "C"`; the
-   equality side (`=`, `<>`, `IN` and `ENDS WITH`'s `=`) is pinned before 0.1.0 (#39), and until then it uses
-   the column's collation. Rejected: trusting the default collation and documenting the caveat (results
-   would then depend on a database setting the query never names); rejected: refusing non-`C` columns
-   (ordinary `en_US`/ICU text columns are the common case). Cost: a pinned comparison of a column with
-   another collation needs an expression index or a `COLLATE "C"` declaration (api.md).
+   be able to add, drop or reorder a row; PostgreSQL's `=`, its substring search and its ordering
+   comparisons all follow the collation otherwise. Every text *column* operand of a comparison,
+   `IN`, `STARTS WITH`/`ENDS WITH`/`CONTAINS`/`=~`, and a text key's order operand is emitted as a
+   `Collate`, so the pin exists in one place; a bound value keeps its bare `%s::text` cast, because
+   the column's pin decides the comparison. No predicate is left comparing through the column's
+   collation, nondeterministic or not. Rejected: trusting the default collation and
+   documenting the caveat (results would then depend on a database setting the query never names);
+   rejected: refusing non-`C` columns (ordinary `en_US`/ICU text columns are the common case). Cost: a
+   pinned comparison of a column with another collation needs an expression index or a `COLLATE "C"`
+   declaration (api.md).

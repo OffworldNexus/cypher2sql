@@ -49,7 +49,11 @@ class AnyEq:
 
 @dataclass(frozen=True, slots=True)
 class StringCall:
-    """One string predicate as a PostgreSQL function or position test, never `LIKE`."""
+    """One string predicate as a PostgreSQL function or position test, never `LIKE`.
+
+    The column arrives as a `Collate`, so `starts_with`, `position` and the suffix `=` all run
+    by code point whatever the column's collation.
+    """
 
     op: BStringOp
     column: SqlExpr
@@ -58,7 +62,7 @@ class StringCall:
 
 @dataclass(frozen=True, slots=True)
 class Regex:
-    """`column ~ ('^(?:' || %s::text || ')$')`, or `!~` when negated: whole-string POSIX ARE."""
+    """`(column COLLATE "C") ~ ('^(?:' || %s::text || ')$')`, or `!~` when negated."""
 
     column: SqlExpr
     pattern: SqlExpr
@@ -81,7 +85,13 @@ class Nan:
 
 @dataclass(frozen=True, slots=True)
 class Collate:
-    """A string ordering operand pinned to code-point order: `n1."name" COLLATE "C"`."""
+    """A string operand pinned to code-point order: `n1."name" COLLATE "C"`.
+
+    Every text column of a comparison or `IN`, of `STARTS WITH`/`ENDS WITH`/`CONTAINS`/`=~`, and
+    every text key's order operand is one of these, so neither the column's nor the database's
+    collation can change which keys come back or the order they come in. A non-text operand is
+    never collated, and a bound value stays a bare `%s::text`: the column's pin decides.
+    """
 
     operand: SqlExpr
 
@@ -104,7 +114,7 @@ class Eq:
 
 @dataclass(frozen=True, slots=True)
 class Cmp:
-    """A comparison with the operator Cypher asked for."""
+    """A comparison with the operator Cypher asked for; a text operand arrives collated."""
 
     op: Op
     left: SqlExpr
@@ -383,9 +393,6 @@ _VALUE_EXPRS = (
     StringCall,
     Regex,
 )
-
-
-_ORDERING = frozenset({Op.LT, Op.LE, Op.GT, Op.GE})
 
 
 def _and(items: tuple[SqlExpr, ...]) -> SqlExpr:

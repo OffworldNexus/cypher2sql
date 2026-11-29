@@ -540,17 +540,27 @@ class _Emitter:
         return f"({text})"
 
     def string_call(self, op: BStringOp, column: SqlExpr, operand: SqlExpr, indent: int) -> str:
-        """One string predicate as a PostgreSQL function or a `position` test.
+        """One string predicate as a PostgreSQL function or a substring test.
 
         `starts_with` exists since PostgreSQL 15. PostgreSQL has no `ends_with` (checked on the
-        test server, 18), so the suffix test is `right(string, length(needle)) = needle`.
-        `position` is the substring test, so `%`, `_` and a backslash are never patterns. These
-        compare code points, so they do not depend on the column's collation.
+        test server, 18), so the suffix test is `right(string, length(needle)) = needle`. The
+        substring test is `position` (never `LIKE`, so `%`, `_` and a backslash are data).
+
+        The column is already a `Collate`, so `starts_with` and `position` search by code point,
+        and `right` inherits that collation so its `=` compares by code point too. A needle that
+        is itself a column is a `Collate` as well, so no text operand keeps its column's
+        collation; a bound value stays a bare `%s::text`, because the column's pin decides the
+        comparison.
         """
-        left = self.group(column, indent)
+        left = f"({self.group(column, indent)})"
         match op:
             case BStringOp.CONTAINS:
-                return f"position({self.group(operand, indent)} in {left}) > 0"
+                # `position(substring in string)` takes a `b_expr` before `in`, and a bare
+                # `COLLATE` is only an `a_expr`, so a pinned column needle needs its own brackets.
+                needle = self.group(operand, indent)
+                if isinstance(operand, Collate):
+                    needle = f"({needle})"
+                return f"position({needle} in {left}) > 0"
             case BStringOp.STARTS_WITH:
                 return f"starts_with({left}, {self.group(operand, indent)})"
             case BStringOp.ENDS_WITH:
@@ -581,7 +591,7 @@ class _Emitter:
             case Regex(column=column, pattern=pattern, negated=negated):
                 operator = "!~" if negated else "~"
                 return (
-                    f"{self.group(column, indent, comparison=True)} {operator} "
+                    f"({self.group(column, indent)}) {operator} "
                     f"('^(?:' || {self.group(pattern, indent)} || ')$')"
                 )
             case Collate(operand=operand):
