@@ -42,6 +42,7 @@ HTML_HEADING = re.compile(r"<h(?P<level>[1-6])[^>]*>(?P<body>.*?)</h(?P=level)>"
 REFERENCE = re.compile(r'(?:href|src)="(?P<target>[^"]+)"')
 FRAGMENT_ID = re.compile(r'\bid="(?P<id>[^"]+)"')
 PRE_BLOCK = re.compile(r"<pre>(?P<body>.*?)</pre>", re.DOTALL)
+TABLE_DELIMITER = re.compile(r"(?m)^\s*\|?(?:\s*:?-{1,}:?\s*\|)+(?:\s*:?-{1,}:?\s*)?$")
 TAG = re.compile(r"<[^>]+>")
 EXTERNAL = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:|//)")
 USES = re.compile(
@@ -262,6 +263,19 @@ def test_every_fenced_block_renders_as_code(site: Path) -> None:
             f"{_built_page(page).relative_to(REPO)}: {sum(missing.values())} fenced "
             f"block(s) of {page.name} did not render as code: {sorted(missing)[:1]}"
         )
+
+
+def test_no_table_leaks_as_raw_pipe_text(site: Path) -> None:
+    """A table directly after a code block with no blank line renders as raw pipe text.
+
+    One or more dashes per cell is a delimiter.
+    """
+    leaked: list[str] = []
+    for page in sorted(site.rglob("*.html")):
+        text = PRE_BLOCK.sub("", page.read_text(encoding="utf-8"))
+        for match in TABLE_DELIMITER.finditer(text):
+            leaked.append(f"{page.relative_to(site).as_posix()}: {match.group(0).strip()}")
+    assert not leaked, "a Markdown table rendered as raw pipe text: " + "; ".join(leaked)
 
 
 def test_every_internal_link_and_anchor_resolves(site: Path) -> None:
